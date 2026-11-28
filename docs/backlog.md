@@ -15,6 +15,19 @@
 
 ## Dependencies
 
+- **Replace chrono with jiff.** (2026-11-28.) **Needs the owner's final decision
+  and discussion; nothing is changed until then.** RUSTSEC-2026-0543
+  (2026-09-14) marks every chrono version unmaintained, with no patched release.
+  Its maintainer soft-deprecated chrono and chrono-tz in chronotope/chrono#1768
+  and recommends jiff (1.0 since; the advisory waited for it); the advisory also
+  lists `time`. kryptic-sh/lyr is moving to jiff on the owner's call
+  (2026-11-28); kryptic-sh/infr dropped chrono for the C library's `strftime`
+  instead, since it used one function. Here chrono is used once: tikr-record
+  stamps its output file name with `Utc::now().format("%Y%m%d_%H%M%S")`
+  (`crates/tikr-record/src/main.rs`). `jiff::Timestamp::now().strftime(..)` is a
+  drop-in for it, so the change is small; the question is only whether to take
+  jiff on for one call.
+
 - **`deny.toml` ignores RUSTSEC-2026-0387 for now.** `crypto-bigint` 0.5 could
   branch on secret values in subtraction, division and Montgomery
   multiplication, and only 0.7.6+ is fixed. tikr reaches it through
