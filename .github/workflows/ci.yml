@@ -1,5 +1,10 @@
 name: CI
 
+# The checks run on pull requests, on pushes to main and on `v*` tags, with
+# their setup and dependency checks from the shared actions of
+# kryptic-sh/actions, pinned to an exact tag. tikr publishes nothing, so
+# there is no release job here. `CI result` is the one check to require.
+
 on:
   pull_request:
   push:
@@ -10,12 +15,13 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: '-D warnings'
-  RUST_BACKTRACE: 1
-  # Opt JS-based actions into Node 24 ahead of the GH default flip
-  # (June 2026) so upstream incompatibilities surface early. Mirrors
-  # the hjkl / krypt env baseline.
+  RUST_BACKTRACE: '1'
+  # Run JavaScript-based actions on Node 24, so an upstream incompatibility
+  # shows up here rather than on a runner default change.
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
 
+# A newer push to the same ref cancels the run in progress, which saves the
+# macOS and Windows runners; a tag's run is never cancelled.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
@@ -25,7 +31,7 @@ jobs:
     name: financial-risk warning present
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       # Sentinels are stable phrases unique to the warning block. Any
       # rewording must keep them. Fail-fast: all downstream jobs depend on
       # this so a stripped warning blocks fmt/clippy/test/etc.
@@ -43,15 +49,13 @@ jobs:
     needs: warning
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: kryptic-sh/actions/rust-setup@v0.6.1
         with:
-          toolchain: stable
           components: rustfmt
-          cache: false
-      - run: rustup update --no-self-update stable
+          cache: 'false'
       - run: cargo fmt --all -- --check
 
   clippy:
@@ -63,16 +67,12 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: kryptic-sh/actions/rust-setup@v0.6.1
         with:
-          toolchain: stable
           components: clippy
-          cache: false
-      - run: rustup update --no-self-update stable
-      - uses: Swatinem/rust-cache@v2
       - run:
           cargo clippy --all-targets --all-features --workspace -- -D warnings
 
@@ -85,15 +85,10 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          toolchain: stable
-          cache: false
-      - run: rustup update --no-self-update stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: kryptic-sh/actions/rust-setup@v0.6.1
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest
@@ -105,28 +100,41 @@ jobs:
     needs: warning
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: kryptic-sh/actions/cargo-deny@v0.6.1
 
   machete:
     name: cargo-machete
     needs: warning
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
-      - uses: bnjbvr/cargo-machete@main
+      - uses: kryptic-sh/actions/machete@v0.6.1
 
   launcher-shellcheck:
     name: launcher shell syntax check
     needs: warning
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
       - name: bash -n run
         run: bash -n run
+
+  # The workflow's verdict, the one check to require on a pull request:
+  # every check job must succeed.
+  ci-result:
+    name: CI result
+    needs: [warning, fmt, clippy, test, deny, machete, launcher-shellcheck]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: kryptic-sh/actions/ci-verdict@v0.6.1
+        with:
+          needs: ${{ toJSON(needs) }}

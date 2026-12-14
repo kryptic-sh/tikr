@@ -22,18 +22,45 @@ whose inputs changed, judged from the PR's changed files. Not started.
 
 ## CI
 
+- **The migrated checks are unverified, and `cargo-deny` is red regardless.**
+  (2026-12-14.) The workflows moved onto `kryptic-sh/actions` without a local
+  run. `cargo-deny` already fails on the default branch, in `ci.yml` and
+  `cron.yml` alike, on RUSTSEC-2026-0543 (chrono unmaintained), which
+  `deny.toml` does not ignore; so `CI result` stays red until the chrono
+  decision under Dependencies is made, or the advisory is ignored with a reason
+  as lyr does. Once that is settled, read the first run of both workflows: the
+  `CI result` job, the pinned `cargo-machete` and `cargo-deny` binaries (the old
+  steps used `bnjbvr/cargo-machete@main` and the cargo-deny action), and
+  `rust-setup` reading `rust-toolchain.toml`. Then make `CI result` the required
+  check on `main`.
+- **Release jobs are deliberately not migrated.** tikr has never released and
+  publishes nothing, so `ci.yml` has no preflight, release, publish or rehearsal
+  job. Add them only when a first release is planned.
+
 - **Add a cargo-audit job to CI.** (2026-11-28.) The owner wants every
   kryptic-sh repo we own to run both cargo-deny and cargo-audit in CI. This one
   runs cargo-deny (`.github/workflows/ci.yml` and `cron.yml`) but has no
   cargo-audit job. lyr's `.github/workflows/ci.yml` is the model: an `audit` job
-  on `ubuntu-latest` that installs `cargo-audit` with
-  `taiki-e/install-action@v2` and runs plain `cargo audit`, which fails only on
-  vulnerabilities (unmaintained and yanked crates are warnings). Related:
-  cargo-deny went red here on 2026-11-23 on RUSTSEC-2026-0543 (chrono
-  unmaintained, no fix; jiff or time recommended). lyr ignores that ID in
+  on `ubuntu-latest` using `kryptic-sh/actions/cargo-audit` (v0.6.1), which runs
+  plain `cargo audit` and fails only on vulnerabilities (unmaintained and yanked
+  crates are warnings). **Do not add it as is:** a bare `cargo audit` would fail
+  here on RUSTSEC-2025-0003, RUSTSEC-2026-0387, RUSTSEC-2026-0391,
+  RUSTSEC-2026-0398 and RUSTSEC-2026-0403, which only `deny.toml` ignores.
+  Whoever adds the job mirrors that ignore list first (an `audit.toml`, with the
+  same reasons). Related: cargo-deny went red here on RUSTSEC-2026-0543 (chrono
+  unmaintained, no fix; jiff or time recommended); lyr ignores that ID in
   `deny.toml` with a reason until it moves off chrono.
 
 ## Dependencies
+
+- **Decide whether Dependabot opens cargo bump PRs.** (2026-12-14.) **Needs the
+  owner's call; `.github/dependabot.yml` leaves the cargo ecosystem out until
+  then.** It has only the `github-actions` ecosystem, so workflow action pins
+  get bump PRs and the lockfile does not: dependency updates happen only by
+  hand. lyr's `dependabot.yml` has a weekly `cargo` entry with patch and minor
+  groups. The trade-off is a steady stream of PRs against a trading bot's
+  dependencies, each needing review, versus advisories and new releases waiting
+  until someone runs an update.
 
 - **Replace chrono with jiff.** (2026-11-28.) **Needs the owner's final decision
   and discussion; nothing is changed until then.** RUSTSEC-2026-0543
@@ -46,7 +73,10 @@ whose inputs changed, judged from the PR's changed files. Not started.
   stamps its output file name with `Utc::now().format("%Y%m%d_%H%M%S")`
   (`crates/tikr-record/src/main.rs`). `jiff::Timestamp::now().strftime(..)` is a
   drop-in for it, so the change is small; the question is only whether to take
-  jiff on for one call.
+  jiff on for one call. That alone would not clear the advisory: chrono also
+  comes in through polars (`polars-arrow`, `polars-core`, `polars-ops`,
+  `polars-plan`, `polars-time`) and `serde_with`, so it stays in the lockfile
+  until those move.
 
 - **`deny.toml` ignores RUSTSEC-2026-0387 for now.** `crypto-bigint` 0.5 could
   branch on secret values in subtraction, division and Montgomery
