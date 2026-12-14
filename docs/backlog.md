@@ -42,17 +42,27 @@ whose inputs changed, judged from the PR's changed files. Not started.
   (-> polars-error)"; it is alloy (see the entry above). A follow-up:
   `deny.toml` is outside the CI migration.
 
-- **The migrated checks are unverified, and `cargo-deny` is red regardless.**
-  (2026-12-14.) The workflows moved onto `kryptic-sh/actions` without a local
-  run. `cargo-deny` already fails on the default branch, in `ci.yml` and
-  `cron.yml` alike, on RUSTSEC-2026-0543 (chrono unmaintained), which
-  `deny.toml` does not ignore; so `CI result` stays red until the chrono
-  decision under Dependencies is made, or the advisory is ignored with a reason
-  as lyr does. Once that is settled, read the first run of both workflows: the
-  `CI result` job, the pinned `cargo-machete` and `cargo-deny` binaries (the old
-  steps used `bnjbvr/cargo-machete@main` and the cargo-deny action), and
-  `rust-setup` reading `rust-toolchain.toml`. Then make `CI result` the required
-  check on `main`.
+- **The migrated checks are unverified, and `cargo-deny` is red.** (2026-12-14.)
+  The workflows moved onto `kryptic-sh/actions` without a local run.
+  `cargo-deny` failed on the default branch, in `ci.yml` and `cron.yml` alike,
+  on RUSTSEC-2026-0543 (chrono unmaintained), now ignored in `deny.toml` (see
+  the chrono entry under Dependencies). The same branch run (49243179688) also
+  reported vulnerabilities that no ignore covers: RUSTSEC-2026-0592 (`url`,
+  fixed in 2.5.9), RUSTSEC-2026-0620, and RUSTSEC-2026-0649, -0650 and -0659
+  (`serde_json`, fixed in 1.0.157 and 1.0.156). The `url` and `serde_json` ones
+  are lockfile bumps. RUSTSEC-2026-0620 is `curve25519-dalek` 4.1.3 (an AVX-512
+  scalar multiplication bug), reached through `ed25519-dalek` 2.2.0, which
+  `tikr-binance` uses directly; it is patched only in 5.1.0 or later, so fixing
+  it is a major-version change of `tikr-binance`'s `ed25519-dalek`, which needs
+  the owner's decision. It only affects the AVX-512 backend, which is built only
+  on nightly; `rust-toolchain.toml` pins `channel = "stable"`, so tikr never
+  builds the affected backend, which is why the decision is not urgent.
+  `CI result` stays red until all of these are resolved. Once `cargo-deny` is
+  green, read the first run of both workflows: the `CI result` job, the pinned
+  `cargo-machete` and `cargo-deny` binaries (the old steps used
+  `bnjbvr/cargo-machete@main` and the cargo-deny action), and `rust-setup`
+  reading `rust-toolchain.toml`. Then make `CI result` the required check on
+  `main`.
 - **Release jobs are deliberately not migrated.** tikr has never released and
   publishes nothing, so `ci.yml` has no preflight, release, publish or rehearsal
   job. Add them only when a first release is planned.
@@ -67,9 +77,7 @@ whose inputs changed, judged from the PR's changed files. Not started.
   here on RUSTSEC-2025-0003, RUSTSEC-2026-0387, RUSTSEC-2026-0391,
   RUSTSEC-2026-0398 and RUSTSEC-2026-0403, which only `deny.toml` ignores.
   Whoever adds the job mirrors that ignore list first (an `audit.toml`, with the
-  same reasons). Related: cargo-deny went red here on RUSTSEC-2026-0543 (chrono
-  unmaintained, no fix; jiff or time recommended); lyr ignores that ID in
-  `deny.toml` with a reason until it moves off chrono.
+  same reasons).
 
 ## Dependencies
 
@@ -82,21 +90,30 @@ whose inputs changed, judged from the PR's changed files. Not started.
   dependencies, each needing review, versus advisories and new releases waiting
   until someone runs an update.
 
-- **Replace chrono with jiff.** (2026-11-28.) **Needs the owner's final decision
-  and discussion; nothing is changed until then.** RUSTSEC-2026-0543
-  (2026-09-14) marks every chrono version unmaintained, with no patched release.
-  Its maintainer soft-deprecated chrono and chrono-tz in chronotope/chrono#1768
-  and recommends jiff (1.0 since; the advisory waited for it); the advisory also
-  lists `time`. kryptic-sh/lyr is moving to jiff on the owner's call
-  (2026-11-28); kryptic-sh/infr dropped chrono for the C library's `strftime`
-  instead, since it used one function. Here chrono is used once: tikr-record
-  stamps its output file name with `Utc::now().format("%Y%m%d_%H%M%S")`
-  (`crates/tikr-record/src/main.rs`). `jiff::Timestamp::now().strftime(..)` is a
-  drop-in for it, so the change is small; the question is only whether to take
-  jiff on for one call. That alone would not clear the advisory: chrono also
-  comes in through polars (`polars-arrow`, `polars-core`, `polars-ops`,
-  `polars-plan`, `polars-time`) and `serde_with`, so it stays in the lockfile
-  until those move.
+- **Migrate from chrono to jiff.** (2026-12-14.) RUSTSEC-2026-0543 marks every
+  chrono version unmaintained, with no patched release; its maintainer
+  soft-deprecated chrono in chronotope/chrono#1768 and recommends jiff. The
+  owner decided to migrate, and `deny.toml` ignores the advisory with a reason
+  until then (kryptic-sh/lyr is moving the same way).
+  - **Where chrono is used:** one file, `crates/tikr-record/src/main.rs` (the
+    only `chrono::` use under any crate's `src`), which stamps the output file
+    name with `Utc::now().format("%Y%m%d_%H%M%S")`. The dependency is declared
+    in `crates/tikr-record/Cargo.toml` (`default-features = false`, feature
+    `clock`). `jiff::Timestamp::now().strftime(..)` is the likely replacement;
+    check that the format output matches.
+  - **Not enough alone:** `cargo tree -i chrono --locked -e normal` shows chrono
+    0.4.44 also reached through `polars-arrow` 0.43.1, so the built graph keeps
+    it, and the `deny.toml` ignore stays, until polars drops chrono.
+    `Cargo.lock` also lists chrono under `polars-core`, `polars-ops`,
+    `polars-plan`, `polars-time` and `serde_with`, but those are optional edges
+    nothing enables. In the built graph (all targets, all features) only
+    `polars-arrow` 0.43.1, where chrono is required, and `tikr-record` depend on
+    it: `polars-time` is not built at all, and `serde_with` is built through
+    `alloy-eips` with its chrono feature off. cargo-deny checks the built graph,
+    so for the ignore only `polars-arrow` matters.
+  - **Done when:** `tikr-record` uses jiff, no `chrono::` remains in `src`, and
+    the chrono dependency is removed from `crates/tikr-record/Cargo.toml`; the
+    ignore is dropped only once polars no longer depends on chrono.
 
 - **`deny.toml` ignores RUSTSEC-2026-0387 for now.** `crypto-bigint` 0.5 could
   branch on secret values in subtraction, division and Montgomery
