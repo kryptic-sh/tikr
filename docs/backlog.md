@@ -39,27 +39,20 @@ whose inputs changed, judged from the PR's changed files. Not started.
   verified: whether anything else would trip `deny`, since no run has had it on
   past those two.
 
-- **The migrated checks are unverified, and `cargo-deny` is red.** (2026-12-14.)
-  The workflows moved onto `kryptic-sh/actions` without a local run.
-  `cargo-deny` failed on the default branch, in `ci.yml` and `cron.yml` alike,
-  on RUSTSEC-2026-0543 (chrono unmaintained), now ignored in `deny.toml` (see
-  the chrono entry under Dependencies). The same branch run (49243179688) also
-  reported vulnerabilities that no ignore covers. The `url` (RUSTSEC-2026-0592)
-  and `serde_json` (RUSTSEC-2026-0649, -0650, -0659) ones were fixed by a
-  lockfile update (`url` 2.5.9, `serde_json` 1.0.157); the one still open is
-  RUSTSEC-2026-0620. It is `curve25519-dalek` 4.1.3 (an AVX-512 scalar
-  multiplication bug), reached through `ed25519-dalek` 2.2.0, which
-  `tikr-binance` uses directly; it is patched only in 5.1.0 or later, so fixing
-  it is a major-version change of `tikr-binance`'s `ed25519-dalek`, which needs
-  the owner's decision. It only affects the AVX-512 backend, which is built only
-  on nightly; `rust-toolchain.toml` pins `channel = "stable"`, so tikr never
-  builds the affected backend, which is why the decision is not urgent.
-  `CI result` stays red until that one is resolved. Once `cargo-deny` is green,
-  read the first run of both workflows: the `CI result` job, the pinned
-  `cargo-machete` and `cargo-deny` binaries (the old steps used
-  `bnjbvr/cargo-machete@main` and the cargo-deny action), and `rust-setup`
-  reading `rust-toolchain.toml`. Then make `CI result` the required check on
-  `main`.
+- **The migrated checks are unverified, and `cargo-deny` should now pass.**
+  (2026-12-14.) The workflows moved onto `kryptic-sh/actions` without a local
+  run. `cargo-deny` failed on the default branch, in `ci.yml` and `cron.yml`
+  alike, on RUSTSEC-2026-0543 (chrono unmaintained), now ignored in `deny.toml`
+  (see the chrono entry under Dependencies). The same branch run (49243179688)
+  also reported vulnerabilities that no ignore covers. The `url`
+  (RUSTSEC-2026-0592) and `serde_json` (RUSTSEC-2026-0649, -0650, -0659) ones
+  were fixed by a lockfile update (`url` 2.5.9, `serde_json` 1.0.157), and
+  RUSTSEC-2026-0620 is now ignored in `deny.toml` (see the `ed25519-dalek` entry
+  under Dependencies). Once `cargo-deny` is green, read the first run of both
+  workflows: the `CI result` job, the pinned `cargo-machete` and `cargo-deny`
+  binaries (the old steps used `bnjbvr/cargo-machete@main` and the cargo-deny
+  action), and `rust-setup` reading `rust-toolchain.toml`. Then make `CI result`
+  the required check on `main`.
 - **Release jobs are deliberately not migrated.** tikr has never released and
   publishes nothing, so `ci.yml` has no preflight, release, publish or rehearsal
   job. Add them only when a first release is planned.
@@ -71,9 +64,9 @@ whose inputs changed, judged from the PR's changed files. Not started.
   on `ubuntu-latest` using `kryptic-sh/actions/cargo-audit` (v0.6.2), which runs
   plain `cargo audit` and fails only on vulnerabilities (unmaintained and yanked
   crates are warnings). **Do not add it as is:** a bare `cargo audit` would fail
-  here on RUSTSEC-2025-0003 and RUSTSEC-2026-0387, which only `deny.toml`
-  ignores. Whoever adds the job mirrors that ignore list first (an `audit.toml`,
-  with the same reasons).
+  here on RUSTSEC-2025-0003, RUSTSEC-2026-0387 and RUSTSEC-2026-0620, which only
+  `deny.toml` ignores. Whoever adds the job mirrors that ignore list first (an
+  `audit.toml`, with the same reasons).
 
 ## Dependencies
 
@@ -110,6 +103,26 @@ whose inputs changed, judged from the PR's changed files. Not started.
   - **Done when:** `tikr-record` uses jiff, no `chrono::` remains in `src`, and
     the chrono dependency is removed from `crates/tikr-record/Cargo.toml`; the
     ignore is dropped only once polars no longer depends on chrono.
+
+- **Move tikr-binance to ed25519-dalek 3.** (2026-12-14.) `deny.toml` ignores
+  RUSTSEC-2026-0620: `curve25519-dalek` 4.1.3 has a wrong scalar multiplication
+  in its AVX-512 backend, patched only in 5.1.0 or later. The only path is
+  `curve25519-dalek` 4.1.3 ← `ed25519-dalek` 2.2.0 ← `tikr-binance` (checked
+  with `cargo tree --locked -i curve25519-dalek`). 4.1.3 compiles that backend
+  only on a nightly rustc (its `build.rs` sets `--cfg nightly`); tikr's own and
+  CI builds use stable (`rust-toolchain.toml`), so they never include it; only a
+  nightly rustc, or stable with both `RUSTC_BOOTSTRAP=1` and `--cfg nightly`,
+  compiles it in (`--cfg nightly` alone fails to build on stable). The owner
+  decided to ignore it now and upgrade later.
+  - **Why:** the fix is in tikr's own hands, unlike the other ignores, which
+    wait on upstream: move to `ed25519-dalek` 3 with `curve25519-dalek` resolved
+    to 5.1.0 or later. `ed25519-dalek` 3.0.0 requires `^5.0.0`, and 5.0.0 is
+    still affected (patched in 5.1.0), so the lockfile must resolve 5.1.0+.
+  - **Unblocks:** dropping the RUSTSEC-2026-0620 ignore from `deny.toml`.
+  - **Not checked:** the `ed25519-dalek` 3 API changes against `tikr-binance`'s
+    signing code.
+  - **Done when:** no `curve25519-dalek` below 5.1.0 in `Cargo.lock`, and the
+    ignore is removed from `deny.toml`.
 
 - **`deny.toml` ignores RUSTSEC-2026-0387 for now.** `crypto-bigint` 0.5 could
   branch on secret values in subtraction, division and Montgomery
