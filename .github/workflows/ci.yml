@@ -26,6 +26,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
+# Every rust-setup below passes `build-warnings: ''`: its default, `deny`,
+# also makes cargo's own warnings fatal (an unused dependency, a
+# future-incompatibility notice). These checks deny only rustc and clippy
+# warnings, through RUSTFLAGS above and `-D warnings`.
+
 jobs:
   warning:
     name: financial-risk warning present
@@ -56,6 +61,7 @@ jobs:
         with:
           components: rustfmt
           cache: 'false'
+          build-warnings: ''
       - run: cargo fmt --all -- --check
 
   clippy:
@@ -73,6 +79,7 @@ jobs:
       - uses: kryptic-sh/actions/rust-setup@v0.6.1
         with:
           components: clippy
+          build-warnings: ''
       - run:
           cargo clippy --all-targets --all-features --workspace -- -D warnings
 
@@ -89,6 +96,8 @@ jobs:
         with:
           submodules: recursive
       - uses: kryptic-sh/actions/rust-setup@v0.6.1
+        with:
+          build-warnings: ''
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest

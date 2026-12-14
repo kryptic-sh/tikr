@@ -22,6 +22,26 @@ whose inputs changed, judged from the PR's changed files. Not started.
 
 ## CI
 
+- **Turn `build-warnings: deny` back on in the check jobs.** (2026-12-14.) The
+  `rust-setup` steps in `.github/workflows/ci.yml` pass `build-warnings: ''`
+  because its default `deny` made two cargo-level warnings fatal on the branch
+  CI run:
+  - `tikr-hyperliquid` is reported unused in `crates/tikr-paper/Cargo.toml`. It
+    is used by `crates/tikr-paper/tests/smoke.rs`, not by `src/`, so the fix is
+    to move it to `[dev-dependencies]`, not to remove it.
+  - A future-incompatibility notice for `proc-macro-error2` 2.0.1, the crate
+    behind RUSTSEC-2026-0173. It comes in through alloy (`alloy-sol-macro` and
+    `alloy-sol-macro-expander`, via `alloy-sol-types`), not polars. Gone once an
+    alloy release drops it.
+
+  Drop the opt-out once both are done. Not verified: whether anything else would
+  trip `deny`, since no run has had it on past those two.
+
+- **`deny.toml` blames the wrong dependency for RUSTSEC-2026-0173.**
+  (2026-12-14.) Its comment and reason say the crate comes in through "polars
+  (-> polars-error)"; it is alloy (see the entry above). A follow-up:
+  `deny.toml` is outside the CI migration.
+
 - **The migrated checks are unverified, and `cargo-deny` is red regardless.**
   (2026-12-14.) The workflows moved onto `kryptic-sh/actions` without a local
   run. `cargo-deny` already fails on the default branch, in `ci.yml` and
