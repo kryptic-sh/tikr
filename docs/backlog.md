@@ -61,7 +61,7 @@ whose inputs changed, judged from the PR's changed files. Not started.
   kryptic-sh repo we own to run both cargo-deny and cargo-audit in CI. This one
   runs cargo-deny (`.github/workflows/ci.yml` and `cron.yml`) but has no
   cargo-audit job. lyr's `.github/workflows/ci.yml` is the model: an `audit` job
-  on `ubuntu-latest` using `kryptic-sh/actions/cargo-audit` (v0.6.1), which runs
+  on `ubuntu-latest` using `kryptic-sh/actions/cargo-audit` (v0.6.2), which runs
   plain `cargo audit` and fails only on vulnerabilities (unmaintained and yanked
   crates are warnings). **Do not add it as is:** a bare `cargo audit` would fail
   here on RUSTSEC-2025-0003, RUSTSEC-2026-0387, RUSTSEC-2026-0391,
