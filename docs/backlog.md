@@ -29,36 +29,33 @@ whose inputs changed, judged from the PR's changed files. Not started.
   - `tikr-hyperliquid` is reported unused in `crates/tikr-paper/Cargo.toml`. It
     is used by `crates/tikr-paper/tests/smoke.rs`, not by `src/`, so the fix is
     to move it to `[dev-dependencies]`, not to remove it.
-  - A future-incompatibility notice for `proc-macro-error2` 2.0.1, the crate
-    behind RUSTSEC-2026-0173. It comes in through alloy (`alloy-sol-macro` and
-    `alloy-sol-macro-expander`, via `alloy-sol-types`), not polars. Gone once an
-    alloy release drops it.
+  - A future-incompatibility notice for `proc-macro-error2` 2.0.1. The update
+    removed that crate: `Cargo.lock` has no `proc-macro-error2` now, and
+    `alloy-sol-macro` uses `proc-macro-error3` 3.0.1. Whether
+    `proc-macro-error3` or anything else raises a notice is unknown; only a CI
+    run with the opt-out removed can tell.
 
-  Drop the opt-out once both are done. Not verified: whether anything else would
-  trip `deny`, since no run has had it on past those two.
-
-- **`deny.toml` blames the wrong dependency for RUSTSEC-2026-0173.**
-  (2026-12-14.) Its comment and reason say the crate comes in through "polars
-  (-> polars-error)"; it is alloy (see the entry above). A follow-up:
-  `deny.toml` is outside the CI migration.
+  Drop the opt-out once the first is done and a run with `deny` on is clean. Not
+  verified: whether anything else would trip `deny`, since no run has had it on
+  past those two.
 
 - **The migrated checks are unverified, and `cargo-deny` is red.** (2026-12-14.)
   The workflows moved onto `kryptic-sh/actions` without a local run.
   `cargo-deny` failed on the default branch, in `ci.yml` and `cron.yml` alike,
   on RUSTSEC-2026-0543 (chrono unmaintained), now ignored in `deny.toml` (see
   the chrono entry under Dependencies). The same branch run (49243179688) also
-  reported vulnerabilities that no ignore covers: RUSTSEC-2026-0592 (`url`,
-  fixed in 2.5.9), RUSTSEC-2026-0620, and RUSTSEC-2026-0649, -0650 and -0659
-  (`serde_json`, fixed in 1.0.157 and 1.0.156). The `url` and `serde_json` ones
-  are lockfile bumps. RUSTSEC-2026-0620 is `curve25519-dalek` 4.1.3 (an AVX-512
-  scalar multiplication bug), reached through `ed25519-dalek` 2.2.0, which
+  reported vulnerabilities that no ignore covers. The `url` (RUSTSEC-2026-0592)
+  and `serde_json` (RUSTSEC-2026-0649, -0650, -0659) ones were fixed by a
+  lockfile update (`url` 2.5.9, `serde_json` 1.0.157); the one still open is
+  RUSTSEC-2026-0620. It is `curve25519-dalek` 4.1.3 (an AVX-512 scalar
+  multiplication bug), reached through `ed25519-dalek` 2.2.0, which
   `tikr-binance` uses directly; it is patched only in 5.1.0 or later, so fixing
   it is a major-version change of `tikr-binance`'s `ed25519-dalek`, which needs
   the owner's decision. It only affects the AVX-512 backend, which is built only
   on nightly; `rust-toolchain.toml` pins `channel = "stable"`, so tikr never
   builds the affected backend, which is why the decision is not urgent.
-  `CI result` stays red until all of these are resolved. Once `cargo-deny` is
-  green, read the first run of both workflows: the `CI result` job, the pinned
+  `CI result` stays red until that one is resolved. Once `cargo-deny` is green,
+  read the first run of both workflows: the `CI result` job, the pinned
   `cargo-machete` and `cargo-deny` binaries (the old steps used
   `bnjbvr/cargo-machete@main` and the cargo-deny action), and `rust-setup`
   reading `rust-toolchain.toml`. Then make `CI result` the required check on
@@ -74,10 +71,9 @@ whose inputs changed, judged from the PR's changed files. Not started.
   on `ubuntu-latest` using `kryptic-sh/actions/cargo-audit` (v0.6.2), which runs
   plain `cargo audit` and fails only on vulnerabilities (unmaintained and yanked
   crates are warnings). **Do not add it as is:** a bare `cargo audit` would fail
-  here on RUSTSEC-2025-0003, RUSTSEC-2026-0387, RUSTSEC-2026-0391,
-  RUSTSEC-2026-0398 and RUSTSEC-2026-0403, which only `deny.toml` ignores.
-  Whoever adds the job mirrors that ignore list first (an `audit.toml`, with the
-  same reasons).
+  here on RUSTSEC-2025-0003 and RUSTSEC-2026-0387, which only `deny.toml`
+  ignores. Whoever adds the job mirrors that ignore list first (an `audit.toml`,
+  with the same reasons).
 
 ## Dependencies
 
@@ -120,16 +116,14 @@ whose inputs changed, judged from the PR's changed files. Not started.
   multiplication, and only 0.7.6+ is fixed. tikr reaches it through
   `alloy-signer-local` (the Hyperliquid signer in `tikr-hyperliquid`) →
   `alloy-signer` → `k256` 0.13 → `elliptic-curve` 0.13, and the latest
-  `alloy-signer`, 2.5.0 (checked 2026-10-28), still requires `k256` ^0.13. Not
+  `alloy-signer`, 2.8.0 (checked 2026-12-14), still requires `k256` ^0.13. Not
   analysed: which of the affected operations k256 0.13 signing actually reaches.
   Once an alloy release moves to `k256` 0.14, bump alloy and drop the ignore.
 
-- **`deny.toml` ignores RUSTSEC-2026-0391, -0398 and -0403 (zstd) for now.**
-  They are fixed only in `zstd` 0.14.3 and `zstd-safe` 8.2.0, and
-  `polars-parquet` requires `zstd` ^0.13 in both the resolved 0.43.1 and the
-  latest 0.55.2 (checked 2026-10-28). Read from `polars-parquet` 0.43.1's
-  source, none is reachable: it depends on `zstd` with default features off, so
-  the `legacy` (0403) and `seekable` (0398) features are not compiled, and it
-  calls only `zstd::bulk::compress_to_buffer` and `zstd::Decoder::new`, never a
-  `with_context` constructor (0391). Re-check that reading on any polars bump,
-  and drop the ignores once polars moves to `zstd` 0.14.3+.
+- **The lockfile update made two changes worth knowing.** (2026-12-14.)
+  - `generic-array` went from 0.14.9 to 0.14.7: a downgrade, because
+    `crypto-common` 0.1.7 pins `=0.14.7`.
+  - `zstd-sys` 2.2.0 bundles libzstd 1.6.0 (it was 1.5.7) under
+    `polars-parquet`. It is expected to be compatible, since the zstd frame
+    format is stable, but that was not verified; replay a recording or a
+    backtest to sanity-check it.
