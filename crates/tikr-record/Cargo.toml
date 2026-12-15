@@ -32,4 +32,4 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 # Direct dep so the recorder can install a CryptoProvider before any TLS
 # use — reqwest's rustls-tls + tokio-tungstenite's rustls-tls-webpki-roots
 # pull conflicting provider defaults, leaving rustls 0.23 ambiguous at runtime.
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }

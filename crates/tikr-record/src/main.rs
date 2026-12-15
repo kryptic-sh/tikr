@@ -74,9 +74,9 @@ const FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 #[tokio::main]
 async fn main() {
     // reqwest + tokio-tungstenite both pull rustls 0.23 with different
-    // provider defaults; install ring explicitly so TLS handshakes don't
-    // panic at first use.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // provider defaults; install aws-lc-rs explicitly so TLS handshakes
+    // don't panic at first use.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // Default log level: INFO in release (so per-flush + lifecycle lines are
     // visible without forcing RUST_LOG), DEBUG in debug. RUST_LOG overrides
     // when set (e.g. `RUST_LOG=warn` to quiet it, or

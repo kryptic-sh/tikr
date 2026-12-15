@@ -20,6 +20,11 @@ All notable changes to this project will be documented in this file. Follows
 - The root `run` launcher now starts the supported `tikr` application from
   configuration files and stores logs in an atomically created owner-only
   directory.
+- The `tikr` and `tikr-record` binaries now install the `aws-lc-rs` rustls
+  crypto provider at startup instead of the deprecated `ring` provider. Hybrid
+  post-quantum key exchange (X25519MLKEM768) is offered first; whether it is
+  used depends on the exchange's servers. `tikr-paper`'s compare binary still
+  uses `ring`, through reqwest's fallback.
 
 ### Fixed
 
