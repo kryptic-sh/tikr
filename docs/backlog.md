@@ -140,3 +140,19 @@ whose inputs changed, judged from the PR's changed files. Not started.
     `polars-parquet`. It is expected to be compatible, since the zstd frame
     format is stable, but that was not verified; replay a recording or a
     backtest to sanity-check it.
+- **`run_spot` and `run_live` panic at their first `wss://` connect.**
+  (2026-12-15.) rustls is built with both the `aws_lc_rs` and `ring` providers
+  (the first from tikr's own manifests, the second from reqwest's `rustls-tls`),
+  and with both on, `ClientConfig::builder()` panics unless a process default is
+  installed. The `tikr` and `tikr-record` binaries install aws-lc-rs first thing
+  in `main`. The examples `tikr-binance/examples/run_spot.rs` and
+  `tikr-hyperliquid/examples/run_live.rs` install nothing, and tokio-tungstenite
+  builds its TLS config that way on each connect. `run_spot` always panics;
+  `run_live` only in a workspace or `--all-targets` build. This predates the
+  aws-lc-rs switch: the old dev-dependency already turned `aws_lc_rs` on. Fix:
+  call `rustls::crypto::aws_lc_rs::default_provider().install_default()` at the
+  top of each example's `main`. Found by review, not run.
+- **Unused `rustls` dev-dependencies in tikr-binance and tikr-bybit.**
+  (2026-12-15.) Neither crate's code names `rustls`; the dev-dependency only
+  sets provider features. Removing it changes which providers those crates' test
+  builds compile in, so check the examples above first.
