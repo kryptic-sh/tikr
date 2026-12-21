@@ -2,7 +2,7 @@ name: CI
 
 # The checks run on pull requests, on pushes to main and on `v*` tags, with
 # their setup and dependency checks from the shared actions of
-# kryptic-sh/actions, pinned to an exact tag. tikr publishes nothing, so
+# kryptic-sh/actions, pinned by commit. tikr publishes nothing, so
 # there is no release job here. `CI result` is the one check to require.
 
 on:
@@ -20,11 +20,22 @@ env:
   # shows up here rather than on a runner default change.
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
 
-# A newer push to the same ref cancels the run in progress, which saves the
-# macOS and Windows runners; a tag's run is never cancelled.
+# A superseded run is cancelled only where that is safe. Each pull request has
+# one group and pushes to a branch share another, so a newer push cancels the
+# older queued or running one: superseded pushes held the org's shared runners
+# for hours. A newer push to main cancels the bump commit's run too, so push
+# nothing to main between a release's bump commit and its tag. A tag push is
+# the release and must finish, and a workflow_dispatch is started by hand, so
+# both keep their own group per ref and sha and are never cancelled.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+  group: >-
+    ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' &&
+    github.event.pull_request.number || (github.event_name == 'push' &&
+    github.ref_type == 'branch' && github.ref) || format('{0}-{1}', github.ref,
+    github.sha) }}
+  cancel-in-progress: >-
+    ${{ github.event_name == 'pull_request' || (github.event_name == 'push' &&
+    github.ref_type == 'branch') }}
 
 # Every rust-setup below passes `build-warnings: ''`: its default, `deny`,
 # also makes cargo's own warnings fatal (an unused dependency, a
@@ -57,7 +68,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
-      - uses: kryptic-sh/actions/rust-setup@v0.6.2
+      - uses: kryptic-sh/actions/rust-setup@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
         with:
           components: rustfmt
           cache: 'false'
@@ -76,7 +87,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
-      - uses: kryptic-sh/actions/rust-setup@v0.6.2
+      - uses: kryptic-sh/actions/rust-setup@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
         with:
           components: clippy
           build-warnings: ''
@@ -95,7 +106,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
-      - uses: kryptic-sh/actions/rust-setup@v0.6.2
+      - uses: kryptic-sh/actions/rust-setup@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
         with:
           build-warnings: ''
       - uses: taiki-e/install-action@v2
@@ -112,7 +123,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
-      - uses: kryptic-sh/actions/cargo-deny@v0.6.2
+      - uses: kryptic-sh/actions/cargo-deny@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
 
   machete:
     name: cargo-machete
@@ -122,7 +133,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
-      - uses: kryptic-sh/actions/machete@v0.6.2
+      - uses: kryptic-sh/actions/machete@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
 
   launcher-shellcheck:
     name: launcher shell syntax check
@@ -144,6 +155,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: kryptic-sh/actions/ci-verdict@v0.6.2
+      - uses: kryptic-sh/actions/ci-verdict@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
         with:
           needs: ${{ toJSON(needs) }}

@@ -19,5 +19,5 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
-      - uses: kryptic-sh/actions/rust-setup@v0.6.2
-      - uses: kryptic-sh/actions/cargo-deny@v0.6.2
+      - uses: kryptic-sh/actions/rust-setup@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
+      - uses: kryptic-sh/actions/cargo-deny@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
