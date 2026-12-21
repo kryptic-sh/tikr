@@ -57,7 +57,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
-      - uses: kryptic-sh/actions/rust-setup@v0.6.2
+      - uses: kryptic-sh/actions/rust-setup@v0.6.4
         with:
           components: rustfmt
           cache: 'false'
@@ -76,7 +76,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
-      - uses: kryptic-sh/actions/rust-setup@v0.6.2
+      - uses: kryptic-sh/actions/rust-setup@v0.6.4
         with:
           components: clippy
           build-warnings: ''
@@ -95,7 +95,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
-      - uses: kryptic-sh/actions/rust-setup@v0.6.2
+      - uses: kryptic-sh/actions/rust-setup@v0.6.4
         with:
           build-warnings: ''
       - uses: taiki-e/install-action@v2
@@ -112,7 +112,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
-      - uses: kryptic-sh/actions/cargo-deny@v0.6.2
+      - uses: kryptic-sh/actions/cargo-deny@v0.6.4
 
   machete:
     name: cargo-machete
@@ -122,7 +122,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
-      - uses: kryptic-sh/actions/machete@v0.6.2
+      - uses: kryptic-sh/actions/machete@v0.6.4
 
   launcher-shellcheck:
     name: launcher shell syntax check
@@ -144,6 +144,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: kryptic-sh/actions/ci-verdict@v0.6.2
+      - uses: kryptic-sh/actions/ci-verdict@v0.6.4
         with:
           needs: ${{ toJSON(needs) }}
