@@ -1,7 +1,8 @@
 # 01 — CI on the shared actions
 
-tikr's checks move onto the shared actions of kryptic-sh/actions, pinned to an
-exact tag that Dependabot's `github-actions` ecosystem bumps.
+tikr's checks move onto the shared actions of kryptic-sh/actions, pinned by
+commit SHA with a `# vX.Y.Z` comment, which Dependabot's `github-actions`
+ecosystem bumps along with the comment.
 
 ## Scope
 
