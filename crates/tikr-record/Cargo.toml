@@ -26,10 +26,10 @@ polars = { version = "0.43", default-features = false, features = ["parquet", "l
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
 futures = "0.3"
 clap = { version = "4", features = ["derive"] }
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
 # Direct dep so the recorder can install a CryptoProvider before any TLS
 # use — reqwest's rustls-tls + tokio-tungstenite's rustls-tls-webpki-roots
 # pull conflicting provider defaults, leaving rustls 0.23 ambiguous at runtime.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }

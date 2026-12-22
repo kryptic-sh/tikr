@@ -25,6 +25,10 @@ All notable changes to this project will be documented in this file. Follows
   post-quantum key exchange (X25519MLKEM768) is offered first; whether it is
   used depends on the exchange's servers. `tikr-paper`'s compare binary still
   uses `ring`, through reqwest's fallback.
+- `tikr-record` now takes its output file name stamp (`YYYYMMDD_HHMMSS`, UTC)
+  from `jiff` instead of `chrono`, which RUSTSEC-2026-0543 marks unmaintained.
+  File names are unchanged. chrono remains in the build through `polars-arrow`,
+  so the `deny.toml` ignore stays.
 
 ### Fixed
 

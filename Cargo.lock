@@ -5787,9 +5787,9 @@ dependencies = [
 name = "tikr-record"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "clap",
  "futures",
+ "jiff 1.1.1",
  "polars",
  "rust_decimal",
  "rustls",

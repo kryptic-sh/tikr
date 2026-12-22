@@ -9,7 +9,6 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
 use clap::{Parser, ValueEnum};
 use futures::StreamExt;
 use polars::prelude::*;
@@ -469,7 +468,7 @@ impl Recorder {
         if self.book_buf.is_empty() && self.trade_buf.is_empty() && self.mark_buf.is_empty() {
             return Ok(());
         }
-        let stamp = Utc::now().format("%Y%m%d_%H%M%S").to_string();
+        let stamp = file_stamp(jiff::Timestamp::now());
 
         if !self.book_buf.is_empty() {
             let path = self
@@ -502,6 +501,13 @@ impl Recorder {
         self.last_flush = Instant::now();
         Ok(())
     }
+}
+
+/// Stamp embedded in each flush's file names: the UTC wall-clock time to the
+/// second, as `YYYYMMDD_HHMMSS`. Replay orders files by path, so this must
+/// stay fixed-width and sort chronologically.
+fn file_stamp(ts: jiff::Timestamp) -> String {
+    ts.strftime("%Y%m%d_%H%M%S").to_string()
 }
 
 fn decimal_to_f64(d: tikr_core::Decimal) -> f64 {
@@ -559,4 +565,29 @@ fn write_trades_parquet(path: &Path, rows: &[TradeRow]) -> PolarsResult<()> {
     let file = std::fs::File::create(path).map_err(PolarsError::from)?;
     ParquetWriter::new(file).finish(&mut df)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_stamp;
+    use jiff::Timestamp;
+
+    #[test]
+    fn file_stamp_is_utc_yyyymmdd_hhmmss() {
+        let ts = Timestamp::from_second(1_700_000_000).unwrap();
+        assert_eq!(file_stamp(ts), "20231114_221320");
+    }
+
+    #[test]
+    fn file_stamp_zero_pads_every_field() {
+        let ts = Timestamp::from_second(1_704_164_645).unwrap();
+        assert_eq!(file_stamp(ts), "20240102_030405");
+        assert_eq!(file_stamp(Timestamp::UNIX_EPOCH), "19700101_000000");
+    }
+
+    #[test]
+    fn file_stamp_truncates_subseconds() {
+        let ts = Timestamp::new(1_704_164_645, 999_999_999).unwrap();
+        assert_eq!(file_stamp(ts), "20240102_030405");
+    }
 }
