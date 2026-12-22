@@ -6,13 +6,12 @@ ecosystem bumps along with the comment.
 
 ## Scope
 
-- `rust-setup` replaces the hand-rolled toolchain and cache steps, with no
-  `toolchain` input so `rust-toolchain.toml` is honoured.
-- `cargo-deny` and `machete` replace their third-party steps, in `ci.yml` and
-  the `cargo-deny` run of `cron.yml`.
+- `ci.yml` runs one check job per OS on `rust-checks`, with no `toolchain` input
+  so `rust-toolchain.toml` is honoured. The `linux` job also runs rustfmt,
+  `cargo deny`, `cargo machete` and the `run` launcher's syntax check.
+- The `cargo-deny` run of `cron.yml` uses `rust-setup` and `cargo-deny`.
 - `ci-verdict` gives a `CI result` job over every check job.
-- The `warning` and `launcher-shellcheck` jobs and every other check stay as
-  they were.
+- The `warning` job stays a job of its own, gating the check jobs.
 
 ## Not in scope
 
@@ -21,8 +20,5 @@ release, publish, rehearsal or tag-status job and no `release` environment.
 
 ## Done when
 
-The first `ci.yml` and `cron.yml` runs on the default branch are green and
-`CI result` is the required check. `cargo-deny` is red on the default branch
-before this phase, on RUSTSEC-2026-0543 (chrono unmaintained); that needs the
-chrono decision in `docs/backlog.md` first, or an ignore with a reason. Then
-close this phase: delete this file and mark its index line done.
+`CI result` is the required check on `main`. Then close this phase: delete this
+file and mark its index line done.

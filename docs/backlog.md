@@ -22,10 +22,10 @@ whose inputs changed, judged from the PR's changed files. Not started.
 
 ## CI
 
-- **Turn `build-warnings: deny` back on in the check jobs.** (2026-12-14.) The
-  `rust-setup` steps in `.github/workflows/ci.yml` pass `build-warnings: ''`
-  because its default `deny` made two cargo-level warnings fatal on the branch
-  CI run:
+- **Let CI deny cargo's own warnings again.** (2026-12-14.)
+  `.github/workflows/ci.yml` sets `CARGO_BUILD_WARNINGS: warn` because
+  `rust-checks` sets `deny`, and the same default in `rust-setup` made two
+  cargo-level warnings fatal on a branch CI run:
   - `tikr-hyperliquid` is reported unused in `crates/tikr-paper/Cargo.toml`. It
     is used by `crates/tikr-paper/tests/smoke.rs`, not by `src/`, so the fix is
     to move it to `[dev-dependencies]`, not to remove it.
@@ -35,38 +35,28 @@ whose inputs changed, judged from the PR's changed files. Not started.
     `proc-macro-error3` or anything else raises a notice is unknown; only a CI
     run with the opt-out removed can tell.
 
-  Drop the opt-out once the first is done and a run with `deny` on is clean. Not
+  Drop the variable once the first is done and a run without it is clean. Not
   verified: whether anything else would trip `deny`, since no run has had it on
   past those two.
 
-- **The migrated checks are unverified, and `cargo-deny` should now pass.**
-  (2026-12-14.) The workflows moved onto `kryptic-sh/actions` without a local
-  run. `cargo-deny` failed on the default branch, in `ci.yml` and `cron.yml`
-  alike, on RUSTSEC-2026-0543 (chrono unmaintained), now ignored in `deny.toml`
-  (see the chrono entry under Dependencies). The same branch run (49243179688)
-  also reported vulnerabilities that no ignore covers. The `url`
-  (RUSTSEC-2026-0592) and `serde_json` (RUSTSEC-2026-0649, -0650, -0659) ones
-  were fixed by a lockfile update (`url` 2.5.9, `serde_json` 1.0.157), and
-  RUSTSEC-2026-0620 is now ignored in `deny.toml` (see the `ed25519-dalek` entry
-  under Dependencies). Once `cargo-deny` is green, read the first run of both
-  workflows: the `CI result` job, the pinned `cargo-machete` and `cargo-deny`
-  binaries (the old steps used `bnjbvr/cargo-machete@main` and the cargo-deny
-  action), and `rust-setup` reading `rust-toolchain.toml`. Then make `CI result`
-  the required check on `main`.
+- **Make `CI result` the required check on `main`.** (2026-12-14.) The `main`
+  ruleset only blocks deletion and non-fast-forward pushes (read with `gh api`,
+  2026-12-22), and there is no classic branch protection. Then close phase 01:
+  delete `docs/plan/01-shared-ci-actions.md` and mark its line in
+  `docs/plan/00-index.md` done.
 - **Release jobs are deliberately not migrated.** tikr has never released and
   publishes nothing, so `ci.yml` has no preflight, release, publish or rehearsal
   job. Add them only when a first release is planned.
 
-- **Add a cargo-audit job to CI.** (2026-11-28.) The owner wants every
-  kryptic-sh repo we own to run both cargo-deny and cargo-audit in CI. This one
-  runs cargo-deny (`.github/workflows/ci.yml` and `cron.yml`) but has no
-  cargo-audit job. lyr's `.github/workflows/ci.yml` is the model: an `audit` job
-  on `ubuntu-latest` using `kryptic-sh/actions/cargo-audit` (v0.6.2), which runs
-  plain `cargo audit` and fails only on vulnerabilities (unmaintained and yanked
-  crates are warnings). **Do not add it as is:** a bare `cargo audit` would fail
-  here on RUSTSEC-2025-0003, RUSTSEC-2026-0387 and RUSTSEC-2026-0620, which only
-  `deny.toml` ignores. Whoever adds the job mirrors that ignore list first (an
-  `audit.toml`, with the same reasons).
+- **Add cargo-audit to CI.** (2026-11-28.) The owner wants every kryptic-sh repo
+  we own to run both cargo-deny and cargo-audit in CI. This one runs cargo-deny
+  (the `linux` job of `.github/workflows/ci.yml`, and `cron.yml`) but not
+  cargo-audit. Turning it on is `audit: 'true'` on that job's `rust-checks`
+  step, which runs plain `cargo audit` and fails only on vulnerabilities
+  (unmaintained and yanked crates are warnings). cargo-audit does not read
+  `deny.toml`, so RUSTSEC-2025-0003, RUSTSEC-2026-0387 and RUSTSEC-2026-0620
+  need the same ignores, with their reasons, in a `.cargo/audit.toml` first, or
+  the job goes red. Not run yet, so whether it reports others is unknown.
 
 ## Dependencies
 

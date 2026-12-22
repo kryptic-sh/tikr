@@ -1,9 +1,10 @@
 name: CI
 
-# The checks run on pull requests, on pushes to main and on `v*` tags, with
-# their setup and dependency checks from the shared actions of
-# kryptic-sh/actions, pinned by commit. tikr publishes nothing, so
-# there is no release job here. `CI result` is the one check to require.
+# The checks run on pull requests, on pushes to main and on `v*` tags: one
+# check job per OS, on the shared rust-checks action of kryptic-sh/actions,
+# pinned by commit, behind the job that checks the financial-risk warning. tikr
+# publishes nothing, so there is no release job here. `CI result` is the one
+# check to require.
 
 on:
   pull_request:
@@ -16,6 +17,11 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: '-D warnings'
   RUST_BACKTRACE: '1'
+  # rust-checks denies cargo's own warnings too (an unused dependency, a
+  # future-incompatibility notice) unless this is already set. These checks
+  # deny only rustc and clippy warnings, through RUSTFLAGS above and clippy's
+  # `-D warnings`.
+  CARGO_BUILD_WARNINGS: warn
   # Run JavaScript-based actions on Node 24, so an upstream incompatibility
   # shows up here rather than on a runner default change.
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
@@ -37,11 +43,6 @@ concurrency:
     ${{ github.event_name == 'pull_request' || (github.event_name == 'push' &&
     github.ref_type == 'branch') }}
 
-# Every rust-setup below passes `build-warnings: ''`: its default, `deny`,
-# also makes cargo's own warnings fatal (an unused dependency, a
-# future-incompatibility notice). These checks deny only rustc and clippy
-# warnings, through RUSTFLAGS above and `-D warnings`.
-
 jobs:
   warning:
     name: financial-risk warning present
@@ -49,8 +50,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       # Sentinels are stable phrases unique to the warning block. Any
-      # rewording must keep them. Fail-fast: all downstream jobs depend on
-      # this so a stripped warning blocks fmt/clippy/test/etc.
+      # rewording must keep them. Fail-fast: the check jobs depend on this so
+      # a stripped warning blocks them all.
       - name: README has financial-risk warning
         run: grep -F 'READ THIS FIRST — FINANCIAL RISK WARNING' README.md
       - name: README has user-liability clause
@@ -60,97 +61,65 @@ jobs:
       - name: LICENSE has user-liability clause
         run: grep -F 'YOU ARE 100% RESPONSIBLE' LICENSE
 
-  fmt:
-    name: cargo fmt --check
+  # The checks that run on every OS are one job per OS, because macOS runners
+  # are scarce and a job per check queues for one each time. `rust-checks` runs
+  # clippy, the build, the tests and the doc tests. Rustfmt, cargo-machete and
+  # cargo-deny give the same verdict on every OS, and the `run` launcher is a
+  # bash script, so only this job checks those; the launcher check runs even
+  # when a check before it failed.
+  linux:
+    name: Linux (fmt, clippy, tests, machete, deny, launcher)
     needs: warning
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
-      - uses: kryptic-sh/actions/rust-setup@65098181195a7b93a1ff7e4c8ce8c8332a4591e5 # v0.8.1
+      - id: checks
+        uses: kryptic-sh/actions/rust-checks@65098181195a7b93a1ff7e4c8ce8c8332a4591e5 # v0.8.1
         with:
-          components: rustfmt
-          cache: 'false'
-          build-warnings: ''
-      - run: cargo fmt --all -- --check
-
-  clippy:
-    name: cargo clippy (${{ matrix.os }})
-    needs: warning
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: recursive
-      - uses: kryptic-sh/actions/rust-setup@65098181195a7b93a1ff7e4c8ce8c8332a4591e5 # v0.8.1
-        with:
-          components: clippy
-          build-warnings: ''
-      - run:
-          cargo clippy --all-targets --all-features --workspace -- -D warnings
-
-  test:
-    name: cargo test (${{ matrix.os }})
-    needs: warning
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: recursive
-      - uses: kryptic-sh/actions/rust-setup@65098181195a7b93a1ff7e4c8ce8c8332a4591e5 # v0.8.1
-        with:
-          build-warnings: ''
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: nextest
-      - run: cargo nextest run --workspace --all-features
-      - run: cargo test --doc --workspace --all-features
-
-  deny:
-    name: cargo-deny
-    needs: warning
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: recursive
-      - uses: kryptic-sh/actions/cargo-deny@65098181195a7b93a1ff7e4c8ce8c8332a4591e5 # v0.8.1
-
-  machete:
-    name: cargo-machete
-    needs: warning
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: recursive
-      - uses: kryptic-sh/actions/machete@65098181195a7b93a1ff7e4c8ce8c8332a4591e5 # v0.8.1
-
-  launcher-shellcheck:
-    name: launcher shell syntax check
-    needs: warning
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: recursive
-      - name: bash -n run
+          all-features: 'true'
+          extra-clippy-args: --all-features
+          fmt: 'true'
+          machete: 'true'
+          deny: 'true'
+      - name: Launcher shell syntax check
+        if: ${{ !cancelled() && steps.checks.outputs.setup-ok == 'true' }}
         run: bash -n run
+
+  # The `linux` job's checks that depend on the OS.
+  windows:
+    name: Windows (clippy, tests)
+    needs: warning
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: kryptic-sh/actions/rust-checks@65098181195a7b93a1ff7e4c8ce8c8332a4591e5 # v0.8.1
+        with:
+          all-features: 'true'
+          extra-clippy-args: --all-features
+
+  # The `linux` job's checks that depend on the OS.
+  macos:
+    name: macOS (clippy, tests)
+    needs: warning
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: kryptic-sh/actions/rust-checks@65098181195a7b93a1ff7e4c8ce8c8332a4591e5 # v0.8.1
+        with:
+          all-features: 'true'
+          extra-clippy-args: --all-features
 
   # The workflow's verdict, the one check to require on a pull request:
   # every check job must succeed.
   ci-result:
     name: CI result
-    needs: [warning, fmt, clippy, test, deny, machete, launcher-shellcheck]
+    needs: [warning, linux, windows, macos]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
