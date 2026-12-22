@@ -25,11 +25,10 @@ ignore = [
   # which of the affected operations k256 signing reaches. Revisit when alloy
   # moves to k256 0.14.
   { id = "RUSTSEC-2026-0387", reason = "transitive via alloy-signer; no alloy release off crypto-bigint 0.5 yet" },
-  # chrono: marked unmaintained, no patched release. Used directly by
-  # tikr-record (output file name stamp) and pulled in by polars-arrow. tikr
-  # will migrate its own use to jiff (see docs/backlog.md); the polars-arrow
-  # copy stays until polars moves off chrono.
-  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no fix; tikr migrates to jiff, polars-arrow still pulls it in" },
+  # chrono: marked unmaintained, no patched release. Pulled in only by
+  # polars-arrow (tikr's own crates use jiff), so it stays until polars moves
+  # off chrono (see docs/backlog.md).
+  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no fix; only polars-arrow still pulls it in" },
   # curve25519-dalek 4.1.3: wrong scalar multiplication in its AVX-512
   # backend. Its build.rs sets `--cfg nightly` only on a nightly rustc, and
   # src/backend/mod.rs compiles in and selects the AVX-512 backend only under

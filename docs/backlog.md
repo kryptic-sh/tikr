@@ -79,30 +79,12 @@ whose inputs changed, judged from the PR's changed files. Not started.
   dependencies, each needing review, versus advisories and new releases waiting
   until someone runs an update.
 
-- **Migrate from chrono to jiff.** (2026-12-14.) RUSTSEC-2026-0543 marks every
-  chrono version unmaintained, with no patched release; its maintainer
-  soft-deprecated chrono in chronotope/chrono#1768 and recommends jiff. The
-  owner decided to migrate, and `deny.toml` ignores the advisory with a reason
-  until then (kryptic-sh/lyr is moving the same way).
-  - **Where chrono is used:** one file, `crates/tikr-record/src/main.rs` (the
-    only `chrono::` use under any crate's `src`), which stamps the output file
-    name with `Utc::now().format("%Y%m%d_%H%M%S")`. The dependency is declared
-    in `crates/tikr-record/Cargo.toml` (`default-features = false`, feature
-    `clock`). `jiff::Timestamp::now().strftime(..)` is the likely replacement;
-    check that the format output matches.
-  - **Not enough alone:** `cargo tree -i chrono --locked -e normal` shows chrono
-    0.4.44 also reached through `polars-arrow` 0.43.1, so the built graph keeps
-    it, and the `deny.toml` ignore stays, until polars drops chrono.
-    `Cargo.lock` also lists chrono under `polars-core`, `polars-ops`,
-    `polars-plan`, `polars-time` and `serde_with`, but those are optional edges
-    nothing enables. In the built graph (all targets, all features) only
-    `polars-arrow` 0.43.1, where chrono is required, and `tikr-record` depend on
-    it: `polars-time` is not built at all, and `serde_with` is built through
-    `alloy-eips` with its chrono feature off. cargo-deny checks the built graph,
-    so for the ignore only `polars-arrow` matters.
-  - **Done when:** `tikr-record` uses jiff, no `chrono::` remains in `src`, and
-    the chrono dependency is removed from `crates/tikr-record/Cargo.toml`; the
-    ignore is dropped only once polars no longer depends on chrono.
+- **A newer polars might drop the remaining chrono dependency.** (2026-12-22.)
+  RUSTSEC-2026-0543 marks chrono unmaintained and `deny.toml` ignores it. tikr's
+  own crates no longer use it; `cargo tree --offline -i chrono` shows the only
+  path is `polars-arrow` 0.43.1 under `polars` 0.43.1 (`tikr-backtest` and
+  `tikr-record`). Not checked: whether a newer polars still depends on chrono.
+  - **Done when:** no chrono in the built graph and the ignore is removed.
 
 - **Move tikr-binance to ed25519-dalek 3.** (2026-12-14.) `deny.toml` ignores
   RUSTSEC-2026-0620: `curve25519-dalek` 4.1.3 has a wrong scalar multiplication
