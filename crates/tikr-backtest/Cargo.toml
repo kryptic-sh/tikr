@@ -9,8 +9,8 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 rust-version.workspace = true
-homepage.workspace = true
 readme.workspace = true
+publish = false
 
 # This crate is now library-only: the parquet replay engine + FillSim +
 # P&L accounting consumed by tikr-paper's `compare` runner and apps/tikr.
