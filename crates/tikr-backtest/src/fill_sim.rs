@@ -5,7 +5,7 @@
 //! [issue #11]: https://github.com/kryptic-sh/tikr/issues/11
 
 use std::collections::HashMap;
-use std::collections::HashSet;
+use std::collections::VecDeque;
 
 use tikr_core::{
     Decimal, Fill, MarketEvent, Notional, Price, Side, Size, Snapshot, Symbol, TimeInForce,
@@ -25,6 +25,11 @@ pub struct VenueFees {
     /// Taker fee in basis points (always positive in practice).
     pub taker_bps: u32,
 }
+
+/// How many manager order ids are remembered. The runner has one take-profit
+/// out at a time and places at most one a status tick, so an id is still known
+/// long after its order is gone.
+const MANAGER_KEPT: usize = 256;
 
 /// Binance's per-symbol `MAX_NUM_ORDERS` exchange filter: the maximum number
 /// of simultaneously-open (resting) orders allowed on a single symbol. 200 on
@@ -318,8 +323,9 @@ pub struct FillSim {
     /// not the strategy. These are hidden from the strategy-facing views
     /// (`live_quotes_for`, `open_quotes`, `committed_notional_by_side`) so the
     /// strategy never sees, re-quotes against, or cancels them. The runner still
-    /// sees them via `all_live_quotes_for` for its own fill tracking.
-    manager_ids: HashSet<QuoteId>,
+    /// sees them via `all_live_quotes_for` for its own fill tracking. The
+    /// oldest is forgotten past [`MANAGER_KEPT`].
+    manager_ids: VecDeque<QuoteId>,
     book_state: HashMap<Symbol, BookState>,
     /// Intents rejected during the last `apply_pending` pass (post-only
     /// crosses the touch). Paper-mode runner drains this after each
@@ -407,7 +413,7 @@ impl FillSim {
             diag: FillDiag::default(),
             pending: Vec::new(),
             live_quotes: Vec::new(),
-            manager_ids: HashSet::new(),
+            manager_ids: VecDeque::new(),
             book_state: HashMap::new(),
             pending_rejections: Vec::new(),
             position_units: HashMap::new(),
@@ -560,19 +566,26 @@ impl FillSim {
 
     /// Tag an order id as MANAGER-owned (take-profit / bagger) — hidden from the
     /// strategy-facing views. Call right after placing a runner-level order.
+    /// The mark is kept after the order is gone, as a listing may still have it
+    /// after its cancel.
     pub fn mark_manager(&mut self, id: QuoteId) {
-        self.manager_ids.insert(id);
+        if self.manager_ids.contains(&id) {
+            return;
+        }
+        if self.manager_ids.len() == MANAGER_KEPT {
+            self.manager_ids.pop_front();
+        }
+        self.manager_ids.push_back(id);
     }
 
-    /// Untag a manager order (it resolved — filled/cancelled). Keeps the set
-    /// bounded; safe to call with an unknown id.
-    pub fn unmark_manager(&mut self, id: QuoteId) {
-        self.manager_ids.remove(&id);
+    /// Whether `id` is tagged as MANAGER-owned ([`Self::mark_manager`]).
+    pub fn is_manager(&self, id: QuoteId) -> bool {
+        self.manager_ids.contains(&id)
     }
 
     /// ALL live quotes for `symbol`, INCLUDING manager orders — for the runner's
-    /// own order-lifecycle tracking (e.g. detecting a take-profit fill). The
-    /// strategy must NOT use this; it should see only [`Self::live_quotes_for`].
+    /// own order-lifecycle tracking. The strategy must NOT use this; it should
+    /// see only [`Self::live_quotes_for`].
     pub fn all_live_quotes_for(&self, symbol: &Symbol) -> Vec<(QuoteId, QuoteIntent)> {
         self.live_quotes
             .iter()
@@ -1042,19 +1055,11 @@ impl FillSim {
                 }
                 Op::Cancel(id) => self.cancel_id(id),
                 Op::CancelAll => {
-                    // Strategy-issued CancelAll must not remove MANAGER-owned
-                    // resting orders (take-profit / bagger) — same invariant
-                    // as `drop_quotes_for`: dropping a manager id here would
-                    // false-latch the runner's fill detection (id-absence ==
-                    // "the TP filled"). `Action::CancelAll` carries no symbol
-                    // to scope by, but every `FillSim` instance is
-                    // single-symbol in practice (`tikr_backtest::runner::run`
-                    // and `tikr_paper::runner::run` both take one fixed
-                    // `symbol` for the whole run — see their doc comments),
-                    // so the real bug here was manager exposure, not
-                    // cross-symbol leakage.
-                    self.live_quotes
-                        .retain(|q| self.manager_ids.contains(&q.id));
+                    // `Action::CancelAll` carries no symbol to scope by, but
+                    // every `FillSim` instance is single-symbol in practice
+                    // (`tikr_backtest::runner::run` and
+                    // `tikr_paper::runner::run` both take one fixed `symbol`).
+                    self.live_quotes.clear();
                     self.committed_dirty = true;
                 }
             }
@@ -1400,25 +1405,14 @@ impl FillSim {
     }
 
     /// Live mode: venue confirmed all symbol orders were cancelled. Drop all
-    /// matching live and in-flight quotes from the local mirror immediately.
-    /// MANAGER-owned entries (runner take-profit / bagger) survive: a
-    /// strategy-triggered cancel-all must not make the runner's TP id vanish
-    /// from the mirror — id-absence is how the runner detects a TP *fill*,
-    /// so dropping it here would false-latch `tp_taken`. The runner cancels
-    /// its own orders explicitly via [`Self::drop_quote`].
+    /// matching live and in-flight quotes from the local mirror immediately,
+    /// MANAGER-owned ones (the runner's take-profit) included: the venue has
+    /// cancelled them too.
     pub fn drop_quotes_for(&mut self, symbol: &Symbol) {
-        self.live_quotes
-            .retain(|q| &q.symbol != symbol || self.manager_ids.contains(&q.id));
+        self.live_quotes.retain(|q| &q.symbol != symbol);
         self.committed_dirty = true;
         self.pending.retain(|p| match &p.op {
-            Op::Place {
-                intent,
-                override_id,
-            } => {
-                &intent.symbol != symbol
-                    || override_id.is_some_and(|id| self.manager_ids.contains(&id))
-            }
-            Op::Replace { intent, .. } => &intent.symbol != symbol,
+            Op::Place { intent, .. } | Op::Replace { intent, .. } => &intent.symbol != symbol,
             Op::Cancel(_) | Op::CancelAll => true,
         });
     }

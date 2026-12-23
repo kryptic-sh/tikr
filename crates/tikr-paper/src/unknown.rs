@@ -349,6 +349,11 @@ impl LiveDispatch {
         info!(state = ?state, side = ?order.intent.side, "live: unanswered order settled");
         let state = match state {
             OrderState::Resting(id) if order.unwanted => {
+                // Marked before it is cancelled: a listing may still have it
+                // afterwards, and it must not pass for an exit.
+                if order.origin == Origin::TakeProfit {
+                    fill_sim.mark_manager(id);
+                }
                 self.owe_cancel(id);
                 OrderState::Closed(id)
             }
@@ -420,9 +425,11 @@ impl LiveDispatch {
         self.owe_cancel_all();
         self.unknown.ask_reread();
         if order.origin != Origin::Strategy {
+            // Not `Absent`: it may have rested, or filled.
+            let state = OrderState::Closed(QuoteId::nil());
             self.unknown
                 .settled
-                .push((order.origin, OrderState::Absent, order.intent));
+                .push((order.origin, state, order.intent));
         }
     }
 }

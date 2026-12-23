@@ -55,6 +55,11 @@
 //!   It is emptied once the venue takes it, unless a cancel-all is still owed.
 //!   The strategy's `CancelAll` withdraws it: `Empty` to the runner until
 //!   emitted again, when its state and wait come back.
+//! - The runner's take-profit is not an order on the exit's side: it gives way.
+//!   None is placed while a resting exit waits here, one that rests is
+//!   cancelled, and the exit waits, at the first delay, while nothing else is
+//!   listed on its side, or while a take-profit has had no answer. It comes back
+//!   once no exit waits, also where the exit was given up.
 //! - An exit priced when asked ([`crate::exit_due`]) is flagged and does not
 //!   replace a flagged one. None is asked for while a close is held, or for
 //!   dust.
@@ -127,6 +132,8 @@ pub(crate) struct Slot {
     retry: Option<Backoff>,
     /// The rejection last logged.
     rejection: Option<String>,
+    /// That the wait has grown to its longest has been logged.
+    stuck_logged: bool,
 }
 
 impl Slot {
@@ -213,7 +220,14 @@ impl Slot {
     pub(crate) fn accepted(&mut self) {
         self.standing = Standing::Clear;
         self.rejection = None;
+        self.stuck_logged = false;
         self.restart_clock();
+    }
+
+    /// True once, when the next wait is the longest there is.
+    fn newly_stuck(&mut self) -> bool {
+        let stuck = self.retry.is_some_and(|retry| retry.longest());
+        stuck && !std::mem::replace(&mut self.stuck_logged, true)
     }
 
     /// A try failed. False if it is the same rejection as the last one, which
@@ -717,6 +731,18 @@ impl LiveDispatch {
         // or keep one that is gone.
         match venue.open_orders(market.symbol).await {
             Ok(orders) if orders.iter().any(|order| order.side == side) => {
+                // The runner's take-profit is no exit and gives way to this
+                // one: wait until it is off the book. One with no answer may be
+                // what is listed, under an id nothing names yet.
+                if self.unknown.holds(Origin::TakeProfit)
+                    || orders
+                        .iter()
+                        .filter(|order| order.side == side)
+                        .all(|order| fill_sim.is_manager(order.id))
+                {
+                    self.exits.maker.restart_clock();
+                    return;
+                }
                 // An order that is owed a cancel is not one to rely on.
                 if !self.owes_cancel() {
                     let listed: Decimal = orders
@@ -785,6 +811,9 @@ impl LiveDispatch {
                     warn!(error = ?e, side = ?side, "live: held exit not accepted");
                 } else {
                     debug!(error = ?e, "live: held exit rejected again");
+                }
+                if self.exits.maker.newly_stuck() {
+                    error!(error = ?e, side = ?side, "live: held exit still not accepted — the position has no exit, and no take-profit");
                 }
             }
         }

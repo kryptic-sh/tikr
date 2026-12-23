@@ -47,6 +47,7 @@ pub mod report;
 pub mod runner;
 pub mod spawn;
 pub mod state;
+mod take_profit;
 mod unknown;
 
 pub use alerts::{

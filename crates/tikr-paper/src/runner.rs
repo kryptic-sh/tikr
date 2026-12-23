@@ -40,6 +40,7 @@ use uuid::Uuid;
 
 use crate::dispatch::{LiveDispatch, Market};
 use crate::held_exit::close_at_market;
+use crate::take_profit::TakeProfit;
 use crate::unknown::Origin;
 
 /// REST `userTrades` reconciliation look-back overlap. Each reconciliation
@@ -48,6 +49,10 @@ use crate::unknown::Origin;
 /// boundary-straddling fill within this window is never missed. Also the
 /// retention horizon for the dedup set (entries older than this are pruned).
 const RECONCILE_LOOKBACK: Duration = Duration::from_secs(120);
+
+/// Positions closer than this are the same one: float noise. Real drift (a
+/// missed fill) is always much larger.
+const POSITION_NOISE: Decimal = Decimal::from_parts(1, 0, 0, false, 8);
 
 /// Current wall-clock time in nanoseconds since the UNIX epoch. Live-only
 /// helper for the fill-reconciliation window; the backtest path never calls
@@ -878,21 +883,12 @@ where
     // strategy). Static config; the live cap above is the curve denominator.
     let inventory_boost = config.inventory_boost;
 
-    // Take-profit: live account wallet balance + threshold + the id of the
-    // currently-resting profit-lock order (at most one at a time).
+    // Take-profit: live account wallet balance + threshold + what became of
+    // the profit-lock order (at most one resting at a time).
     let mut wallet_rx = config.wallet_rx;
     let take_profit_pct = config.take_profit_pct;
     let take_profit_enabled = live_mode && take_profit_pct > Decimal::ZERO;
-    let mut tp_quote_id: Option<QuoteId> = None;
-    // Price the resting take-profit order is currently pegged at, so we can
-    // re-peg it to the touch when the market drifts away.
-    let mut tp_price: Option<Decimal> = None;
-    // Latch: once the half-bag take-profit FILLS we must NOT re-arm and sell the
-    // next half (and the next…) — the point is to lock in HALF, once. Reset only
-    // when the position resets (flattens or flips sign) so a fresh winning bag
-    // can take profit again. Tracked alongside the position sign for the reset.
-    let mut tp_taken = false;
-    let mut tp_last_sign: i32 = 0;
+    let mut take_profit = TakeProfit::default();
     // What to commit if a maker flatten that got no answer turns out placed.
     let mut unanswered_flatten: Option<crate::bagger::FlattenCommit> = None;
 
@@ -2113,9 +2109,14 @@ where
                     // Only the stream says an order is done: the REST trade
                     // shrank it and left it in the mirror.
                     if fill.is_full {
+                        take_profit.filled_whole(fill.quote_id);
                         fill_sim.drop_filled(fill.quote_id);
                     }
                     continue;
+                }
+                take_profit.filled(fill.quote_id, fill.size.0);
+                if fill.is_full {
+                    take_profit.filled_whole(fill.quote_id);
                 }
                 let fill_clone = fill.clone();
                 let fill_is_full = fill_clone.is_full;
@@ -2134,6 +2135,8 @@ where
                     &symbol,
                 )
                 .await;
+                // A bag may end, and the next begin, between two status ticks.
+                take_profit.observe(tracker.snapshot().size.0);
                 // A fill is proof the venue is reachable + responsive on
                 // both sides. Clear any accumulated per-side failure
                 // counter so a prior burst of `-5022` (PostOnly cross)
@@ -2405,64 +2408,32 @@ where
                         )
                     };
 
-                    // Reset the once-per-bag latch when the position resets
-                    // (flat or flipped sign) — a new winning bag may take profit.
-                    let sign = if size > Decimal::ZERO {
-                        1
-                    } else if size < Decimal::ZERO {
-                        -1
-                    } else {
-                        0
-                    };
-                    if sign != tp_last_sign {
-                        tp_taken = false;
-                        tp_last_sign = sign;
-                    }
+                    take_profit.observe(size);
 
                     // A take-profit that got no answer, now looked up.
-                    for (state, intent) in live.unknown.take_settled(Origin::TakeProfit) {
-                        match state {
-                            OrderState::Resting(id) => {
-                                tp_quote_id = Some(id);
-                                tp_price = Some(intent.price.0);
-                            }
-                            OrderState::Filled(_) => tp_taken = true,
-                            OrderState::Closed(_) | OrderState::Absent => {}
-                        }
-                    }
-
-                    // Clear a resolved order (gone from the mirror). If we still
-                    // held its id (we didn't cancel it ourselves — the re-peg /
-                    // reversal paths below null it explicitly), it FILLED → latch
-                    // `tp_taken` so we don't re-arm and ladder out the rest of the
-                    // bag.
-                    // Detect a TP fill against the UNFILTERED quote list — the
-                    // strategy-facing `quotes` excludes manager orders, so it
-                    // would always look "gone" and false-detect a fill.
-                    if let Some(id) = tp_quote_id
-                        && !fill_sim.is_tracked(id)
-                    {
-                        fill_sim.unmark_manager(id);
-                        tp_quote_id = None;
-                        tp_price = None;
-                        tp_taken = true;
+                    for (state, _) in live.unknown.take_settled(Origin::TakeProfit) {
+                        take_profit.settled(state, size.abs());
                     }
 
                     // Manage a resting profit-lock. Cancel it if the move reversed
-                    // back under the threshold (don't sell the bag cheaply), OR
-                    // re-peg it when the market has drifted too far (>10 bps) from
-                    // where it rests — cancel here and let the placement block
-                    // below re-rest it at the fresh touch on this same tick.
-                    if let Some(id) = tp_quote_id {
+                    // back under the threshold (don't sell the bag cheaply), if a
+                    // late fill of an earlier one made it too big, if an exit of
+                    // the strategy waits for its side, OR re-peg it
+                    // when the market has drifted too far (>10 bps) from where it
+                    // rests — cancel here and let the placement block below
+                    // re-rest it at the fresh touch on this same tick.
+                    if let Some((id, price)) = take_profit.resting(&fill_sim) {
                         let repeg_tol = Decimal::new(1, 3); // 0.001 = 10 bps
-                        let drifted = match (touch, tp_price) {
-                            (Some(t), Some(p)) if t > Decimal::ZERO => {
-                                (t - p).abs() / t > repeg_tol
-                            }
-                            _ => false,
-                        };
+                        let drifted = touch.is_some_and(|t| {
+                            t > Decimal::ZERO && (t - price).abs() / t > repeg_tol
+                        });
                         // In a rate limit the order is left as it rests.
-                        if (unrealized < threshold || drifted) && !live.cooling() {
+                        if (unrealized < threshold
+                            || drifted
+                            || take_profit.outdated()
+                            || live.exits.maker.live(size).is_some())
+                            && !live.cooling()
+                        {
                             match venue.cancel(id).await {
                                 Ok(()) | Err(tikr_venue::VenueError::UnknownQuote) => {}
                                 // It may still rest: owed like any other cancel,
@@ -2474,9 +2445,6 @@ where
                                 }
                             }
                             fill_sim.drop_quote(id);
-                            fill_sim.unmark_manager(id);
-                            tp_quote_id = None;
-                            tp_price = None;
                             if drifted && unrealized >= threshold {
                                 info!(
                                     touch = ?touch,
@@ -2486,61 +2454,90 @@ where
                         }
                     }
 
-                    // Place a fresh order (or re-rest one just cancelled for a
-                    // re-peg) when we hold a winning bag past the threshold and
-                    // nothing is currently resting. Reduce-only maker at the touch.
-                    if tp_quote_id.is_none()
-                        && !tp_taken
+                    // One that left the book, by whatever means, may have filled
+                    // unheard: no other goes out until the venue's position is the
+                    // one the runner's fills add up to.
+                    if take_profit.gone(&fill_sim)
                         && !live.cooling()
                         && !live.owes_cancel()
                         && !live.unknown.holds(Origin::TakeProfit)
+                    {
+                        match venue.position(&symbol).await {
+                            Ok(venue_pos)
+                                if (venue_pos.size.0 - size).abs() <= POSITION_NOISE =>
+                            {
+                                // Its id stays marked as the runner's: a
+                                // listing may still have it after its cancel.
+                                take_profit.judge();
+                            }
+                            // The reconciliation replays the fills, or sets the
+                            // position from the venue's.
+                            Ok(_) if take_profit.disagrees() => recon_tick.reset_immediately(),
+                            Ok(_) => {}
+                            Err(e) => {
+                                warn!(error = ?e, "take-profit: cannot read the position");
+                                live.note_rate_limit(&e);
+                            }
+                        }
+                    }
+
+                    // Place a fresh order (or re-rest one just cancelled) when we
+                    // hold a winning bag past the threshold and nothing is out.
+                    // Reduce-only maker at the touch. None beside a held close,
+                    // which would have to cancel it, or while a resting exit
+                    // waits to be sent, which would take it for an order to
+                    // leave the position to.
+                    if let Some(half) = take_profit.next_size(size.abs())
+                        && half >= config.min_qty
+                        && !live.cooling()
+                        && !live.owes_cancel()
+                        && live.exits.close.live(size).is_none()
+                        && live.exits.maker.live(size).is_none()
                         && threshold > Decimal::ZERO
                         && unrealized >= threshold
-                        && size != Decimal::ZERO
+                        && let Some(px) = touch
+                        && px > Decimal::ZERO
                     {
-                        let half = size.abs() / Decimal::from(2);
-                        if half > Decimal::ZERO
-                            && let Some(px) = touch
-                            && px > Decimal::ZERO
+                        let intent = QuoteIntent {
+                            symbol: symbol.clone(),
+                            side: tp_side,
+                            price: Price(px),
+                            size: tikr_core::Size(half),
+                            tif: tikr_core::TimeInForce::PostOnly,
+                            kind: tikr_core::QuoteKind::Point,
+                            reduce_only: true,
+                        };
+                        match venue
+                            .reduce_only_limit(&symbol, tp_side, Price(px), tikr_core::Size(half))
+                            .await
                         {
-                            let intent = QuoteIntent {
-                                symbol: symbol.clone(),
-                                side: tp_side,
-                                price: Price(px),
-                                size: tikr_core::Size(half),
-                                tif: tikr_core::TimeInForce::PostOnly,
-                                kind: tikr_core::QuoteKind::Point,
-                                reduce_only: true,
-                            };
-                            match venue
-                                .reduce_only_limit(&symbol, tp_side, Price(px), tikr_core::Size(half))
-                                .await
-                            {
-                                Ok(id) => {
-                                    let now_ts = last_event_ts.unwrap_or(Timestamp(0));
-                                    fill_sim.enqueue_place_with_id(intent, now_ts, id);
-                                    // Hide this reduce-only order from the
-                                    // strategy so it can't re-quote against or
-                                    // cancel the manager's profit-lock.
-                                    fill_sim.mark_manager(id);
-                                    tp_quote_id = Some(id);
-                                    tp_price = Some(px);
-                                    info!(
-                                        unrealized = %unrealized,
-                                        threshold = %threshold,
-                                        half = %half,
-                                        price = %px,
-                                        "take-profit: resting reduce-only maker to lock in half the bag"
-                                    );
+                            Ok(id) => {
+                                let now_ts = last_event_ts.unwrap_or(Timestamp(0));
+                                fill_sim.enqueue_place_with_id(intent, now_ts, id);
+                                // Hide this reduce-only order from the
+                                // strategy so it can't re-quote against or
+                                // cancel the manager's profit-lock.
+                                fill_sim.mark_manager(id);
+                                take_profit.sent(Some(id), px, half, size.abs());
+                                info!(
+                                    unrealized = %unrealized,
+                                    threshold = %threshold,
+                                    half = %half,
+                                    price = %px,
+                                    "take-profit: resting reduce-only maker to lock in half the bag"
+                                );
+                            }
+                            Err(e) => {
+                                warn!(error = ?e, "take-profit: reduce_only_limit failed");
+                                live.note_rate_limit(&e);
+                                if matches!(e, tikr_venue::VenueError::ReduceOnlyRejected { .. }) {
+                                    take_profit.refused();
                                 }
-                                Err(e) => {
-                                    warn!(error = ?e, "take-profit: reduce_only_limit failed");
-                                    live.note_rate_limit(&e);
-                                    live.unknown.track_if_unknown(
-                                        &e,
-                                        &intent,
-                                        Origin::TakeProfit,
-                                    );
+                                if live
+                                    .unknown
+                                    .track_if_unknown(&e, &intent, Origin::TakeProfit)
+                                {
+                                    take_profit.sent(None, px, half, size.abs());
                                 }
                             }
                         }
@@ -2620,6 +2617,7 @@ where
                             // `is_full` of a REST trade does not say whether
                             // the order is done: the listing below does.
                             fill_sim.fill_resting(fill.quote_id, fill.size);
+                            take_profit.filled(fill.quote_id, fill.size.0);
                             apply_fill(
                                 fill,
                                 &mut tracker,
@@ -2635,6 +2633,7 @@ where
                                 &symbol,
                             )
                             .await;
+                            take_profit.observe(tracker.snapshot().size.0);
                             replayed += 1;
                         }
                         if replayed > 0 {
@@ -2676,16 +2675,14 @@ where
                         let tracker_size = tracker.snapshot().size.0;
                         let venue_size = venue_pos.size.0;
                         let drift = (tracker_size - venue_size).abs();
-                        // Float-noise threshold. Real drift (missed fill) is
-                        // always much larger than this.
-                        let threshold = Decimal::from_str_exact("0.00000001").unwrap();
-                        if drift > threshold {
+                        if drift > POSITION_NOISE {
                             warn!(
                                 tracker_size = %tracker_size,
                                 venue_size = %venue_size,
                                 drift = %drift,
                                 "position drift persists after REST trade replay — unexplained gap; force-reconciling tracker size to venue as last resort (PnL for this residual gap is not attributable)"
                             );
+                            take_profit.drifted(tracker_size, venue_size);
                             tracker.force_reconcile(
                                 SignedSize(venue_size),
                                 venue_pos.avg_entry,
@@ -2722,7 +2719,7 @@ where
                         // the venue too. Without headroom for it, a 2-order
                         // strategy + TP = 3 > 2 → this sweep would nuke the
                         // whole book (TP included) every 30s.
-                        let manager_orders = usize::from(tp_quote_id.is_some());
+                        let manager_orders = usize::from(take_profit.resting(&fill_sim).is_some());
                         let mut swept = false;
                         if config.max_expected_open_orders > 0
                             && venue_open > config.max_expected_open_orders + manager_orders
@@ -3964,7 +3961,7 @@ pub(crate) mod tests {
         /// The event stream stays open after its last event.
         quiet: bool,
         /// The wait before each event of a quiet venue.
-        gap: Duration,
+        pub(crate) gap: Duration,
         /// Signed position size `position` answers with.
         pub(crate) position: Arc<Mutex<Decimal>>,
         /// What `open_orders` answers with; cancels remove from it.
@@ -3972,9 +3969,11 @@ pub(crate) mod tests {
         /// What `order_status` answers with.
         pub(crate) status: Arc<Mutex<OrderState>>,
         /// How often `fills_since` was asked: once per reconciliation.
-        reconciles: Arc<Mutex<u32>>,
+        pub(crate) reconciles: Arc<Mutex<u32>>,
         /// What `fills_since` answers with.
-        trades: Arc<Mutex<Vec<Fill>>>,
+        pub(crate) trades: Arc<Mutex<Vec<Fill>>>,
+        /// Each `reduce_only_limit`: the id answered with, and the size.
+        pub(crate) limits: Arc<Mutex<Vec<(QuoteId, Decimal)>>>,
     }
 
     impl MockVenue {
@@ -3994,6 +3993,7 @@ pub(crate) mod tests {
                 status: Arc::new(Mutex::new(OrderState::Absent)),
                 reconciles: Arc::new(Mutex::new(0)),
                 trades: Arc::default(),
+                limits: Arc::default(),
             }
         }
         fn infinite_heartbeats() -> Self {
@@ -4115,14 +4115,23 @@ pub(crate) mod tests {
         }
         async fn reduce_only_limit(
             &self,
-            _: &Symbol,
-            _: Side,
-            _: Price,
-            _: Size,
+            symbol: &Symbol,
+            side: Side,
+            price: Price,
+            size: Size,
         ) -> Result<QuoteId, VenueError> {
             self.record(Call::ReduceOnlyLimit);
+            let id = QuoteId::new();
+            self.limits.lock().unwrap().push((id, size.0));
             self.scripted(Op::ReduceOnlyLimit)?;
-            Ok(QuoteId::new())
+            self.resting.lock().unwrap().push(OpenOrder {
+                id,
+                symbol: symbol.clone(),
+                side,
+                price,
+                size,
+            });
+            Ok(id)
         }
         async fn market_close(&self, _: &Symbol, side: Side, qty: Size) -> Result<(), VenueError> {
             self.record(Call::MarketClose(side, qty.0));
@@ -5350,6 +5359,7 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn no_new_take_profit_follows_an_unconfirmed_cancel_of_the_old() {
         let venue = quiet_venue(vec![book_event(1_000)]);
+        *venue.position.lock().unwrap() = Decimal::from(2);
         for _ in 0..3 {
             venue.fail(
                 Op::Cancel,

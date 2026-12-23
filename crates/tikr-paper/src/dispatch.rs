@@ -82,6 +82,11 @@ impl Backoff {
         self.at <= Instant::now()
     }
 
+    /// Whether the delay has grown to [`RETRY_MAX`].
+    pub(crate) fn longest(&self) -> bool {
+        self.delay >= RETRY_MAX
+    }
+
     /// Count a try: not due again until the current delay has passed.
     pub(crate) fn arm(&mut self) {
         self.at = Instant::now() + self.delay;

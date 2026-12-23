@@ -89,14 +89,13 @@ no Binance spot path. `bagboy` trades MEXC spot.
   again, and the rest of the position has no exit. The exits of a batch behind a
   rate-limited order are not sent, and are lost the same way. A held exit is
   given up when anything rests on its side at the first try (`retry_maker_exit`
-  clears the slot), and is not tried again when that order goes: a take-profit
-  for half the position does not cover it. The owner may have the slot cleared
-  only when the listed sizes cover the position, and the difference tried
-  otherwise. A `Cancel` by id does not withdraw a held exit, and a new order
-  without the flag is still sent while one is held. One without the flag under
-  the minimum notional is dropped when it could otherwise go out; in a cooldown
-  or a withheld state `place` holds it before that check. Read in `held_exit.rs`
-  and `dispatch.rs`; not run on a venue.
+  clears the slot), and is not tried again when that order goes. The owner may
+  have the slot cleared only when the listed sizes cover the position, and the
+  difference tried otherwise. A `Cancel` by id does not withdraw a held exit,
+  and a new order without the flag is still sent while one is held. One without
+  the flag under the minimum notional is dropped when it could otherwise go out;
+  in a cooldown or a withheld state `place` holds it before that check. Read in
+  `held_exit.rs` and `dispatch.rs`; not run on a venue.
 
 - **Priced exits: what is not covered.** (2026-12-23.) After the start's cancel,
   the sweep's and a flatten's, the runner asks `Strategy::resting_exit`
@@ -241,17 +240,34 @@ no Binance spot path. `bagboy` trades MEXC spot.
     drops the order. The same wait follows any replace the venue never got.
   - The amend sends no `reduceOnly`, so by the connector's documentation Binance
     holds an amended exit to the minimum notional and refuses one under it.
-- **A cancel-all also cancels the take-profit.** `drop_quotes_for` keeps manager
-  orders in the mirror, but the venue cancels them. The next reconcile removes
-  the id, and the take-profit block reads its absence as a fill and sets
-  `tp_taken`. This needs `take_profit_pct` above zero; no tracked config sets
-  it. `parse_user_trades` sets `is_full` on every fill.
-- **Bagger and take-profit orders pile up.** Each bagger trigger places a new
-  reduce-only limit in maker mode without cancelling the last, drops its id,
-  does not mark it as a manager order, and commits its state on placement, not
-  on fill. `cancel` returns `Ok` for an order that has just filled, so
-  take-profit offers half the bag again. A live full flatten leaves the grid
-  resting.
+- **Take-profit: what is not covered.** (2026-12-24.) Read and unit tested; not
+  run on a venue.
+  - What has filled of it is kept in memory only. A restart cancels it and
+    places one for half of the position left, also where one had filled.
+    Persisting it is the owner's call.
+  - Before the next one goes out, the venue's position has to equal the one the
+    fills add up to. A position read that lags a fill the stream has not
+    delivered lets a second one out, which that fill then takes off the book.
+  - What the position loses with no fill told, by the stream or by the trades,
+    while one is out counts as sold by it, also where a grid order sold it: the
+    next one is smaller, or none.
+  - It is off the book from a cancel-all to the next status tick (1 s), two more
+    where the positions differ, so a strategy that cancels all on every event
+    keeps it mostly off. The reconciliation asked for then can overtake a fill's
+    stream event (see "A fill replayed by the reconciliation" below).
+  - It gives way to a resting exit that waits to be sent, so an exit the venue
+    goes on refusing keeps it off too, and the bag has neither.
+  - Once the exit is out it returns beside it, also after a sweep or a
+    cancel-all: two reduce-only orders above the position, as after a start.
+    Whether Binance takes both is not verified; one refused as reduce-only is
+    sent again with a growing wait.
+- **A take-profit's fill reads as the strategy's own exit.** (2026-12-24.) Plan
+  [02](plan/02-refactor.md), F15. The runner passes every full fill to
+  `Strategy::on_event`, its own orders' included.
+- **Bagger orders pile up.** Each bagger trigger places a new reduce-only limit
+  in maker mode without cancelling the last, drops its id, does not mark it as a
+  manager order, and commits its state on placement, not on fill. A live full
+  flatten leaves the grid resting.
 - **Bots leave orders resting on shutdown.** README.md says they cancel them.
   The runner passes `on_shutdown` actions only to the mirror, and neither the
   supervisor nor rampage cancels (a comment in rampage says so on purpose).

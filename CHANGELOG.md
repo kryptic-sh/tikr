@@ -8,6 +8,8 @@ All notable changes to this project will be documented in this file. Follows
 
 ### Breaking
 
+- `FillSim::unmark_manager` is removed. A manager order's mark is now kept after
+  the order is gone, and the oldest marks are forgotten.
 - `tikr_venue::QuoteIntent` has a new field, `reduce_only`. Every place that
   builds one must set it: `true` for a close or exit, `false` for an order that
   may open a position.
@@ -60,9 +62,14 @@ All notable changes to this project will be documented in this file. Follows
 - `FillSim::heard_filled` tells what has filled of a mirrored order by its
   fills, across its replaces, and `FillSim::forget_filled` and
   `forget_filled_for` say that some may be missing.
+- `FillSim::is_filled_whole` tells whether fills make up an order's size, and
+  `FillSim::is_manager` whether an order is one of the runner's own.
 
 ### Changed
 
+- `FillSim::drop_quotes_for`, and a cancel-all the sim carries out, now drop the
+  orders marked with `mark_manager` too, and only the latest such marks are
+  kept. Paper and backtest runs mark none.
 - A `FillSim` in live-mirror mode applies none of its gates:
   `enqueue_place_with_id` puts a resting order in the mirror at once, in the
   stead of any with the same id, and `reconcile_quotes_for` also takes the
@@ -100,6 +107,20 @@ All notable changes to this project will be documented in this file. Follows
 
 ### Fixed
 
+- A live bot with `take_profit_pct` above zero now places its take-profit again
+  after a cancel-all. The order sweep, a strategy's cancel-all and a market
+  close clearing its side cancelled it on the venue, and the bot took it for
+  filled and placed no other for that position. It now goes by the fill reports
+  and the venue's position, one more read each time the order leaves the book,
+  and places the next one for what the earlier ones did not sell; so does a
+  re-pegged one that had filled in part, and one the venue dropped by itself.
+  None is placed beside a close that is being retried, and it gives way to a
+  resting exit that waits to be sent: a resting one is cancelled, and it comes
+  back once no exit waits, so an exit the venue goes on refusing keeps the
+  take-profit off too: the log reports it as an error. A refused take-profit is
+  sent again less and less often. A restart still forgets that a take-profit
+  filled, and places one for half of what is left. Nothing needs setting; paper
+  and backtest runs are unchanged.
 - A Binance futures amend of a partly filled order now rests the size asked for.
   It sent that size as the order's whole size, filled part included, so the
   order rested less, which could leave part of a position without an exit, and
@@ -188,14 +209,14 @@ All notable changes to this project will be documented in this file. Follows
   exit sent or requoted during a rate limit, or one whose requote the venue
   refused. Such an exit is now held and tried again with backoff, reduce-only
   and cut to the position. It is given up if any order rests on its side at the
-  first try, even one smaller than the position, such as a take-profit for half
-  of it, and is not tried again when that order goes: check the position's
-  cover. An order without the flag does not replace a held exit that has it, but
-  that exit too is given up once such an order is found resting. This covers
-  every strategy's order without the flag on the side that reduces the position,
-  so a grid can now show a reduce-only order the runner placed. Of several lost
-  at once only the one nearest the market is held. Nothing needs setting; paper
-  and backtest runs are unchanged.
+  first try, even one smaller than the position (the runner's take-profit aside,
+  which gives way to it), and is not tried again when that order goes: check the
+  position's cover. An order without the flag does not replace a held exit that
+  has it, but that exit too is given up once such an order is found resting.
+  This covers every strategy's order without the flag on the side that reduces
+  the position, so a grid can now show a reduce-only order the runner placed. Of
+  several lost at once only the one nearest the market is held. Nothing needs
+  setting; paper and backtest runs are unchanged.
 - A take-profit whose cancel failed is no longer forgotten: the cancel is
   retried, and no new one is placed until it is confirmed.
 - Hyperliquid requests that write now time out, instead of holding the runner

@@ -32,14 +32,10 @@ pub(super) struct VenueFigures {
 }
 
 impl VenueFigures {
-    /// Whether the fills add up to the size sent. The venue rounds a size down
-    /// to its lot step before resting it, so `sent` is cut to the decimals the
-    /// fills are written with.
+    /// Whether the fills add up to the size sent.
     fn filled_whole(&self) -> bool {
-        self.filled > Decimal::ZERO
-            && self
-                .sent_size
-                .is_some_and(|sent| self.filled >= sent.trunc_with_scale(self.filled.scale()))
+        self.sent_size
+            .is_some_and(|sent| FillSim::is_filled_whole(sent, self.filled))
     }
 
     /// What has filled of the venue order, where its fills tell all of it.
@@ -104,6 +100,13 @@ impl LiveQuote {
 }
 
 impl FillSim {
+    /// Whether fills of `filled` make up an order sent with `sent`. The venue
+    /// rounds a size down to its lot step before resting it, so `sent` is cut
+    /// to the decimals the fills are written with.
+    pub fn is_filled_whole(sent: Decimal, filled: Decimal) -> bool {
+        filled > Decimal::ZERO && filled >= sent.trunc_with_scale(filled.scale())
+    }
+
     /// The venue has taken `intent` as the order `id`: none of the sim's gates
     /// applies to it, and it replaces what was mirrored under that id, keeping
     /// what had filled of it. An IOC or FOK does not rest.
@@ -184,7 +187,7 @@ mod tests {
     use tikr_core::{Asset, Level, MarketEvent, MarketKind, QuoteKind, Side, Snapshot, VenueId};
 
     use super::*;
-    use crate::fill_sim::{FillSimConfig, VenueFees};
+    use crate::fill_sim::{FillSimConfig, MANAGER_KEPT, VenueFees};
 
     fn dec(text: &str) -> Decimal {
         Decimal::from_str_exact(text).unwrap()
@@ -516,6 +519,18 @@ mod tests {
         }
         list(&mut sim, &[(id, "97", "1")]);
         assert_eq!(open(&mut sim)[0].1, dec("97"));
+    }
+
+    #[test]
+    fn only_the_latest_manager_orders_stay_marked() {
+        let mut sim = mirror();
+        let ids: Vec<QuoteId> = (0..=MANAGER_KEPT).map(|_| QuoteId::new()).collect();
+        // One marked twice takes one place.
+        for &id in ids.iter().chain(ids.last()) {
+            sim.mark_manager(id);
+        }
+        assert!(!sim.is_manager(ids[0]));
+        assert!(ids[1..].iter().all(|&id| sim.is_manager(id)));
     }
 
     #[test]
