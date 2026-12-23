@@ -42,7 +42,6 @@ deletes its file and its line.
 
 ## Strategies and examples
 
-- [`run_spot` and `run_live` panic at their first `wss://` connect](example-tls-panic.md)
 - [Samples and docs out of step with the code](stale-samples-and-docs.md)
 - [Two strategy defects that show only live](strategy-live-gaps.md)
 

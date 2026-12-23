@@ -158,5 +158,6 @@ here hold the detail.
   made (`without_url`) and keeps the transport's error as its source.
 - Binance and MEXC error replies go into an error through
   `tikr_venue::quotable`.
-- `tikr` holds the WebSocket library at info, whatever `RUST_LOG` says
-  (`logs::without_wire_dumps`).
+- Every binary and example holds the WebSocket library at info, whatever
+  `RUST_LOG` says: set up its logging with `tikr_paper::logs::init`, or add
+  `without_wire_dumps` beside its own layers.

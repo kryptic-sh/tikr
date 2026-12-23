@@ -9,6 +9,9 @@
   `1.0`, so it loses that take-profit unless converted to `take_profit_bps`.
 - `futs::get_position_amount`, `futs::list_perp_wave_info` and
   `ExecutionReport`: no caller (`git grep -nw`).
+- The `rustls` dev-dependency of `tikr-bybit`: no code names the crate there. It
+  only sets provider features, so removing it changes which providers the test
+  builds compile in.
 
 Options: delete all of them, or name the ones to keep. This is the dead-code
 slice of the [refactor](../plan/02-refactor.md).

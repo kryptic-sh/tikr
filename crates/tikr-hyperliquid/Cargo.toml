@@ -42,10 +42,10 @@ tikr-strategy = "0.1"
 tikr-risk = "0.1"
 tikr-backtest = "0.1"
 clap = { version = "4", features = ["derive"] }
-tracing-subscriber = { version = "0.3", features = ["fmt"] }
 anyhow = "1"
 serde_json = "1"
 dotenvy = "0.15"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "test-util", "signal", "io-util"] }
 
 [[example]]

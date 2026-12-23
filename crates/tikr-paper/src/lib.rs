@@ -41,6 +41,7 @@ mod dispatch;
 mod exit_due;
 mod held_exit;
 pub mod live;
+pub mod logs;
 pub mod metrics;
 pub mod multi;
 mod own_orders;

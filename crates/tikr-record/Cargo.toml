@@ -19,6 +19,7 @@ path = "src/main.rs"
 [dependencies]
 tikr-core = "0.1"
 tikr-binance = "0.1"
+tikr-paper = "0.1"
 # `ToPrimitive` for the parquet f64 conversion (tikr-core re-exports the
 # Decimal type but not the num-traits prelude).
 rust_decimal = { version = "1", default-features = false }
@@ -27,7 +28,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "tim
 futures = "0.3"
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
 # Direct dep so the recorder can install a CryptoProvider before any TLS
 # use — reqwest's rustls-tls + tokio-tungstenite's rustls-tls-webpki-roots
 # pull conflicting provider defaults, leaving rustls 0.23 ambiguous at runtime.

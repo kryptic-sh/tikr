@@ -139,6 +139,10 @@ All notable changes to this project will be documented in this file. Follows
 
 ### Fixed
 
+- The `run_spot` and Hyperliquid `run_live` examples panicked at their first
+  `wss://` connect, `run_live` only in a workspace or `--all-targets` build.
+  Both now install the `aws-lc-rs` rustls provider, and log at info while
+  `RUST_LOG` is unset.
 - Secrets could reach the log. A request that got no answer logged its URL,
   which held the signature of a signed Binance or MEXC request (`bagboy`), and
   for a failed listenKey keepalive the whole listen key, which reads the

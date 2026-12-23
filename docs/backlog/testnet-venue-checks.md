@@ -44,3 +44,5 @@ use, on `futures-testnet`:
 - On Hyperliquid testnet: `orderStatus` by cloid for a resting, a filled and a
   cancelled order, and how late a request cut off by the client's timeout can
   still land.
+- On spot testnet, never run yet: `run_spot --env spot-testnet` connects, logs
+  on, places orders and stops.

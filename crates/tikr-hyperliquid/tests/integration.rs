@@ -38,6 +38,8 @@ async fn live_snapshot_testnet() {
 #[ignore]
 #[tokio::test]
 async fn live_subscribe_receives_first_event_testnet() {
+    // Two rustls providers are built in: the `wss://` connect needs one.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let venue = Hyperliquid::with_config(HyperliquidConfig {
         env: HyperliquidEnv::Testnet,
         heartbeat_ms: 0,

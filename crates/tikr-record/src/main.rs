@@ -85,9 +85,7 @@ async fn main() {
     } else {
         "info"
     };
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_level));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    tikr_paper::logs::init(default_level);
     let args = Args::parse();
 
     let env = match args.env {

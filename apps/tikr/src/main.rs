@@ -898,14 +898,14 @@ async fn run(args: Args, config_path: PathBuf, base_state_dir: PathBuf) -> anyho
     if args.headless {
         tracing_subscriber::registry()
             .with(env_filter)
-            .with(logs::without_wire_dumps())
+            .with(tikr_paper::logs::without_wire_dumps())
             .with(tracing_subscriber::fmt::layer())
             .init();
     } else {
         let log_layer = crate::logs::LogLayer::new(log_store.clone());
         tracing_subscriber::registry()
             .with(env_filter)
-            .with(logs::without_wire_dumps())
+            .with(tikr_paper::logs::without_wire_dumps())
             .with(log_layer)
             .init();
     }

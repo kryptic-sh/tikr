@@ -1777,7 +1777,7 @@ fn parse_decimal_list(s: &str) -> Result<Vec<Decimal>, String> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt::init();
+    tikr_paper::logs::init("error");
 
     // `--config <path>` extends the CLI args from a TOML file BEFORE
     // clap parses, so the TOML's pairs land in argv and clap's

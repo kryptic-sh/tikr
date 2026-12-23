@@ -5725,6 +5725,7 @@ dependencies = [
  "hex",
  "reqwest",
  "rmp-serde",
+ "rustls",
  "serde",
  "serde_json",
  "tikr-backtest",
@@ -5737,7 +5738,6 @@ dependencies = [
  "tokio-stream",
  "tokio-tungstenite",
  "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 
@@ -5797,9 +5797,9 @@ dependencies = [
  "rustls",
  "tikr-binance",
  "tikr-core",
+ "tikr-paper",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

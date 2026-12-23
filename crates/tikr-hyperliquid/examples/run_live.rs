@@ -122,10 +122,12 @@ fn parse_key(raw: &str) -> Result<PrivateKeySigner, String> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Two rustls providers are built in: the first `wss://` connect needs one.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // Load .env from cwd if present (ignore missing — env-only setups still work).
     let _ = dotenvy::dotenv();
 
-    tracing_subscriber::fmt::init();
+    tikr_paper::logs::init("info");
 
     let args = Args::parse();
 
