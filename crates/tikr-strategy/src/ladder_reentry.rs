@@ -7,7 +7,7 @@
 use tikr_core::{Decimal, Fill, MarketEvent, Price, QuoteKind, Side, Size, Symbol, TimeInForce};
 use tikr_venue::QuoteIntent;
 
-use crate::{Action, Strategy, StrategyContext, compute_mid_strict};
+use crate::{Action, Strategy, StrategyContext, compute_mid_strict, exit_past_entry};
 
 /// Configuration for [`LadderReentry`].
 #[derive(Debug, Clone)]
@@ -74,7 +74,7 @@ impl LadderReentry {
                 if let Some((id, _)) = ctx
                     .open_quotes
                     .iter()
-                    .filter(|(_, q)| q.side == Side::Ask)
+                    .filter(|(_, q)| q.side == Side::Ask && !q.reduce_only)
                     .max_by_key(|(_, q)| q.price.0)
                 {
                     actions.push(Action::Cancel(*id));
@@ -97,7 +97,7 @@ impl LadderReentry {
                 if let Some((id, _)) = ctx
                     .open_quotes
                     .iter()
-                    .filter(|(_, q)| q.side == Side::Bid)
+                    .filter(|(_, q)| q.side == Side::Bid && !q.reduce_only)
                     .min_by_key(|(_, q)| q.price.0)
                 {
                     actions.push(Action::Cancel(*id));
@@ -184,6 +184,10 @@ impl Strategy for LadderReentry {
             | MarketEvent::Heartbeat { .. }
             | MarketEvent::Trade { .. } => Vec::new(),
         }
+    }
+
+    fn resting_exit(&mut self, ctx: &StrategyContext<'_>) -> Option<QuoteIntent> {
+        exit_past_entry(ctx, self.config.reentry_bps)
     }
 
     fn on_quote_rejected(
@@ -529,6 +533,82 @@ mod tests {
         match actions[2] {
             Action::Cancel(id) => assert_eq!(id, far),
             _ => panic!("expected furthest buy cancel"),
+        }
+    }
+
+    #[test]
+    fn the_exit_of_a_held_position_is_priced_from_its_entry() {
+        let symbol = sym();
+        let snapshot = book(&symbol);
+        let mut strategy = LadderReentry::new(cfg());
+        for (size, side, price) in [(2, Side::Ask, 100_050), (-2, Side::Bid, 99_950)] {
+            let mut position = pos_with_size(&symbol, Decimal::new(size, 3));
+            position.avg_entry = Price(Decimal::from(100_000));
+            let exit = strategy
+                .resting_exit(&ctx(&symbol, &snapshot, &position, &[]))
+                .expect("an exit for a held position");
+            assert_eq!((exit.side, exit.price.0), (side, Decimal::from(price)));
+            assert_eq!(exit.size.0, Decimal::new(2, 3));
+            assert!(exit.reduce_only);
+        }
+        let flat = pos(&symbol);
+        assert!(
+            strategy
+                .resting_exit(&ctx(&symbol, &snapshot, &flat, &[]))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_fill_does_not_cancel_a_reduce_only_order() {
+        let symbol = sym();
+        let snapshot = book(&symbol);
+        let position = pos(&symbol);
+        let mut strategy = LadderReentry::new(cfg());
+        // A fill on one side, and the price of an order farther than the exit's
+        // on the other side.
+        for (filled, resting, near, exit) in [
+            (Side::Bid, Side::Ask, 100_100, 100_200),
+            (Side::Ask, Side::Bid, 99_900, 99_800),
+        ] {
+            let order = |price: i64, reduce_only| {
+                let intent = QuoteIntent {
+                    symbol: symbol.clone(),
+                    side: resting,
+                    price: Price(Decimal::from(price)),
+                    size: Size(Decimal::ONE),
+                    tif: TimeInForce::PostOnly,
+                    kind: QuoteKind::Point,
+                    reduce_only,
+                };
+                (QuoteId::new(), intent)
+            };
+            let fill = MarketEvent::Fill(Fill {
+                quote_id: QuoteId::new(),
+                price: Price(Decimal::from(100_000)),
+                size: Size(Decimal::ONE),
+                fee_asset: Asset::new("USDT"),
+                fee_amount: Decimal::ZERO,
+                fee_quote: Notional(Decimal::ZERO),
+                side: filled,
+                ts: Timestamp(2),
+                is_full: true,
+                trade_id: None,
+            });
+            let cancelled = |strategy: &mut LadderReentry, open: &[(QuoteId, QuoteIntent)]| {
+                strategy
+                    .on_event(&ctx(&symbol, &snapshot, &position, open), &fill)
+                    .into_iter()
+                    .filter_map(|a| match a {
+                        Action::Cancel(id) => Some(id),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let alone = [order(exit, true)];
+            assert!(cancelled(&mut strategy, &alone).is_empty(), "{resting:?}");
+            let both = [order(near, false), order(exit, true)];
+            assert_eq!(cancelled(&mut strategy, &both), [both[0].0], "{resting:?}");
         }
     }
 

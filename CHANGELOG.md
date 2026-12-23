@@ -31,6 +31,8 @@ All notable changes to this project will be documented in this file. Follows
 - `tikr_paper::close_at_market`, a `market_close` that clears the way when the
   venue refuses it and reports what it cancelled.
 - `tikr_binance::BinanceClient::min_qty`, the smallest order size of a symbol.
+- `tikr_strategy::Strategy::resting_exit`, the exit for a position, asked for by
+  the live runner after it has cancelled its orders. It defaults to `None`.
 - `Venue::order_status` looks an order up by the client id it was sent with
   (`ClientId`), and answers an `OrderState`. Binance futures and Hyperliquid
   implement it; the default refuses. `VenueError::with_client_id` names the
@@ -65,6 +67,21 @@ All notable changes to this project will be documented in this file. Follows
 
 ### Fixed
 
+- A live position no longer loses its exit to the 30 s order sweep or a restart.
+  The sweep cancelled every order of `ladder-reentry` (at its first pass), of
+  `simple-gap` (after a fill) and of `micro-mean-reversion` with
+  `max_open_entries` above 1, then put the cancelled orders back into the
+  runner's copy of the book. It is now off for `simple-gap` and
+  `ladder-reentry`, and its limit follows `max_open_entries` for
+  `micro-mean-reversion`. After a start, a sweep or a flatten that had to cancel
+  orders, `ladder-reentry`, `micro-mean-reversion`, `rsi-mr`, `liq-fade` and
+  `hydra` price a reduce-only exit, sent when no order rests on its side.
+  `rsi-mr` and `liq-fade` also take that position in as their own: their stops
+  and time-stops, which close at market, apply to it from then on, and they open
+  nothing on top of it (`rsi-mr` takes in longs only, and enters nothing until a
+  short it finds is gone). `liq-fade`'s stop-loss can fire on the first book
+  after a restart. Check the positions of a bot before restarting it. Paper and
+  backtest runs are unchanged.
 - Live trading no longer places new orders after a cancel failed. A failed
   `cancel_all` or `cancel` was only logged, so the old orders kept resting
   beside the new ones, and an old and a new exit could both fill and flip the

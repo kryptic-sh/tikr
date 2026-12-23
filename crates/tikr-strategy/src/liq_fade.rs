@@ -43,7 +43,7 @@ use tikr_core::{
 use tikr_venue::QuoteIntent;
 
 use crate::risk::{self, RiskConfig, RiskDecision};
-use crate::{Action, Strategy, StrategyContext};
+use crate::{Action, Strategy, StrategyContext, exit_anchor};
 
 /// Configuration for [`LiqFade`].
 #[derive(Debug, Clone)]
@@ -120,8 +120,9 @@ struct ArmedSnapshot {
 /// or [`LiqFadeState::Holding`] is active.
 #[derive(Debug, Clone, Copy)]
 struct TradeState {
-    /// Pre-liq mid that drove entry — TP target reference.
-    pre_liq_mid: Price,
+    /// Pre-liq mid that drove entry — TP target reference. `None` for an
+    /// inherited position, whose TP is priced from its entry price.
+    pre_liq_mid: Option<Price>,
     /// Side of OUR entry quote (opposite of heavy_side — we fade).
     entry_side: Side,
     /// Timestamp when entry quote was placed OR when fill landed.
@@ -283,7 +284,13 @@ impl LiqFade {
     /// `notional_per_entry` at the TP price — notional-based sizing
     /// over-buys on a short fade (flip) and under-sells on a long fade
     /// (residual), and mis-sizes badly after a partial entry fill.
-    fn make_tp_quote(&self, symbol: &Symbol, side: Side, price: Price, pos_abs: Decimal) -> Action {
+    fn make_tp_quote(
+        &self,
+        symbol: &Symbol,
+        side: Side,
+        price: Price,
+        pos_abs: Decimal,
+    ) -> QuoteIntent {
         let price = self.round_price_for_side(side, price);
         let step = self.config.step_size;
         let qty = if step > Decimal::ZERO {
@@ -291,7 +298,7 @@ impl LiqFade {
         } else {
             pos_abs
         };
-        Action::Quote(QuoteIntent {
+        QuoteIntent {
             symbol: symbol.clone(),
             side,
             price,
@@ -299,7 +306,7 @@ impl LiqFade {
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
             reduce_only: true,
-        })
+        }
     }
 
     /// Compute the TP exit price for a held position.
@@ -308,16 +315,23 @@ impl LiqFade {
     /// just close at `pre_liq_mid + revert_target_bps` (Bid entry) or
     /// `pre_liq_mid - revert_target_bps` (Ask entry) — we capture
     /// `revert_target_bps` of the `overshoot`.
-    fn tp_price(&self, trade: &TradeState) -> Price {
+    fn tp_price(&self, trade: &TradeState, entry_price: Price) -> Price {
         let bp = Decimal::from(self.config.revert_target_bps) / Decimal::from(10_000);
+        let Some(pre_liq_mid) = trade.pre_liq_mid else {
+            // Inherited: `revert_target_bps` past where it was entered.
+            return match trade.entry_side {
+                Side::Bid => Price(entry_price.0 * (Decimal::ONE + bp)),
+                Side::Ask => Price(entry_price.0 * (Decimal::ONE - bp)),
+            };
+        };
         match trade.entry_side {
             // We bought the dip; exit ABOVE pre_liq_mid by `revert_target_bps`.
             // pre_liq_mid is the price BEFORE the cascade — bouncing past it
             // is the bonus, not the base case. Settling on
             // `pre_liq_mid * (1 - bp)` (i.e. STILL below pre_liq_mid by the
             // target offset) means we accept partial revert as profit.
-            Side::Bid => Price(trade.pre_liq_mid.0 * (Decimal::ONE - bp)),
-            Side::Ask => Price(trade.pre_liq_mid.0 * (Decimal::ONE + bp)),
+            Side::Bid => Price(pre_liq_mid.0 * (Decimal::ONE - bp)),
+            Side::Ask => Price(pre_liq_mid.0 * (Decimal::ONE + bp)),
         }
     }
 
@@ -504,7 +518,7 @@ impl Strategy for LiqFade {
                             ..trade
                         };
                         self.trade = Some(new_trade);
-                        let tp = self.tp_price(&new_trade);
+                        let tp = self.tp_price(&new_trade, ctx.position.avg_entry);
                         let tp_side = match trade.entry_side {
                             Side::Bid => Side::Ask,
                             Side::Ask => Side::Bid,
@@ -521,7 +535,7 @@ impl Strategy for LiqFade {
                         };
                         vec![
                             Action::CancelAll,
-                            self.make_tp_quote(ctx.symbol, tp_side, tp, tp_qty),
+                            Action::Quote(self.make_tp_quote(ctx.symbol, tp_side, tp, tp_qty)),
                         ]
                     }
                     LiqFadeState::Holding => {
@@ -539,14 +553,19 @@ impl Strategy for LiqFade {
                         // Entry remainder filled before our CancelAll
                         // landed — re-issue the TP sized to the grown
                         // position.
-                        let tp = self.tp_price(&trade);
+                        let tp = self.tp_price(&trade, ctx.position.avg_entry);
                         let tp_side = match trade.entry_side {
                             Side::Bid => Side::Ask,
                             Side::Ask => Side::Bid,
                         };
                         vec![
                             Action::CancelAll,
-                            self.make_tp_quote(ctx.symbol, tp_side, tp, ctx.position.size.0.abs()),
+                            Action::Quote(self.make_tp_quote(
+                                ctx.symbol,
+                                tp_side,
+                                tp,
+                                ctx.position.size.0.abs(),
+                            )),
                         ]
                     }
                     _ => Vec::new(),
@@ -556,6 +575,49 @@ impl Strategy for LiqFade {
             // above. The arm/capitulation poll runs on BookUpdate.
             _ => Vec::new(),
         }
+    }
+
+    /// A position found here is taken into `Holding` as a fade of its own: no
+    /// entry on top of it, and the stop-loss and time-stop apply, timed from
+    /// now.
+    fn resting_exit(&mut self, ctx: &StrategyContext<'_>) -> Option<QuoteIntent> {
+        // The fill of an entry in flight places its own exit.
+        let size = ctx.position.size.0;
+        if self.state == LiqFadeState::Capitulation || size.is_zero() {
+            return None;
+        }
+        let anchor = exit_anchor(ctx)?;
+        let entry_side = if size > Decimal::ZERO {
+            Side::Bid
+        } else {
+            Side::Ask
+        };
+        let trade = match self.trade {
+            // Our own fade, if it is on the side the position is.
+            Some(trade)
+                if self.state == LiqFadeState::Holding && trade.entry_side == entry_side =>
+            {
+                trade
+            }
+            _ => TradeState {
+                pre_liq_mid: None,
+                entry_side,
+                phase_started_ts: ctx.now.0,
+            },
+        };
+        let side = match trade.entry_side {
+            Side::Bid => Side::Ask,
+            Side::Ask => Side::Bid,
+        };
+        let price = self.tp_price(&trade, anchor);
+        let exit = self.make_tp_quote(ctx.symbol, side, price, size.abs());
+        if exit.size.0.is_zero() {
+            return None;
+        }
+        self.state = LiqFadeState::Holding;
+        self.armed = None;
+        self.trade = Some(trade);
+        Some(exit)
     }
 
     fn on_quote_rejected(
@@ -654,7 +716,7 @@ impl LiqFade {
                 }
                 self.state = LiqFadeState::Capitulation;
                 self.trade = Some(TradeState {
-                    pre_liq_mid: snap.pre_liq_mid,
+                    pre_liq_mid: Some(snap.pre_liq_mid),
                     entry_side,
                     phase_started_ts: now_ns,
                 });
@@ -1088,5 +1150,88 @@ mod tests {
         assert_eq!(intent.side, Side::Ask);
         assert_eq!(intent.tif, TimeInForce::IOC);
         assert!(intent.reduce_only);
+    }
+
+    #[test]
+    fn an_inherited_position_is_taken_in_and_time_stopped() {
+        let mut f = LiqFade::new(cfg());
+        let s = sym();
+        let mut p = flat();
+        p.size = SignedSize(Decimal::ONE);
+        p.avg_entry = Price(Decimal::from(100_000));
+        let s1 = snap(99_900, 99_910, 1_000_000_000);
+        let c1 = ctx(&s, &p, &s1, &[], 1_000_000_000);
+        let exit = f.resting_exit(&c1).expect("an exit");
+        // `revert_target_bps` above the entry price.
+        assert_eq!(
+            (exit.side, exit.price.0),
+            (Side::Ask, Decimal::from(100_100))
+        );
+        assert_eq!(exit.size.0, Decimal::ONE);
+        assert!(exit.reduce_only);
+        assert_eq!(f.state(), LiqFadeState::Holding);
+        // Asked again, for the next sweep: the same order, the same clock.
+        let c2 = ctx(&s, &p, &s1, &[], 100_000_000_000);
+        assert_eq!(f.resting_exit(&c2).map(|q| q.price), Some(exit.price));
+        let s3 = snap(99_900, 99_910, 122_000_000_000);
+        let c3 = ctx(&s, &p, &s3, &[], 122_000_000_000);
+        let actions = f.on_event(
+            &c3,
+            &MarketEvent::BookUpdate {
+                snapshot: s3.clone(),
+            },
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::CancelAll, Action::Quote(q)] if q.tif == TimeInForce::IOC && q.reduce_only
+        ));
+    }
+
+    #[test]
+    fn a_trade_on_the_other_side_of_the_position_is_not_reused() {
+        let mut f = LiqFade::new(cfg());
+        let s = sym();
+        let mut p = flat();
+        p.size = SignedSize(Decimal::ONE);
+        p.avg_entry = Price(Decimal::from(100_000));
+        let s1 = snap(99_900, 99_910, 1_000_000_000);
+        let c1 = ctx(&s, &p, &s1, &[], 1_000_000_000);
+        assert_eq!(f.resting_exit(&c1).map(|q| q.side), Some(Side::Ask));
+        // The position is now short.
+        p.size = SignedSize(-Decimal::ONE);
+        let c2 = ctx(&s, &p, &s1, &[], 2_000_000_000);
+        let exit = f.resting_exit(&c2).expect("an exit");
+        assert_eq!(
+            (exit.side, exit.price.0),
+            (Side::Bid, Decimal::from(99_900))
+        );
+    }
+
+    #[test]
+    fn no_exit_is_priced_while_the_entry_is_in_flight() {
+        let mut f = LiqFade::new(cfg());
+        let s = sym();
+        let p = flat();
+        // Arm, then capitulate.
+        let liqs = vec![liq(1_000_000_000, Side::Ask, 1_500_000)];
+        for (bid, ts) in [(100_000, 2_000_000_000), (99_795, 3_000_000_000)] {
+            let book = snap(bid, bid + 10, ts);
+            let c = ctx(&s, &p, &book, &liqs, ts);
+            f.on_event(
+                &c,
+                &MarketEvent::BookUpdate {
+                    snapshot: book.clone(),
+                },
+            );
+        }
+        assert_eq!(f.state(), LiqFadeState::Capitulation);
+        // Part of the entry has filled.
+        let mut long = flat();
+        long.size = SignedSize(Decimal::ONE);
+        long.avg_entry = Price(Decimal::from(99_750));
+        let book = snap(99_795, 99_805, 4_000_000_000);
+        let c = ctx(&s, &long, &book, &[], 4_000_000_000);
+        assert!(f.resting_exit(&c).is_none());
+        assert_eq!(f.state(), LiqFadeState::Capitulation);
     }
 }

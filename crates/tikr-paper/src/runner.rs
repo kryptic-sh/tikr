@@ -763,6 +763,10 @@ where
     // Live mode: side lockouts, the venue's rate-limit cooldown, and the
     // cancels and exits still owed to it.
     let mut live = LiveDispatch::new();
+    // The start cancels every order, a resting exit among them.
+    if live_mode {
+        live.orders_cancelled();
+    }
     // Fill reconciliation (live): dedup trade ids already applied to the
     // tracker (via WS or REST) + the REST `userTrades` look-back window start.
     // Initialised to "now" so the gap-fill path only ever replays fills from
@@ -1548,7 +1552,7 @@ where
                                             tikr_core::Size(qty),
                                         )
                                         .await;
-                                        cancelled.drop_from(&mut fill_sim, &symbol);
+                                        live.forget_cancelled(cancelled, &mut fill_sim, &symbol);
                                         result
                                     } else {
                                         venue
@@ -1635,6 +1639,7 @@ where
                     recent_liqs: liqs,
                 };
 
+                live.ask_for_exit(&mut strategy, &ctx, config.min_qty);
                 let actions = strategy.on_event(&ctx, &event);
 
                 // Bot-side worst-case inventory cap (order-placement logic for
@@ -2255,11 +2260,23 @@ where
                 let pos = tracker.snapshot();
                 // A quiet market sends no events: retry what is owed here too.
                 if live_mode {
+                    let now = last_event_ts.unwrap_or(Timestamp(0));
+                    let open_quotes = fill_sim.live_quotes_for(&symbol);
+                    let ctx = StrategyContext {
+                        symbol: &symbol,
+                        now,
+                        position: &pos,
+                        recent_fills: &[],
+                        latest_book: &current_book,
+                        open_quotes: &open_quotes,
+                        recent_liqs: &[],
+                    };
+                    live.ask_for_exit(&mut strategy, &ctx, config.min_qty);
                     let market = Market {
                         symbol: &symbol,
                         position: pos.size.0,
                         book: &current_book,
-                        ts: last_event_ts.unwrap_or(Timestamp(0)),
+                        ts: now,
                         min_notional: config.min_notional,
                         min_qty: config.min_qty,
                     };
@@ -2657,6 +2674,9 @@ where
                             );
                         }
                         live.unknown.reread_done();
+                        if venue_size.is_zero() {
+                            live.venue_flat();
+                        }
                     }
                     Err(e) => {
                         warn!(error = ?e, "position drift check: venue.position failed");
@@ -2681,6 +2701,7 @@ where
                         // strategy + TP = 3 > 2 → this sweep would nuke the
                         // whole book (TP included) every 30s.
                         let manager_orders = usize::from(tp_quote_id.is_some());
+                        let mut swept = false;
                         if config.max_expected_open_orders > 0
                             && venue_open > config.max_expected_open_orders + manager_orders
                         {
@@ -2698,9 +2719,17 @@ where
                             } else {
                                 fill_sim.drop_quotes_for(&symbol);
                                 live.unknown.cancel_all_confirmed(sent);
+                                swept = true;
                             }
+                            live.orders_cancelled();
                         }
-                        let (removed, added) = fill_sim.reconcile_quotes_for(&symbol, &orders);
+                        // `orders` was listed before the sweep's cancel:
+                        // reconciling with it would bring them all back.
+                        let (removed, added) = if swept {
+                            (0, 0)
+                        } else {
+                            fill_sim.reconcile_quotes_for(&symbol, &orders)
+                        };
                         if removed > 0 || added > 0 {
                             warn!(
                                 ghosts = removed,
@@ -3884,6 +3913,8 @@ pub(crate) mod tests {
         MarketClose,
         Position,
         OpenOrders,
+        /// Fails the first `OpenOrders` after a cancel.
+        ListAfterCancel,
         Status,
         ReduceOnlyLimit,
     }
@@ -3904,7 +3935,7 @@ pub(crate) mod tests {
         /// The event stream stays open after its last event.
         quiet: bool,
         /// Signed position size `position` answers with.
-        pub(crate) position: Mutex<Decimal>,
+        pub(crate) position: Arc<Mutex<Decimal>>,
         /// What `open_orders` answers with; cancels remove from it.
         pub(crate) resting: Arc<Mutex<Vec<OpenOrder>>>,
         /// What `order_status` answers with.
@@ -3923,7 +3954,7 @@ pub(crate) mod tests {
                 log: Arc::new(Mutex::new(Vec::new())),
                 errors: Arc::new(Mutex::new(HashMap::new())),
                 quiet: false,
-                position: Mutex::new(Decimal::ZERO),
+                position: Arc::new(Mutex::new(Decimal::ZERO)),
                 resting: Arc::new(Mutex::new(Vec::new())),
                 status: Arc::new(Mutex::new(OrderState::Absent)),
                 reconciles: Arc::new(Mutex::new(0)),
@@ -4005,6 +4036,9 @@ pub(crate) mod tests {
             self.record(Call::Cancel(id));
             self.scripted(Op::Cancel)?;
             self.resting.lock().unwrap().retain(|order| order.id != id);
+            if let Err(error) = self.scripted(Op::ListAfterCancel) {
+                self.fail(Op::OpenOrders, error);
+            }
             Ok(())
         }
         async fn cancel_all(&self, _symbol: &Symbol) -> Result<(), VenueError> {
@@ -4169,7 +4203,7 @@ pub(crate) mod tests {
         })
     }
 
-    fn test_config(state_dir: PathBuf) -> RunnerConfig {
+    pub(crate) fn test_config(state_dir: PathBuf) -> RunnerConfig {
         RunnerConfig {
             state_dir,
             snapshot_every_n_events: 100,
@@ -5128,7 +5162,7 @@ pub(crate) mod tests {
     }
 
     /// Bids once on every book update, or never.
-    struct Bidder(bool);
+    pub(crate) struct Bidder(pub(crate) bool);
 
     impl Strategy for Bidder {
         type Config = ();
@@ -5162,9 +5196,9 @@ pub(crate) mod tests {
     }
 
     /// Run a quiet `venue` through a live runner for `seconds`.
-    async fn run_live_for(
+    pub(crate) async fn run_live_for(
         venue: MockVenue,
-        strategy: Bidder,
+        strategy: impl Strategy,
         tune: impl FnOnce(&mut RunnerConfig),
         seconds: u64,
     ) -> Vec<Call> {
@@ -5195,14 +5229,14 @@ pub(crate) mod tests {
         log.lock().unwrap().clone()
     }
 
-    fn quiet_venue(events: Vec<MarketEvent>) -> MockVenue {
+    pub(crate) fn quiet_venue(events: Vec<MarketEvent>) -> MockVenue {
         let mut venue = MockVenue::finite(events);
         venue.quiet = true;
         venue
     }
 
     /// A long position of two, bought at `avg_entry`.
-    fn long_two(avg_entry: i64) -> Position {
+    pub(crate) fn long_two(avg_entry: i64) -> Position {
         Position {
             symbol: make_symbol(),
             size: SignedSize(Decimal::from(2)),
@@ -5373,7 +5407,7 @@ pub(crate) mod tests {
         assert_eq!(*reconciles.lock().unwrap(), 2);
     }
 
-    fn book_event(ts: u64) -> MarketEvent {
+    pub(crate) fn book_event(ts: u64) -> MarketEvent {
         let level = |price: i64| Level {
             price: Price(Decimal::from(price)),
             size: Size(Decimal::ONE),

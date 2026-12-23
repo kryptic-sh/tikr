@@ -25,6 +25,7 @@ use tikr_venue::{QuoteId, QuoteIntent, Venue, VenueError};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
+use crate::exit_due::ExitDue;
 use crate::held_exit::{HeldExits, Standing, is_close, keep_nearest, reducing_side, rests_against};
 use crate::unknown::{Origin, UnknownOrders};
 
@@ -121,6 +122,7 @@ pub(crate) struct LiveDispatch {
     pub(crate) sent_since_cancel_all: bool,
     pub(crate) exits: HeldExits,
     pub(crate) unknown: UnknownOrders,
+    pub(crate) exit_due: ExitDue,
 }
 
 impl LiveDispatch {
@@ -137,6 +139,7 @@ impl LiveDispatch {
             sent_since_cancel_all: true,
             exits: HeldExits::default(),
             unknown: UnknownOrders::default(),
+            exit_due: ExitDue::default(),
         }
     }
 
@@ -1281,6 +1284,28 @@ pub(crate) mod tests {
         result.unwrap();
         assert_eq!(cancelled, Cancelled::Orders(Vec::new()));
         assert_eq!(bench.sent(), ["market_close Ask 1"]);
+    }
+
+    #[tokio::test]
+    async fn a_cancel_is_recorded_when_the_listing_after_it_fails() {
+        let mut bench = Bench::long();
+        let resting = bench.rest_exit();
+        bench.venue.fail(Op::MarketClose, refused());
+        bench.venue.fail(Op::ListAfterCancel, network());
+        let (cancelled, result) =
+            close_at_market(&bench.venue, &bench.symbol, Side::Ask, Size(Decimal::ONE)).await;
+        result.unwrap();
+        assert_eq!(cancelled, Cancelled::Orders(vec![resting]));
+
+        // A held close that is refused forgets it too.
+        let mut bench = Bench::long();
+        let resting = bench.rest_exit();
+        bench.update_mirror();
+        bench.venue.fail(Op::Quote, refused());
+        bench.venue.fail(Op::ListAfterCancel, network());
+        bench.run(vec![bench.stop()]).await;
+        let mirror = bench.sim.live_quotes_for(&bench.symbol);
+        assert!(mirror.iter().all(|(id, _)| *id != resting), "{mirror:?}");
     }
 
     #[tokio::test(start_paused = true)]

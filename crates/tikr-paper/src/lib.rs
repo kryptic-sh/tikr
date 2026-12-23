@@ -37,6 +37,7 @@
 pub mod alerts;
 pub mod bagger;
 mod dispatch;
+mod exit_due;
 mod held_exit;
 pub mod live;
 pub mod metrics;

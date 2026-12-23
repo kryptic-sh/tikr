@@ -184,15 +184,17 @@ fn equity_csv_every_n() -> u32 {
     EQUITY_CSV_EVERY_N.get().copied().unwrap_or(1000)
 }
 
-/// Runner orphan-sweep threshold per strategy — MUST mirror apps/tikr
-/// `build.rs::max_open_orders_for`. Grid strategies manage their own resting
-/// book (many open orders by design), so the sweep is disabled (`0`); plain
-/// 1-per-side strategies emit at most 2. Keyed on `Strategy::name()` (canonical,
-/// no aliases). Backtests must match live or a grid would behave differently.
+/// Runner orphan-sweep threshold per strategy, as apps/tikr
+/// `build.rs::max_open_orders_for` sets it, but for micro-mean-reversion, whose
+/// limit there comes from its config. Strategies that keep many orders resting
+/// have the sweep disabled (`0`); plain 1-per-side strategies emit at most 2.
+/// Keyed on `Strategy::name()` (canonical, no aliases). Only a live run sweeps,
+/// so a backtest never acts on this.
 fn max_expected_open_for(name: &str) -> usize {
     match name {
         "tide" | "joker" | "rsi-mr" | "wave" | "flat-mm" | "volley" | "strangler"
-        | "static-grid" | "layered-grid" | "spread-scalp" | "rebalance" => 0,
+        | "static-grid" | "layered-grid" | "spread-scalp" | "rebalance" | "simple-gap"
+        | "ladder-reentry" => 0,
         _ => 2,
     }
 }

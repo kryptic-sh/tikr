@@ -2,10 +2,10 @@
 
 Status: **in progress**. The owner asked for the plan and approved fixing F1 to
 F13 now (2026-12-23). F0 and F1 are in progress on `fix/live-orders`, F3 on
-`fix/unknown-outcome`, F4 on `fix/rejected-exit`; nothing else is done. The
-rules are in [AGENTS.md](../../AGENTS.md): "File size", "Finding a seam",
-"Splitting is a move", "Rust" and "Naming". All figures were measured at
-`0dc8a03`.
+`fix/unknown-outcome`, F4 on `fix/rejected-exit`, F2 on `fix/sweep-exit`;
+nothing else is done. The rules are in [AGENTS.md](../../AGENTS.md): "File
+size", "Finding a seam", "Splitting is a move", "Rust" and "Naming". All figures
+were measured at `0dc8a03`.
 
 This code places live orders, so the order of work is fixed:
 
@@ -228,9 +228,8 @@ on a planted change before it counts.
 ## Fixes first
 
 This is the gate before slice 1. The numbers rank the risk, worst first;
-[the backlog](../backlog.md) describes each bug. Build order: F0, F1, F2, F5,
-F6, then F7 to F12; F13 at any time. The `UnknownQuote` part of F5 lands with
-F6.
+[the backlog](../backlog.md) describes each bug. Build order: F0, F1, F5, F6,
+then F7 to F12; F13 at any time. The `UnknownQuote` part of F5 lands with F6.
 
 **F0. Test seams.** No behaviour change; the existing tests pass unchanged.
 
@@ -286,21 +285,6 @@ F6.
   exposure follows. A dust close goes out with its side locked. With a resting
   exit, a failed cancel and a -2022 reply, the log shows the cancel and then the
   stop, in that order. A flat position sends nothing more.
-
-**F2. The 30 s sweep and restarts leave a position with no exit.**
-
-- Trigger: `ladder-reentry` at its first sweep; `simple-gap` after one fill;
-  every restart, as `run_once` and the runner's start cancel all orders.
-- Cost: a position with no exit. Neither the ladder nor the gap seeds again.
-  `micro-mean-reversion`, `rsi-mr` and `liq-fade` build none for an inherited
-  position, and `rsi-mr` can enter again on top of it.
-- Fix: `simple-gap` gains an order with each fill, so its limit is 0 (sweep
-  off). The ladder's limit follows its `levels`. After a sweep's cancel the
-  mirror is emptied, not reconciled against the old list. After a forced sweep
-  or a restart the strategy, not the runner, prices the exit: each of these
-  emits one when it holds a position and nothing rests on the reducing side.
-- Test: C: a seeded ladder survives a sweep; after a forced sweep, and after a
-  start with a position, an exit rests.
 
 **F5. The replace path ignores rate limits and adds exposure.**
 
@@ -579,7 +563,7 @@ Plan [01](01-shared-ci-actions.md) changes repository settings only. There were
 no open pull requests on 2026-12-23. The backlog's `ed25519-dalek` 3 move
 touches `sign.rs`, which no slice moves; a polars update touches `replay.rs` and
 can go before or after slice 7. F0 and F1 are in progress on `fix/live-orders`,
-F3 on `fix/unknown-outcome`, F4 on `fix/rejected-exit`.
+F3 on `fix/unknown-outcome`, F4 on `fix/rejected-exit`, F2 on `fix/sweep-exit`.
 
 ## Left alone
 

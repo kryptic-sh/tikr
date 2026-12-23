@@ -47,6 +47,10 @@ no Binance spot path. `bagboy` trades MEXC spot.
   - An exit refused as post-only, and one emitted during a rate limit, from
     `simple-gap`, `ladder-reentry` and `mantis`: with no other order resting on
     that side, one reduce-only order follows, and no second one.
+  - A restart with a position open on each of `ladder-reentry`,
+    `micro-mean-reversion`, `rsi-mr`, `liq-fade` and `hydra`, and a forced sweep
+    on those that keep one: one reduce-only exit rests on the reducing side,
+    unless the strategy's own orders already do.
   - A reply to a placement cut off, over REST and over the WebSocket: the lookup
     by `origClientOrderId` finds the order and adopts it, and nothing is placed
     beside it. How soon `GET /fapi/v1/order` knows a new order, and whether it
@@ -65,10 +69,10 @@ no Binance spot path. `bagboy` trades MEXC spot.
   `LANDING_WINDOW`, the window taken from Binance's `recvWindow`. Unanswered
   orders are kept in memory only, and a stopping bot does not wait for them.
   Giving up on a lookup cancels all and sends one exit of the mirror again, so
-  of a ladder of exits one is kept, and the rest of the position has no exit
-  (F2). Where no order on that side has the reduce-only flag in the mirror (a
-  strategy that does not set it, or an order the reconciliation imported, as
-  `OpenOrder` carries none), the first one is kept, which can be an entry.
+  of a ladder of exits one is kept, and the rest of the position has no exit.
+  Where no order on that side has the reduce-only flag in the mirror (a strategy
+  that does not set it, or an order the reconciliation imported, as `OpenOrder`
+  carries none), the first one is kept, which can be an entry.
 - **Held exits: what is not covered.** (2026-12-23.) One resting exit is held,
   so of a ladder of exits lost together only the one nearest the market is sent
   again, and the rest of the position has no exit. A held exit is given up when
@@ -82,15 +86,47 @@ no Binance spot path. `bagboy` trades MEXC spot.
   withheld state `place` holds it before that check. Read in `held_exit.rs` and
   `dispatch.rs`; not run on a venue.
 
-- **The 30 s sweep and restarts leave a position with no exit.**
-  `max_open_orders_for` in `build.rs` gives 2 to every strategy it does not
-  list. `ladder-reentry` seeds `levels` orders a side, and `simple-gap` gains an
-  order with each fill, so the sweep cancels all. Neither seeds again. The sweep
-  then reconciles the mirror against the list fetched before the cancel, which
-  imports the cancelled orders back until the next sweep. Every restart also
-  cancels resting exits (`run_once`, and the runner's start), and
-  `micro-mean-reversion`, `rsi-mr` and `liq-fade` build none for an inherited
-  position.
+- **Priced exits: what is not covered.** (2026-12-23.) After the start's cancel,
+  the sweep's and a flatten's, the runner asks `Strategy::resting_exit`
+  (`exit_due.rs`). `ladder-reentry`, `micro-mean-reversion`, `rsi-mr`,
+  `liq-fade` and `hydra` answer. Read and unit tested; not run on a venue.
+  - After a restart `ladder-reentry` and `simple-gap` seed first, so the exit is
+    not sent and the orders on that side are of `notional` size, not the
+    position's. An entry of `micro-mean-reversion` on that side does the same.
+  - A ladder does not seed again after a sweep: it keeps the one exit and what
+    later fills add.
+  - `rsi-mr` has no stop on an inherited long until its bars give an ATR again.
+    A short under it gets the exit and no management, and nothing is entered
+    until it is gone. `liq-fade`'s stop-loss can fire on the first book after a
+    restart.
+  - A position that the start could not read is priced at the first
+    reconciliation that reads it, 30 s later.
+- **Priced exits: decisions for the owner.** (2026-12-23.) Each is as built
+  unless changed.
+  - A position opened by hand is taken over by `rsi-mr` and `liq-fade` at a
+    restart, and closed at market within `max_hold_bars` or
+    `position_timeout_secs`, or sooner by a stop. Keep that, or make it opt-in
+    with a config key; off, such a position gets no exit and `rsi-mr` may enter
+    on top of a long.
+  - An order on the exit side smaller than the position blocks the full exit.
+    Keep that, or add up the listed sizes and send the difference.
+  - `simple-gap` and `ladder-reentry` run without a sweep, so only the position
+    cap and the venue bound their resting orders. Keep that, or add a sweep that
+    cancels only the excess, or a limit on their count.
+  - With the ladder's sweep off, a stray order is removed only by a restart, an
+    owed cancel or a lookup, or once it is the farthest on its side;
+    `simple-gap` never cancels one. And a ladder goes on after its exit fills,
+    with a new pair of orders of `notional` size, under the cap. Keep that, or
+    stop a ladder once it is flat.
+  - The exit is priced from the entry price, so after a loss it may rest far
+    from the market (`rsi-mr` takes the touch when that is better). Keep that,
+    price it from the touch and realise the loss as a maker, or add a stop.
+- **A fill replayed by the reconciliation never reaches the strategy.**
+  (2026-12-23.) The 30 s tick applies the fills the stream missed to the tracker
+  and does not call `Strategy::on_event`, so a strategy that places its exit on
+  a fill places none for that position, and the runner asks for one only after
+  its own cancels. Older than the priced exits. Passing the replayed fills on
+  would need their actions dispatched from that tick.
 - **The replace path ignores rate limits and can add exposure.** After
   `RateLimited`, `batch_requote` still sends later chunks, and it retries each
   order of a failed chunk singly whatever the error. `place_side_batches`,

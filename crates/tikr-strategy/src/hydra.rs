@@ -591,6 +591,19 @@ impl Strategy for Hydra {
         }
     }
 
+    fn resting_exit(&mut self, ctx: &StrategyContext<'_>) -> Option<QuoteIntent> {
+        let size = ctx.position.size.0;
+        let avg_entry = ctx.position.avg_entry.0;
+        let qty = round_down_to_step(size.abs(), self.config.step_size);
+        if self.config.tp_bps_from_avg == 0 || avg_entry <= Decimal::ZERO || qty <= Decimal::ZERO {
+            return None;
+        }
+        let side_long = size > Decimal::ZERO;
+        let side = if side_long { Side::Ask } else { Side::Bid };
+        let price = self.compute_tp_price(side_long, avg_entry);
+        Some(Self::tp_quote(ctx.symbol, side, price, qty))
+    }
+
     fn on_quote_rejected(
         &mut self,
         _ctx: &StrategyContext<'_>,
@@ -727,16 +740,21 @@ impl Hydra {
             };
             return Some((action, exec_price));
         }
-        let intent = Action::Quote(QuoteIntent {
+        let intent = Action::Quote(Self::tp_quote(symbol, close_side, tp_price, qty));
+        Some((intent, tp_price))
+    }
+
+    /// The resting take-profit order.
+    fn tp_quote(symbol: &Symbol, side: Side, price: Price, qty: Decimal) -> QuoteIntent {
+        QuoteIntent {
             symbol: symbol.clone(),
-            side: close_side,
-            price: tp_price,
+            side,
+            price,
             size: Size(qty),
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
             reduce_only: true,
-        });
-        Some((intent, tp_price))
+        }
     }
 }
 
@@ -856,6 +874,22 @@ mod tests {
 
     fn leak_pos(p: Position) -> &'static Position {
         Box::leak(Box::new(p))
+    }
+
+    #[test]
+    fn the_exit_of_a_held_position_is_the_take_profit() {
+        let symbol = sym();
+        let mut hydra = Hydra::new(cfg());
+        let book = snap(99_990, 100_010, 1);
+        let size = Decimal::new(2, 3);
+        for (size, side, price) in [(size, Side::Ask, 100_300), (-size, Side::Bid, 99_700)] {
+            let ctx = long_ctx(&symbol, &book, size, Decimal::from(100_000), 1);
+            let exit = hydra.resting_exit(&ctx).expect("an exit");
+            assert_eq!((exit.side, exit.price.0), (side, Decimal::from(price)));
+            assert_eq!(exit.size.0, size.abs());
+            assert!(exit.reduce_only);
+        }
+        assert!(hydra.resting_exit(&flat_ctx(&symbol, &book, 1)).is_none());
     }
 
     #[test]

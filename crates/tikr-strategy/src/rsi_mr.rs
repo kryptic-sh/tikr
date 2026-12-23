@@ -106,7 +106,8 @@ struct Bar {
 struct Position {
     entry_price: Decimal,
     entry_bar_idx: u64,
-    atr_at_entry: Decimal,
+    /// `None` for an inherited position until the bars give an ATR.
+    atr_at_entry: Option<Decimal>,
     /// Whether the TP ASK has been posted for this position. Exits use
     /// `CancelAll` (the strategy rests at most one order at a time), so no
     /// per-order id tracking is needed — a locally minted QuoteId could
@@ -137,6 +138,9 @@ pub struct RsiMr {
     /// Resting entry bid not yet filled. Expires after one bar (the entry
     /// signal is per-bar) via CancelAll.
     pending_entry: Option<PendingEntry>,
+    /// A short found by `resting_exit`, until the position is no longer short.
+    /// Only the live runner sets it.
+    inherited_short: bool,
 }
 
 impl RsiMr {
@@ -394,6 +398,7 @@ impl Strategy for RsiMr {
             bars_seen: 0,
             position: None,
             pending_entry: None,
+            inherited_short: false,
         }
     }
 
@@ -445,10 +450,14 @@ impl Strategy for RsiMr {
         if let Some(pos) = self.position.clone()
             && let Some(m) = mid
         {
-            let sl_distance = pos.atr_at_entry * self.config.atr_sl_mult;
-            let sl_trigger = pos.entry_price - sl_distance;
+            // The first ATR known stands in for the one at an unseen entry.
+            let atr = pos.atr_at_entry.or_else(|| self.atr());
+            if let Some(held) = self.position.as_mut() {
+                held.atr_at_entry = atr;
+            }
+            let sl_trigger = atr.map(|atr| pos.entry_price - atr * self.config.atr_sl_mult);
             // (a) SL — IOC SELL at touch when mid < trigger.
-            if m < sl_trigger
+            if sl_trigger.is_some_and(|trigger| m < trigger)
                 && let Some(bp) = ctx.latest_book.bids.first()
             {
                 actions.push(Action::CancelAll);
@@ -483,8 +492,11 @@ impl Strategy for RsiMr {
         }
 
         // 4) Entry check (long-only, only on flat with no entry in flight).
+        // Not over an inherited short either: it is not this strategy's, and
+        // the fill of its exit could not be told from the entry's.
         if self.position.is_none()
             && self.pending_entry.is_none()
+            && !self.inherited_short
             && let MarketEvent::BookUpdate { .. } = event
             && let Some(rsi) = self.rsi()
             && let Some(ker) = self.ker()
@@ -515,9 +527,11 @@ impl Strategy for RsiMr {
         }
 
         // 5) Fill handling — entry BID filled: create the position, post TP.
+        // Over an inherited short, the bid that filled was its exit.
         if let MarketEvent::Fill(fill) = event
             && fill.side == Side::Bid
             && self.position.is_none()
+            && !self.inherited_short
         {
             let pending = self.pending_entry.take();
             let atr_at_entry = pending
@@ -528,7 +542,7 @@ impl Strategy for RsiMr {
             self.position = Some(Position {
                 entry_price: fill.price.0,
                 entry_bar_idx,
-                atr_at_entry,
+                atr_at_entry: Some(atr_at_entry),
                 tp_posted: true,
             });
             let tp_offset = atr_at_entry * self.config.atr_tp_mult;
@@ -550,7 +564,68 @@ impl Strategy for RsiMr {
             self.position = None;
         }
 
+        // Last, so that the fill that closed the short was still seen as such.
+        if ctx.position.size.0 >= Decimal::ZERO {
+            self.inherited_short = false;
+        }
+
         actions
+    }
+
+    /// A long found here is taken in as this strategy's own: no entry on top
+    /// of it, and the stop (once there is an ATR), timeout and RSI exit apply,
+    /// with the bars held counted from now. A short gets the exit alone: the
+    /// strategy manages longs, and enters nothing until the short is gone.
+    fn resting_exit(&mut self, ctx: &StrategyContext<'_>) -> Option<QuoteIntent> {
+        // The fill of an entry in flight places its own exit.
+        if self.pending_entry.is_some() {
+            return None;
+        }
+        let size = ctx.position.size.0;
+        let long = size > Decimal::ZERO;
+        // The touch, or the entry price if the touch would sell below it.
+        let (side, price) = if long {
+            let ask = ctx.latest_book.asks.first()?.price.0;
+            let price = ask.max(ctx.position.avg_entry.0);
+            (Side::Ask, self.snap_to_tick(price, true))
+        } else {
+            let bid = ctx.latest_book.bids.first()?.price.0;
+            let avg = ctx.position.avg_entry.0;
+            let price = if avg > Decimal::ZERO {
+                bid.min(avg)
+            } else {
+                bid
+            };
+            (Side::Bid, self.snap_to_tick(price, false))
+        };
+        let step = self.config.step_size;
+        let qty = if step > Decimal::ZERO {
+            (size.abs() / step).floor() * step
+        } else {
+            size.abs()
+        };
+        if qty <= Decimal::ZERO {
+            return None;
+        }
+        self.inherited_short = !long;
+        if long && self.position.is_none() {
+            let avg = ctx.position.avg_entry.0;
+            self.position = Some(Position {
+                entry_price: if avg > Decimal::ZERO { avg } else { price },
+                entry_bar_idx: self.bars_seen,
+                atr_at_entry: None,
+                tp_posted: true,
+            });
+        }
+        Some(QuoteIntent {
+            symbol: ctx.symbol.clone(),
+            side,
+            price: Price(price),
+            size: Size(qty),
+            tif: TimeInForce::PostOnly,
+            kind: QuoteKind::Point,
+            reduce_only: true,
+        })
     }
 
     fn on_quote_rejected(
@@ -578,7 +653,8 @@ impl Strategy for RsiMr {
 mod tests {
     use super::*;
     use tikr_core::{
-        Asset, Level, MarketKind, Notional, Position as CorePos, SignedSize, Snapshot, VenueId,
+        Asset, Fill, Level, MarketKind, Notional, Position as CorePos, SignedSize, Snapshot,
+        VenueId,
     };
     use tikr_venue::QuoteId;
 
@@ -668,6 +744,141 @@ mod tests {
             let exit = strategy.make_exit_quote(&ctx, Price(Decimal::from(101)), TimeInForce::IOC);
             assert!(matches!(exit, Action::Quote(q) if q.reduce_only && q.size.0 > Decimal::ZERO));
         }
+    }
+
+    #[test]
+    fn an_inherited_long_is_taken_in_and_priced_an_exit() {
+        let mut strategy = RsiMr::new(cfg());
+        let symbol = sym();
+        let book = snap(Decimal::from(98), Decimal::from(99));
+        let mut position = pos_flat();
+        position.size = SignedSize(Decimal::ONE);
+        position.avg_entry = Price(Decimal::from(100));
+        let ctx = ctx_for(&symbol, &book, &position, &[], Timestamp(1));
+        let exit = strategy.resting_exit(&ctx).expect("an exit");
+        // The ask is below the entry price.
+        assert_eq!((exit.side, exit.price.0), (Side::Ask, Decimal::from(100)));
+        assert_eq!(exit.size.0, Decimal::ONE);
+        assert!(exit.reduce_only);
+        assert!(strategy.position.is_some(), "no entry on top of it");
+        // No ATR yet: a price under the entry is not a stop.
+        let event = MarketEvent::BookUpdate {
+            snapshot: book.clone(),
+        };
+        assert!(strategy.on_event(&ctx, &event).is_empty());
+        assert!(strategy.position.is_some());
+    }
+
+    #[test]
+    fn an_inherited_short_gets_an_exit_and_stays_unmanaged() {
+        let mut strategy = RsiMr::new(cfg());
+        let symbol = sym();
+        let book = snap(Decimal::from(101), Decimal::from(102));
+        let mut position = pos_flat();
+        position.size = SignedSize(-Decimal::ONE);
+        position.avg_entry = Price(Decimal::from(100));
+        let ctx = ctx_for(&symbol, &book, &position, &[], Timestamp(1));
+        let exit = strategy.resting_exit(&ctx).expect("an exit");
+        assert_eq!((exit.side, exit.price.0), (Side::Bid, Decimal::from(100)));
+        assert!(exit.reduce_only);
+        assert!(strategy.position.is_none());
+    }
+
+    #[test]
+    fn the_fill_of_an_inherited_shorts_exit_is_no_entry() {
+        let symbol = sym();
+        let book = snap(Decimal::from(100), Decimal::from(101));
+        // Without the ask for an exit, as in a paper run, a bid that filled is
+        // taken as before.
+        for inherited in [true, false] {
+            let mut strategy = RsiMr::new(cfg());
+            let mut position = pos_flat();
+            position.size = SignedSize(-Decimal::ONE);
+            position.avg_entry = Price(Decimal::from(100));
+            if inherited {
+                let ctx = ctx_for(&symbol, &book, &position, &[], Timestamp(1));
+                strategy.resting_exit(&ctx).expect("an exit");
+            }
+            // Filled in full: the position is flat.
+            position.size = SignedSize(Decimal::ZERO);
+            let fill = MarketEvent::Fill(Fill {
+                quote_id: QuoteId::new(),
+                price: Price(Decimal::from(100)),
+                size: Size(Decimal::ONE),
+                fee_asset: Asset::new("USDC"),
+                fee_amount: Decimal::ZERO,
+                fee_quote: Notional(Decimal::ZERO),
+                side: Side::Bid,
+                ts: Timestamp(1),
+                is_full: true,
+                trade_id: None,
+            });
+            let ctx = ctx_for(&symbol, &book, &position, &[], Timestamp(1));
+            let actions = strategy.on_event(&ctx, &fill);
+            assert_eq!(actions.is_empty(), inherited);
+            assert_eq!(strategy.position.is_none(), inherited);
+        }
+    }
+
+    /// Whether `strategy` bids in `bars`, with a position of `size`.
+    fn enters(strategy: &mut RsiMr, size: Decimal, bars: std::ops::Range<u64>) -> bool {
+        let symbol = sym();
+        let mut position = pos_flat();
+        position.size = SignedSize(size);
+        let mut entered = false;
+        for bar in bars {
+            let bid = Decimal::from(100 + bar % 3);
+            let book = snap(bid, bid + Decimal::ONE);
+            let ts = Timestamp(bar * 61_000_000_000);
+            let ctx = ctx_for(&symbol, &book, &position, &[], ts);
+            let event = MarketEvent::BookUpdate {
+                snapshot: book.clone(),
+            };
+            entered |= strategy
+                .on_event(&ctx, &event)
+                .iter()
+                .any(|a| matches!(a, Action::Quote(q) if q.side == Side::Bid));
+        }
+        entered
+    }
+
+    #[test]
+    fn an_inherited_short_holds_entries_back_until_it_is_gone() {
+        let config = RsiMrConfig {
+            // Thresholds that any bar passes.
+            rsi_buy_threshold: 101,
+            ker_max_trending: Decimal::from(2),
+            vol_zscore_min: Decimal::from(-100),
+            ..cfg()
+        };
+        // A short the strategy was not asked about does not block.
+        let mut strategy = RsiMr::new(config.clone());
+        assert!(enters(&mut strategy, -Decimal::ONE, 0..40));
+
+        let mut strategy = RsiMr::new(config);
+        let symbol = sym();
+        let book = snap(Decimal::from(100), Decimal::from(101));
+        let mut position = pos_flat();
+        position.size = SignedSize(-Decimal::ONE);
+        let ctx = ctx_for(&symbol, &book, &position, &[], Timestamp(0));
+        strategy.resting_exit(&ctx).expect("an exit");
+        assert!(!enters(&mut strategy, -Decimal::ONE, 0..40));
+        assert!(enters(&mut strategy, Decimal::ZERO, 40..80));
+    }
+
+    #[test]
+    fn no_exit_is_priced_beside_an_entry_in_flight() {
+        let mut strategy = RsiMr::new(cfg());
+        strategy.pending_entry = Some(PendingEntry {
+            entry_bar_idx: 0,
+            atr_at_entry: Decimal::ONE,
+        });
+        let symbol = sym();
+        let book = snap(Decimal::from(100), Decimal::from(101));
+        let mut position = pos_flat();
+        position.size = SignedSize(Decimal::ONE);
+        let ctx = ctx_for(&symbol, &book, &position, &[], Timestamp(1));
+        assert!(strategy.resting_exit(&ctx).is_none());
     }
 
     #[test]

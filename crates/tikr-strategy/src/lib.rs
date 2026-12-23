@@ -186,6 +186,22 @@ pub trait Strategy: Send {
         None
     }
 
+    /// The resting exit for the position in `ctx`, or `None` if the strategy
+    /// has none to name.
+    ///
+    /// The live runner asks after cancelling orders that could have been that
+    /// exit: at its start, in its order sweep and to make way for a flatten. It
+    /// sends the answer reduce-only, and only while nothing rests on that side.
+    /// A strategy that keeps state for a position takes this one in here, so as
+    /// not to open on top of it. Paper and backtest runs never call it.
+    ///
+    /// `None` places nothing: the position is left to the orders the strategy
+    /// places itself. The runner asks again on later events, so one that cannot
+    /// price an exit yet names it then.
+    fn resting_exit(&mut self, _ctx: &StrategyContext<'_>) -> Option<QuoteIntent> {
+        None
+    }
+
     /// Called once when the executor is shutting down.
     ///
     /// Default: NOTHING. Killing/turning off a bot must leave its resting orders
@@ -279,6 +295,45 @@ pub(crate) fn compute_mid_strict(snapshot: &Snapshot) -> Option<Price> {
     let best_bid = snapshot.bids.first()?.price;
     let best_ask = snapshot.asks.first()?.price;
     Some(Price((best_bid.0 + best_ask.0) / Decimal::from(2)))
+}
+
+/// What an exit for the position in `ctx` is priced from: its entry price, or
+/// the mid where that is unknown.
+pub(crate) fn exit_anchor(ctx: &StrategyContext<'_>) -> Option<Price> {
+    if ctx.position.avg_entry.0 > Decimal::ZERO {
+        Some(ctx.position.avg_entry)
+    } else {
+        compute_mid_strict(ctx.latest_book)
+    }
+}
+
+/// A post-only reduce-only exit for all of a non-zero `position`, `bps` past
+/// `anchor` on the side that reduces it.
+pub(crate) fn exit_past(
+    symbol: &Symbol,
+    anchor: Price,
+    position: Decimal,
+    bps: u32,
+) -> QuoteIntent {
+    let gap = Decimal::from(bps) / Decimal::from(10_000);
+    let (side, price) = if position > Decimal::ZERO {
+        (Side::Ask, Price(anchor.0 * (Decimal::ONE + gap)))
+    } else {
+        (Side::Bid, Price(anchor.0 * (Decimal::ONE - gap)))
+    };
+    QuoteIntent {
+        reduce_only: true,
+        ..make_post_only_intent(symbol, side, price, Size(position.abs()))
+    }
+}
+
+/// [`exit_past`] from [`exit_anchor`], if there is a position.
+pub(crate) fn exit_past_entry(ctx: &StrategyContext<'_>, bps: u32) -> Option<QuoteIntent> {
+    let position = ctx.position.size.0;
+    if position.is_zero() {
+        return None;
+    }
+    Some(exit_past(ctx.symbol, exit_anchor(ctx)?, position, bps))
 }
 
 /// Decide whether to re-emit quotes based on elapsed time and mid-price drift.

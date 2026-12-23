@@ -1,8 +1,9 @@
 //! Reduce-only exits the runner still owes the venue.
 //!
-//! The runner never invents an exit: it only sends again one a strategy
-//! emitted. There is one [`Slot`] for a close (IOC or FOK) and one for a
-//! resting exit, and each is in one [`Standing`]:
+//! The runner never invents an exit: it only sends one a strategy emitted, or
+//! priced when asked after its orders were cancelled ([`crate::exit_due`]).
+//! There is one [`Slot`] for a close (IOC or FOK) and one for a resting exit,
+//! and each is in one [`Standing`]:
 //!
 //! | State     | Holds an exit | Emitted again      | Left, by time alone |
 //! | --------- | ------------- | ------------------ | ------------------- |
@@ -24,6 +25,7 @@
 //! | a try fails                      | -                  | `Failed`           | `Failed`           | `Failed`            | `Failed`          |
 //! | a try is refused reduce-only     | -                  | `Refused`          | `Refused`          | `Refused`           | `Refused`         |
 //! | a try gets no answer             | -                  | `Failed`           | `Failed`           | `Failed`            | `Failed`          |
+//! | resting: priced when asked       | `Clear`            | `Clear`            | `Failed`           | `Refused`           | `Flat`            |
 //! | resting: looked up and rests     | `Empty`            | `Empty`            | `Empty`            | `Empty`             | `Empty`           |
 //! | resting: rests, cancel-all owed  | `Empty`            | `Clear`            | `Clear`            | `Clear`             | `Clear`           |
 //! | resting: looked up, gone         | `Empty`            | `Failed`           | `Failed`           | `Failed`            | `Failed`          |
@@ -53,6 +55,9 @@
 //!   It is emptied once the venue takes it, unless a cancel-all is still owed.
 //!   The strategy's `CancelAll` withdraws it: `Empty` to the runner until
 //!   emitted again, when its state and wait come back.
+//! - An exit priced when asked ([`crate::exit_due`]) is flagged and does not
+//!   replace a flagged one. None is asked for while a close is held, or for
+//!   dust.
 //! - A try that gets no answer may have been carried out. A resting exit is
 //!   then looked up by its client id ([`crate::unknown`]), and no other is
 //!   tried until that is settled, nor until the position has been read again if
@@ -405,12 +410,14 @@ impl Cancelled {
 }
 
 /// Cancel every order resting on `side`, reduce-only or not: together they can
-/// leave the venue no room for a close.
+/// leave the venue no room for a close. `cancelled` says what was cancelled,
+/// also when a later step fails.
 async fn cancel_resting<V: Venue>(
     venue: &V,
     symbol: &Symbol,
     side: Side,
-) -> Result<Cancelled, VenueError> {
+    cancelled: &mut Cancelled,
+) -> Result<(), VenueError> {
     let ids: Vec<QuoteId> = venue
         .open_orders(symbol)
         .await?
@@ -419,9 +426,17 @@ async fn cancel_resting<V: Venue>(
         .map(|order| order.id)
         .collect();
     if ids.is_empty() {
-        return Ok(Cancelled::Orders(ids));
+        return Ok(());
     }
-    for result in venue.batch_cancel(ids.clone()).await {
+    let results = venue.batch_cancel(ids.clone()).await;
+    let gone = ids
+        .iter()
+        .zip(&results)
+        .filter(|(_, result)| matches!(result, Ok(()) | Err(VenueError::UnknownQuote)))
+        .map(|(id, _)| *id)
+        .collect();
+    *cancelled = Cancelled::Orders(gone);
+    for result in results {
         match result {
             Ok(()) | Err(VenueError::UnknownQuote) => {}
             Err(e @ VenueError::RateLimited { .. }) => return Err(e),
@@ -432,10 +447,12 @@ async fn cancel_resting<V: Venue>(
     // sending anything, so look again.
     let left = venue.open_orders(symbol).await?;
     if left.iter().all(|order| order.side != side) {
-        return Ok(Cancelled::Orders(ids));
+        *cancelled = Cancelled::Orders(ids);
+        return Ok(());
     }
     venue.cancel_all(symbol).await?;
-    Ok(Cancelled::Everything)
+    *cancelled = Cancelled::Everything;
+    Ok(())
 }
 
 /// [`Venue::market_close`], which is reduce-only. When the venue refuses it
@@ -472,13 +489,10 @@ async fn close_clearing_the_way<V: Venue>(
     if position_left(venue, symbol, side).await?.is_none() {
         return Ok(());
     }
-    match cancel_resting(venue, symbol, side).await {
-        Ok(removed) => *cancelled = removed,
-        Err(e) => {
-            error!(error = ?e, "live: cannot cancel the orders resting against a refused market close");
-            if matches!(e, VenueError::RateLimited { .. }) {
-                return Err(e);
-            }
+    if let Err(e) = cancel_resting(venue, symbol, side, cancelled).await {
+        error!(error = ?e, "live: cannot cancel the orders resting against a refused market close");
+        if matches!(e, VenueError::RateLimited { .. }) {
+            return Err(e);
         }
     }
     let Some(left) = position_left(venue, symbol, side).await? else {
@@ -597,14 +611,14 @@ impl LiveDispatch {
         {
             return;
         }
-        match cancel_resting(venue, market.symbol, side).await {
-            Ok(cancelled) => cancelled.drop_from(fill_sim, market.symbol),
-            Err(e) => {
-                error!(error = ?e, "live: cannot cancel the orders resting against a refused close — retrying both");
-                self.note_rate_limit(&e);
-                if self.cooling() {
-                    return;
-                }
+        let mut cancelled = Cancelled::Orders(Vec::new());
+        let result = cancel_resting(venue, market.symbol, side, &mut cancelled).await;
+        cancelled.drop_from(fill_sim, market.symbol);
+        if let Err(e) = result {
+            error!(error = ?e, "live: cannot cancel the orders resting against a refused close — retrying both");
+            self.note_rate_limit(&e);
+            if self.cooling() {
+                return;
             }
         }
         // An order that was already gone may have been the exit, filled.
@@ -699,6 +713,14 @@ impl LiveDispatch {
             Ok(orders) if orders.iter().any(|order| order.side == side) => {
                 // An order that is owed a cancel is not one to rely on.
                 if !self.owes_cancel() {
+                    let listed: Decimal = orders
+                        .iter()
+                        .filter(|order| order.side == side)
+                        .map(|order| order.size.0)
+                        .sum();
+                    if listed < market.position.abs() {
+                        warn!(side = ?side, listed = %listed, position = %market.position, "live: the orders on the exit side are under the position — held exit given up");
+                    }
                     self.exits.maker.clear();
                 }
                 return;

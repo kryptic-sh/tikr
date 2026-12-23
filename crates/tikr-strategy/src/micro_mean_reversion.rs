@@ -19,7 +19,7 @@
 use tikr_core::{Decimal, MarketEvent, Price, QuoteKind, Side, Size, Symbol, TimeInForce};
 use tikr_venue::QuoteIntent;
 
-use crate::{Action, Strategy, StrategyContext, compute_mid_strict};
+use crate::{Action, Strategy, StrategyContext, compute_mid_strict, exit_past, exit_past_entry};
 
 /// Configuration for [`MicroMeanReversion`].
 #[derive(Debug, Clone)]
@@ -153,21 +153,7 @@ impl MicroMeanReversion {
     /// for all of it, `exit_bps` past `anchor`. The side of the fill that led
     /// here says nothing about it, since that may have been an exit.
     fn exit_quote(&self, symbol: &Symbol, anchor: Price, position: Decimal) -> Action {
-        let gap = Decimal::from(self.config.exit_bps) / Decimal::from(10_000);
-        let (side, price) = if position > Decimal::ZERO {
-            (Side::Ask, Price(anchor.0 * (Decimal::ONE + gap)))
-        } else {
-            (Side::Bid, Price(anchor.0 * (Decimal::ONE - gap)))
-        };
-        Action::Quote(QuoteIntent {
-            symbol: symbol.clone(),
-            side,
-            price,
-            size: Size(position.abs()),
-            tif: TimeInForce::PostOnly,
-            kind: QuoteKind::Point,
-            reduce_only: true,
-        })
+        Action::Quote(exit_past(symbol, anchor, position, self.config.exit_bps))
     }
 
     fn open_entries(&self, ctx: &StrategyContext<'_>, side: Side) -> u32 {
@@ -431,6 +417,10 @@ impl Strategy for MicroMeanReversion {
             | MarketEvent::Heartbeat { .. }
             | MarketEvent::Fill(_) => Vec::new(),
         }
+    }
+
+    fn resting_exit(&mut self, ctx: &StrategyContext<'_>) -> Option<QuoteIntent> {
+        exit_past_entry(ctx, self.config.exit_bps)
     }
 
     fn on_quote_rejected(

@@ -301,6 +301,16 @@ fn max_open_orders_for(cfg: &BotConfig) -> usize {
         // overlap during requote = up to 5 in flight. Disable sweep
         // entirely — SS does its own requote management.
         "spread-scalp" | "ss" => 0,
+        // Gains an order with every fill and cancels none.
+        "simple-gap" | "sgap" => 0,
+        // Seeds once. One order over the limit, as a failed cancel or a
+        // flatten can leave, and the sweep would take the ladder for good.
+        "ladder-reentry" | "lr" => 0,
+        // Up to `max_open_entries` a side, the exit counted among them.
+        "micro-mean-reversion" | "mmr" => cfg
+            .micro_mean_reversion
+            .as_ref()
+            .map_or(2, |p| 2 * p.max_open_entries.max(1) as usize),
         // Default: 1-per-side strategies emit at most 2.
         _ => 2,
     }
@@ -936,3 +946,6 @@ fn autobump_notional(
     }
     Ok(requested)
 }
+
+#[cfg(test)]
+mod tests;
