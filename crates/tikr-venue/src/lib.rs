@@ -275,11 +275,22 @@ pub trait Venue: Send + Sync {
     /// One that finds the order gone places nothing, as gone usually means
     /// filled.
     ///
+    /// `intent.size` is what is to rest. `filled` is what has filled of the
+    /// order as far as the caller's position accounts for it, `None` if the
+    /// caller does not know. A venue whose amend counts the filled part adds
+    /// it to the size: a fill the caller has yet to hear of then comes off
+    /// what rests, as it will off the position.
+    ///
     /// # Errors
     ///
     /// [`VenueError::UnknownQuote`] when the order is gone: the live runner
     /// then forgets it, and reads the position before adding to it.
-    async fn requote(&self, id: QuoteId, intent: QuoteIntent) -> Result<(), VenueError>;
+    async fn requote(
+        &self,
+        id: QuoteId,
+        intent: QuoteIntent,
+        filled: Option<Size>,
+    ) -> Result<(), VenueError>;
 
     /// Cancel the quote identified by `id`.
     async fn cancel(&self, id: QuoteId) -> Result<(), VenueError>;
@@ -324,12 +335,12 @@ pub trait Venue: Send + Sync {
     /// [`requote`]: Venue::requote
     async fn batch_requote(
         &self,
-        items: Vec<(QuoteId, QuoteIntent)>,
+        items: Vec<(QuoteId, QuoteIntent, Option<Size>)>,
     ) -> Vec<Result<(), VenueError>> {
         let limit = BatchLimit::default();
         let mut out = Vec::with_capacity(items.len());
-        for (id, intent) in items {
-            out.push(limit.send(self.requote(id, intent)).await);
+        for (id, intent, filled) in items {
+            out.push(limit.send(self.requote(id, intent, filled)).await);
         }
         out
     }
@@ -453,7 +464,12 @@ mod tests {
             unimplemented!()
         }
 
-        async fn requote(&self, _id: QuoteId, _intent: QuoteIntent) -> Result<(), VenueError> {
+        async fn requote(
+            &self,
+            _id: QuoteId,
+            _intent: QuoteIntent,
+            _filled: Option<Size>,
+        ) -> Result<(), VenueError> {
             unimplemented!()
         }
 

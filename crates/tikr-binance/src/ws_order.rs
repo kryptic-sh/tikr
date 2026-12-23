@@ -45,6 +45,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::BinanceEnv;
+use crate::amend::still_resting;
 use crate::errors::parse_binance_error_code;
 use crate::http::DEFAULT_IP_BAN_MS;
 use crate::outcome::unknown;
@@ -195,8 +196,11 @@ impl WsOrderClient {
 
     /// Modify an existing order (price and/or quantity).
     ///
+    /// `quantity` is the order's whole size, what has filled of it included.
+    ///
     /// Returns the updated `QuoteId` (from result.orderId; falls back to the
-    /// passed `order_id` if absent).
+    /// passed `order_id` if absent), or [`VenueError::UnknownQuote`] if the
+    /// answer says the order no longer rests.
     pub async fn modify(
         &self,
         symbol: &str,
@@ -207,6 +211,7 @@ impl WsOrderClient {
     ) -> Result<QuoteId, VenueError> {
         let params = build_modify_params(symbol, side, price, quantity, order_id);
         let result = self.request("order.modify", params).await?;
+        still_resting(&result)?;
         let returned_id = result
             .get("orderId")
             .and_then(serde_json::Value::as_u64)

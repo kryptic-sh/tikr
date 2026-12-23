@@ -4814,7 +4814,12 @@ impl Venue for BacktestVenue {
     async fn quote(&self, _intent: QuoteIntent) -> Result<QuoteId, VenueError> {
         Ok(QuoteId::new())
     }
-    async fn requote(&self, _id: QuoteId, _intent: QuoteIntent) -> Result<(), VenueError> {
+    async fn requote(
+        &self,
+        _id: QuoteId,
+        _intent: QuoteIntent,
+        _filled: Option<Size>,
+    ) -> Result<(), VenueError> {
         Ok(())
     }
     async fn cancel(&self, _id: QuoteId) -> Result<(), VenueError> {

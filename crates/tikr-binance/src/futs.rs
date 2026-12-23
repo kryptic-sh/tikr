@@ -20,6 +20,7 @@ use tikr_venue::VenueError;
 use tracing::info;
 use uuid::Uuid;
 
+use crate::amend::still_resting;
 use crate::errors::{is_cancel_idempotent, parse_binance_error_code};
 use crate::exchange_info::ExchangeInfoResponse;
 use crate::http::{read_json, read_typed};
@@ -512,10 +513,12 @@ pub async fn cancel_batch_orders(
 /// `order_id` must match the venue's `orderId` for the resting order.
 /// `side` must equal the order's original side — Binance rejects a
 /// side change. `price` and `quantity` are pre-rounded wire strings.
+/// `quantity` is the order's whole size, what has filled of it included.
 ///
 /// On success: returns `QuoteId` derived from `order_id` (unchanged).
-/// On `-2011` / `-2013` (order no longer exists): returns
-/// [`VenueError::UnknownQuote`]. On other errors: propagates `VenueError`.
+/// On `-2011` / `-2013` (order no longer exists), or an answer that says the
+/// order no longer rests: returns [`VenueError::UnknownQuote`]. On other
+/// errors: propagates `VenueError`.
 #[allow(clippy::too_many_arguments)]
 pub async fn modify_order(
     http: &HttpClient,
@@ -564,6 +567,7 @@ pub async fn modify_order(
     if let Some(e) = try_parse_error(&body) {
         return Err(e);
     }
+    still_resting(&body)?;
 
     // The orderId is unchanged after a successful modify; we re-derive the
     // QuoteId from it (same derivation as place_order) so the caller's map
@@ -613,6 +617,7 @@ fn parse_modify_element(el: &Value) -> Result<QuoteId, VenueError> {
         let msg = el.get("msg").and_then(Value::as_str).unwrap_or("unknown");
         return Err(parse_binance_error_code(code, msg));
     }
+    still_resting(el)?;
     let order_id = el.get("orderId").and_then(Value::as_u64).ok_or_else(|| {
         unknown(format!(
             "futures batchModify: missing orderId in element: {el}"
@@ -625,7 +630,8 @@ fn parse_modify_element(el: &Value) -> Result<QuoteId, VenueError> {
 ///
 /// Endpoint: `PUT /fapi/v1/batchOrders` (max 5; weight 5).
 ///
-/// `mods` is a slice of `(side, price, quantity, order_id)` tuples.
+/// `mods` is a slice of `(side, price, quantity, order_id)` tuples, `quantity`
+/// as for [`modify_order`].
 /// Caller is responsible for chunking to ≤5 before calling this fn.
 ///
 /// Returns one `Result<QuoteId, VenueError>` per input element:

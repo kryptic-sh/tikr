@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use tikr_core::{Decimal, Price, Size, TimeInForce, Timestamp};
+use tikr_core::{Decimal, Price, Size, Symbol, TimeInForce, Timestamp};
 use tikr_venue::{OpenOrder, QuoteId, QuoteIntent};
 use tokio::time::Instant;
 
@@ -19,8 +19,12 @@ pub(super) struct VenueFigures {
     /// with it less `filled`. `None` once one has not, and for an order only a
     /// listing told of: what is left then comes from the listing alone.
     sent_size: Option<Decimal>,
-    /// Summed size of its fills.
+    /// Summed size of its fills since it was last sent.
     filled: Decimal,
+    /// What had filled of the venue order before that, as far as its fills
+    /// told. `None` if they may not tell all: for an order only a listing told
+    /// of, or after [`FillSim::forget_filled`].
+    filled_before: Option<Decimal>,
     /// Price in the last listing that had the order.
     listed_price: Option<Price>,
     /// When the venue accepted it, if it was mirrored then.
@@ -38,10 +42,16 @@ impl VenueFigures {
                 .is_some_and(|sent| self.filled >= sent.trunc_with_scale(self.filled.scale()))
     }
 
+    /// What has filled of the venue order, where its fills tell all of it.
+    fn all_filled(&self) -> Option<Decimal> {
+        self.filled_before.map(|before| before + self.filled)
+    }
+
     /// Of an order sent with `size`.
     pub(super) fn sent(size: Size) -> Self {
         Self {
             sent_size: Some(size.0),
+            filled_before: Some(Decimal::ZERO),
             ..Self::default()
         }
     }
@@ -95,14 +105,17 @@ impl LiveQuote {
 
 impl FillSim {
     /// The venue has taken `intent` as the order `id`: none of the sim's gates
-    /// applies to it, and it replaces what was mirrored under that id. An IOC
-    /// or FOK does not rest.
+    /// applies to it, and it replaces what was mirrored under that id, keeping
+    /// what had filled of it. An IOC or FOK does not rest.
     pub(super) fn mirror(&mut self, intent: QuoteIntent, id: QuoteId, ts: Timestamp) {
         if matches!(intent.tif, TimeInForce::IOC | TimeInForce::FOK) {
             return;
         }
+        let replaced = self.live_quotes.iter().find(|q| q.id == id);
+        let filled_before = replaced.map_or(Some(Decimal::ZERO), |q| q.venue.all_filled());
         self.cancel_id(id);
         let mut quote = LiveQuote::new(id, intent, Decimal::ZERO, ts);
+        quote.venue.filled_before = filled_before;
         quote.venue.accepted = Some(Instant::now());
         self.live_quotes.push(quote);
         self.committed_dirty = true;
@@ -125,6 +138,31 @@ impl FillSim {
         }
     }
 
+    /// Live mode: what has filled of the venue order `id` by the fills passed
+    /// to [`Self::fill_resting`], across the replaces that kept the id. A
+    /// position built from the same fills is as far behind the venue as this
+    /// is. `None` if the order is not mirrored or these may not be all of its
+    /// fills.
+    pub fn heard_filled(&self, id: QuoteId) -> Option<Size> {
+        let quote = self.live_quotes.iter().find(|q| q.id == id)?;
+        quote.venue.all_filled().map(Size)
+    }
+
+    /// Live mode: a fill of the order `id` may not have been passed to
+    /// [`Self::fill_resting`].
+    pub fn forget_filled(&mut self, id: QuoteId) {
+        for quote in self.live_quotes.iter_mut().filter(|q| q.id == id) {
+            quote.venue.filled_before = None;
+        }
+    }
+
+    /// Live mode: [`Self::forget_filled`] for every order of `symbol`.
+    pub fn forget_filled_for(&mut self, symbol: &Symbol) {
+        for quote in self.live_quotes.iter_mut().filter(|q| &q.symbol == symbol) {
+            quote.venue.filled_before = None;
+        }
+    }
+
     /// Live mode: the venue says the order `id` is filled, by a fill already
     /// passed to [`Self::fill_resting`]. Drops it, unless a replacement has
     /// taken its id since: that one has had no fill.
@@ -143,9 +181,7 @@ impl FillSim {
 mod tests {
     use std::collections::HashSet;
 
-    use tikr_core::{
-        Asset, Level, MarketEvent, MarketKind, QuoteKind, Side, Snapshot, Symbol, VenueId,
-    };
+    use tikr_core::{Asset, Level, MarketEvent, MarketKind, QuoteKind, Side, Snapshot, VenueId};
 
     use super::*;
     use crate::fill_sim::{FillSimConfig, VenueFees};
@@ -350,6 +386,73 @@ mod tests {
         sim.fill_resting(QuoteId::new(), Size(dec("1")));
         assert_eq!(open(&mut sim), [(id, dec("99"), dec("3"))]);
         assert_eq!(sim.committed_notional_by_side(&symbol()).0, dec("297"));
+    }
+
+    /// What has filled of `id`, as the mirror tells it.
+    fn heard(sim: &FillSim, id: QuoteId) -> Option<Decimal> {
+        sim.heard_filled(id).map(|size| size.0)
+    }
+
+    #[test]
+    fn what_filled_of_an_order_is_summed_across_its_replaces() {
+        let mut sim = mirror();
+        let id = place(&mut sim, bid("99", "10"));
+        assert_eq!(heard(&sim, id), Some(dec("0")));
+        sim.fill_resting(id, Size(dec("3")));
+        sim.enqueue_place_with_id(bid("98", "10"), Timestamp(3), id);
+        assert_eq!(heard(&sim, id), Some(dec("3")));
+        sim.fill_resting(id, Size(dec("2")));
+        sim.enqueue_place_with_id(bid("97", "4"), Timestamp(4), id);
+        sim.fill_resting(id, Size(dec("1")));
+        assert_eq!(heard(&sim, id), Some(dec("6")));
+        assert_eq!(open(&mut sim), [(id, dec("97"), dec("3"))]);
+        // The venue counts the order's size from its start: 6 and 3 left.
+        list(&mut sim, &[(id, "97", "3")]);
+        assert_eq!(heard(&sim, id), Some(dec("6")));
+        // One that is gone, then sent again under its id, has had none.
+        sim.drop_quote(id);
+        assert_eq!(heard(&sim, id), None);
+        sim.enqueue_place_with_id(bid("96", "1"), Timestamp(5), id);
+        assert_eq!(heard(&sim, id), Some(dec("0")));
+    }
+
+    #[test]
+    fn what_filled_is_not_told_where_fills_may_be_missing() {
+        // An order a listing told of, as after a restart.
+        let mut sim = mirror();
+        let imported = QuoteId::new();
+        list(&mut sim, &[(imported, "99", "2")]);
+        // One a fill may not have been passed on for, and all of a symbol.
+        let lost = place(&mut sim, bid("98", "1"));
+        sim.forget_filled(lost);
+        for id in [imported, lost] {
+            assert_eq!(heard(&sim, id), None);
+            sim.fill_resting(id, Size(dec("0.5")));
+            sim.enqueue_place_with_id(bid("97", "1"), Timestamp(3), id);
+            assert_eq!(heard(&sim, id), None);
+        }
+        let other = place(&mut sim, bid("96", "1"));
+        sim.forget_filled_for(&symbol());
+        assert_eq!(heard(&sim, other), None);
+    }
+
+    /// A listing ahead of the stream, or a size the venue rounded, says nothing
+    /// against the fills: the position is as far along as they are.
+    #[test]
+    fn a_listing_that_disagrees_leaves_what_filled_as_heard() {
+        let mut sim = mirror();
+        let ahead = place(&mut sim, bid("99", "10"));
+        let rounded = place(&mut sim, bid("98", "0.0123456"));
+        list(&mut sim, &[(ahead, "99", "6"), (rounded, "98", "0.012")]);
+        assert_eq!(heard(&sim, ahead), Some(dec("0")));
+        assert_eq!(heard(&sim, rounded), Some(dec("0")));
+        // The fill the listing had arrives.
+        sim.fill_resting(ahead, Size(dec("4")));
+        sim.fill_resting(rounded, Size(dec("0.004")));
+        sim.enqueue_place_with_id(bid("97", "6"), Timestamp(3), ahead);
+        sim.enqueue_place_with_id(bid("96", "0.008"), Timestamp(3), rounded);
+        assert_eq!(heard(&sim, ahead), Some(dec("4")));
+        assert_eq!(heard(&sim, rounded), Some(dec("0.004")));
     }
 
     #[test]

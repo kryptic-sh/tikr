@@ -59,12 +59,14 @@ no Binance spot path. `bagboy` trades MEXC spot.
     post-only order, and whether any status is missing from `parse_order_state`.
   - What `PUT /fapi/v1/order` answers when the amend takes the order off the
     book: a post-only price that would cross, and a size not above the filled
-    one. And what it answers for a filled or cancelled order, over REST, in a
-    batch and over the WebSocket: only `-2011` and `-2013` count as gone.
-  - A partly filled order amended in price only: what rests afterwards, and what
-    `GET /fapi/v1/openOrders` lists for its `price`, `origQty` and
-    `executedQty`. And for how long an order just accepted can be missing from
-    that list, which `LISTING_LAG` in
+    one (`still_resting` in `amend.rs` expects a final `status`). And what it
+    answers for a filled or cancelled order, over REST, in a batch and over the
+    WebSocket: only `-2011` and `-2013` count as gone.
+  - A partly filled order amended with `executedQty` plus a size: that the size
+    is what rests (inferred), that a reduce-only order whose whole `quantity` is
+    above the position is taken, and what `GET /fapi/v1/openOrders` lists for
+    its `price`, `origQty` and `executedQty`. And for how long an order just
+    accepted can be missing from that list, which `LISTING_LAG` in
     `crates/tikr-backtest/src/fill_sim/mirror.rs` allows for.
   - On Hyperliquid testnet: `orderStatus` by cloid for a resting, a filled and a
     cancelled order, and how late a request cut off by the client's timeout can
@@ -171,30 +173,29 @@ no Binance spot path. `bagboy` trades MEXC spot.
   Over the WebSocket the legs of a batch leave at once, so a limit stops none of
   them, and the `retryAfter` Binance puts in a WebSocket error is not read. An
   amend that Binance answers by taking the order off the book (a post-only price
-  that would cross, or a size not above the filled one) may answer 200 with the
-  order's `status`, which `modify_order` does not read, so it would count as
-  replaced: from the documentation, to check on testnet. Hyperliquid's
-  `replaced` map lives in memory, and keeps the entry of a replaced order that
-  ends by filling or in a `cancel_all`.
+  that would cross, or a size not above the filled one) counts as gone when its
+  answer says so in `status`; which status or error Binance gives is not
+  documented. Hyperliquid's `replaced` map lives in memory, and keeps the entry
+  of a replaced order that ends by filling or in a `cancel_all`.
 - **Order mirror: what is not covered.** (2026-12-23.) Until the next 30 s
   reconciliation the mirror counts an order too big in these cases: a
-  reduce-only order the runner cut to the position, an amended order that had
-  filled in part, an order only a listing told of that then fills in part, one a
-  partial fill reached after a listing disagreed with the fills, and one gone
-  within `LISTING_LAG` of its acceptance before any listing had it, for which an
-  exit is not offered again meanwhile. An order its fills have used up is not
-  kept that way, judged with the size sent cut to the decimals the venue writes
-  a fill with: trailing zeros past the lot step keep a rounded order in all the
-  same, and stripped ones, like a size the venue enlarged, can drop a partly
-  filled order the listing also lacks, counted too small until the next one.
-  `simple-gap`, `ladder-reentry`, `layered-grid` and `micro-mean-reversion` do
-  not round sizes, so the first listing disagrees with the size sent and later
-  partial fills only show at the next listing: counted too big, which is the
-  safe side. The mirror takes a price from the listing only once that changes
-  from one listing to the next, because the first one may be the venue's
-  rounding, by which a strategy would no longer know its order; a reprice by
-  hand before the first listing is never taken. An order the venue rounds or
-  enlarges is counted as sent until it is listed.
+  reduce-only order the runner cut to the position, an order only a listing told
+  of that then fills in part, one a partial fill reached after a listing
+  disagreed with the fills, and one gone within `LISTING_LAG` of its acceptance
+  before any listing had it, for which an exit is not offered again meanwhile.
+  An order its fills have used up is not kept that way, judged with the size
+  sent cut to the decimals the venue writes a fill with: trailing zeros past the
+  lot step keep a rounded order in all the same, and stripped ones, like a size
+  the venue enlarged, can drop a partly filled order the listing also lacks,
+  counted too small until the next one. `simple-gap`, `ladder-reentry`,
+  `layered-grid` and `micro-mean-reversion` do not round sizes, so the first
+  listing disagrees with the size sent and later partial fills only show at the
+  next listing: counted too big, which is the safe side. The mirror takes a
+  price from the listing only once that changes from one listing to the next,
+  because the first one may be the venue's rounding, by which a strategy would
+  no longer know its order; a reprice by hand before the first listing is never
+  taken. An order the venue rounds or enlarges is counted as sent until it is
+  listed.
 
   A strategy that compares sizes now sees a partly filled order. `spread-scalp`
   cancels the rest and places its full size again, as in paper runs, except an
@@ -202,19 +203,44 @@ no Binance spot path. `bagboy` trades MEXC spot.
   order instead. `flat-mm` and `keel` amend it, after each partial fill past
   their size tolerance. Without `frozen_lattice` the `flat-mm` amend carries the
   new slot price, so the order moves and loses its place in the queue. With it,
-  and in `keel`, the price is the resting one, which Binance futures refuses as
-  no change (`-5027`) while the size is the one first sent; Hyperliquid and spot
-  cancel and place, which offers the full size again. Read and unit tested; not
-  run on a venue.
+  and in `keel`, the price is the resting one; the amend, like the cancel and
+  place of Hyperliquid and spot, rests the full size again. Read and unit
+  tested; not run on a venue.
 
-- **A Binance futures amend takes the total size, not the size left.**
-  (2026-12-23.) F14 in [the plan](plan/02-refactor.md). `modify_order` sends the
-  intent's size as `quantity`, which the Binance documentation counts from the
-  start of the order, filled part included. A partly filled exit that a strategy
-  reprices therefore rests smaller than asked, and part of the position has no
-  exit. A `quantity` not above `executedQty` cancels a partly filled order, per
-  Binance's own Python connector; what rests after a larger one is inferred from
-  that, not tested.
+- **Amends of partly filled orders: what is not covered.** (2026-12-23.) A
+  Binance futures amend sends the size to rest plus what has filled: the fills
+  the runner has heard of, which the mirror keeps across replaces, so that one
+  not yet heard of comes off the order as it will off the position. Where the
+  mirror cannot tell (an order from a listing or a lookup, after a fill without
+  a trade id or a position set from the venue) `executedQty` is read from
+  `openOrders`, once per batch. Unit tested against mocks and a local listener;
+  not run on a venue.
+  - Where it is read, a fill the bot has not heard of does not come off the
+    size: the order rests what was asked while the position is smaller by that
+    fill. The venue bounds a reduce-only order; `flat-mm` does not set the flag,
+    so its exit can overshoot. When the fill arrives the mirror takes it off and
+    matches the position, so nothing amends the order before the next listing
+    shows its size.
+  - A read can err the other way too: an `openOrders` older than the reconciled
+    position rests the exit too little by that fill until the next listing.
+    Whether Binance's listing can lag is not known. And a fill the reconciled
+    position already counts is applied again when the stream delivers it, until
+    the next tick.
+  - After an outage a resting exit can keep a stale price or size for up to 30
+    s, as its replace waits.
+  - Flagging the `flat-mm` exit reduce-only is not the simple answer. It matches
+    resting orders to what it wants by side and price, so the exit can be an
+    order first placed as a grid rung, and an amend cannot add the flag. A
+    reduce-only order beside other rungs on its side may also be refused with
+    `-2022` (not verified).
+  - A read is one more request (weight 1). A 429 on it starts the runner's
+    cooldown, which holds closes and cancels too. The limit of 2400 a minute is
+    only written in a comment, and nothing calls `used_weight_1m`.
+  - An order that is read and is not among the open ones is not amended, and is
+    not reported gone: the replace waits 1 s, doubling to 30 s, until a listing
+    drops the order. The same wait follows any replace the venue never got.
+  - The amend sends no `reduceOnly`, so by the connector's documentation Binance
+    holds an amended exit to the minimum notional and refuses one under it.
 - **A cancel-all also cancels the take-profit.** `drop_quotes_for` keeps manager
   orders in the mirror, but the venue cancels them. The next reconcile removes
   the id, and the take-profit block reads its absence as a fill and sets

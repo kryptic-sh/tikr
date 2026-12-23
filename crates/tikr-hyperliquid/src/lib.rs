@@ -322,7 +322,13 @@ impl Venue for Hyperliquid {
     /// cancelled the old order. One it no longer has, which usually means
     /// filled, is [`VenueError::UnknownQuote`]. Ambiguous failures retain the
     /// old local order state for reconciliation.
-    async fn requote(&self, id: QuoteId, intent: QuoteIntent) -> Result<(), VenueError> {
+    async fn requote(
+        &self,
+        id: QuoteId,
+        intent: QuoteIntent,
+        // A new order is placed, of the size to rest.
+        _filled: Option<Size>,
+    ) -> Result<(), VenueError> {
         // Before the cancel: an order that cannot be placed must not cost the
         // one it replaces.
         let tif = wire_tif(intent.tif)?;

@@ -138,6 +138,18 @@ fn order(id: u64) -> QuoteId {
     QuoteId::from_uuid(Uuid::from_u128(u128::from(id)))
 }
 
+/// The caller knows that nothing has filled, so an amend reads nothing.
+const NONE_FILLED: Option<Size> = Some(Size(Decimal::ZERO));
+
+/// A batch's amend of an order with nothing filled.
+fn leg(id: u64, price: i64) -> (QuoteId, QuoteIntent, Option<Size>) {
+    (order(id), intent(price), NONE_FILLED)
+}
+
+fn filled(size: &str) -> Option<Size> {
+    Some(Size(Decimal::from_str_exact(size).unwrap()))
+}
+
 fn client_id_of(error: &VenueError) -> ClientId {
     match error {
         VenueError::Unknown {
@@ -265,7 +277,7 @@ async fn every_write_reports_an_unknown_outcome() {
             .market_close(&symbol(), Side::Ask, Size(Decimal::ONE))
             .await,
     );
-    unknown(client.requote(order(7), intent(100)).await);
+    unknown(client.requote(order(7), intent(100), NONE_FILLED).await);
     let limit = client
         .reduce_only_limit(
             &symbol(),
@@ -306,9 +318,7 @@ async fn each_leg_of_a_batch_reply_is_read_for_itself() {
 #[tokio::test]
 async fn an_unanswered_batch_replace_is_not_repeated_order_by_order() {
     let (client, seen) = serving(vec![Reply::Answer("503 Service Unavailable", "")]).await;
-    let results = client
-        .batch_requote(vec![(order(7), intent(100)), (order(8), intent(99))])
-        .await;
+    let results = client.batch_requote(vec![leg(7, 100), leg(8, 99)]).await;
     // Cloned: a second lock in the message would never return.
     let requests = seen.lock().unwrap().clone();
     assert_eq!(requests.len(), 1, "{requests:?}");
@@ -389,15 +399,19 @@ async fn ws_client(reply: WsReply) -> BinanceClient {
         }
         std::future::pending::<()>().await;
     });
-    over_websocket(url).await
+    over_websocket(url, NO_REST.into()).await
 }
 
-/// A client sending its orders to the WS-API at `url`.
-async fn over_websocket(url: String) -> BinanceClient {
+/// A REST url nothing listens on.
+const NO_REST: &str = "http://127.0.0.1:9";
+
+/// A client sending its orders to the WS-API at `url`, and its reads to
+/// `rest_url`.
+async fn over_websocket(url: String, rest_url: String) -> BinanceClient {
     let ws = WsOrderClient::connect_url(url, "key", SigningKey::from_bytes(&[7; 32]))
         .await
         .unwrap();
-    let mut client = client("http://127.0.0.1:9".into(), Duration::from_secs(5));
+    let mut client = client(rest_url, Duration::from_secs(5));
     client.ws_order = Some(Arc::new(ws));
     client
 }
@@ -483,7 +497,7 @@ async fn a_rate_limit_ends_a_batch_of_cancels() {
 #[tokio::test]
 async fn a_rate_limit_ends_a_batch_of_replaces() {
     let (client, seen) = serving(vec![TOO_MANY]).await;
-    let items = (1..=12).map(|n| (order(n), intent(100))).collect();
+    let items = (1..=12).map(|n| leg(n, 100)).collect();
     let results = client.batch_requote(items).await;
     assert_eq!(seen.lock().unwrap().len(), 1);
     assert_eq!(results.len(), 12);
@@ -498,7 +512,7 @@ async fn a_refused_batch_replace_is_retried_one_by_one_until_a_rate_limit() {
         TOO_MANY,
     ])
     .await;
-    let items = (7..=9).map(|n| (order(n), intent(100))).collect();
+    let items = (7..=9).map(|n| leg(n, 100)).collect();
     let mut results = client.batch_requote(items).await;
     assert_eq!(seen.lock().unwrap().len(), 3);
     assert!(results[0].is_ok(), "{results:?}");
@@ -546,9 +560,7 @@ async fn a_batch_replace_that_never_connected_is_not_repeated_order_by_order() {
     let url = format!("http://{}", free.local_addr().unwrap());
     drop(free);
     let client = client(url, Duration::from_secs(5));
-    let results = client
-        .batch_requote(vec![(order(7), intent(100)), (order(8), intent(99))])
-        .await;
+    let results = client.batch_requote(vec![leg(7, 100), leg(8, 99)]).await;
     for result in results {
         assert!(
             matches!(&result, Err(VenueError::Network(e)) if e.to_string().contains("batch modify")),
@@ -568,24 +580,31 @@ async fn an_amend_that_finds_the_order_gone_places_nothing() {
     ])
     .await;
     let is_gone = |result: &Result<(), VenueError>| matches!(result, Err(VenueError::UnknownQuote));
-    let result = client.requote(order(7), intent(100)).await;
+    let result = client.requote(order(7), intent(100), NONE_FILLED).await;
     assert!(is_gone(&result), "{result:?}");
-    let results = client
-        .batch_requote(vec![(order(7), intent(100)), (order(8), intent(99))])
-        .await;
+    let results = client.batch_requote(vec![leg(7, 100), leg(8, 99)]).await;
     assert!(is_gone(&results[0]) && results[1].is_ok(), "{results:?}");
     assert_eq!(seen.lock().unwrap().len(), 2);
     // An id that holds no venue orderId names no order either.
-    let result = client.requote(order(0), intent(100)).await;
+    let result = client.requote(order(0), intent(100), None).await;
     assert!(is_gone(&result), "{result:?}");
-    let results = client.batch_requote(vec![(order(0), intent(100))]).await;
+    let results = client
+        .batch_requote(vec![(order(0), intent(100), None)])
+        .await;
     assert!(is_gone(&results[0]), "{results:?}");
     assert_eq!(seen.lock().unwrap().len(), 2);
 }
 
-/// A WS-API that answers the requests in turn with `codes`, `None` for success,
-/// and keeps their methods. Any further one is refused.
-async fn ws_answering(codes: Vec<Option<i64>>) -> (BinanceClient, Seen) {
+/// A WS-API that answers a request for an order in `by_order` with its code,
+/// and the others in turn with `codes`, `None` for an order with `status`. Any
+/// further one is refused. It keeps their methods, an amend's with its
+/// quantity. Reads go to `rest_url`.
+async fn ws_answering(
+    rest_url: String,
+    status: &'static str,
+    by_order: &'static [(u64, i64)],
+    codes: Vec<Option<i64>>,
+) -> (BinanceClient, Seen) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
     let seen = Seen::default();
@@ -599,11 +618,21 @@ async fn ws_answering(codes: Vec<Option<i64>>) -> (BinanceClient, Seen) {
         let mut codes = codes.into_iter();
         while let Some(Ok(Message::Text(text))) = ws.next().await {
             let request: Value = serde_json::from_str(&text).unwrap();
-            let method = request["method"].as_str().unwrap().to_string();
+            let mut method = request["method"].as_str().unwrap().to_string();
+            if method == "order.modify" {
+                let quantity = request["params"]["quantity"].as_str().unwrap();
+                method = format!("{method} {quantity}");
+            }
             log.lock().unwrap().push(method);
-            let body = match codes.next().unwrap_or(Some(-2010)) {
+            let order_id = request["params"]["orderId"].as_u64();
+            let code = match by_order.iter().find(|(id, _)| Some(*id) == order_id) {
+                Some(&(_, code)) => Some(code),
+                None => codes.next().unwrap_or(Some(-2010)),
+            };
+            let body = match code {
                 None => {
-                    json!({ "id": request["id"], "status": 200, "result": { "orderId": 1 } })
+                    let result = json!({ "orderId": 1, "status": status });
+                    json!({ "id": request["id"], "status": 200, "result": result })
                 }
                 Some(code) => json!({
                     "id": request["id"],
@@ -614,27 +643,27 @@ async fn ws_answering(codes: Vec<Option<i64>>) -> (BinanceClient, Seen) {
             ws.send(Message::Text(body.to_string())).await.unwrap();
         }
     });
-    (over_websocket(url).await, seen)
+    (over_websocket(url, rest_url).await, seen)
 }
 
 #[tokio::test]
 async fn over_the_websocket_an_amend_that_finds_the_order_gone_places_nothing() {
-    let (client, seen) = ws_answering(vec![Some(-2013), Some(-1015)]).await;
-    let mut results = client
-        .batch_requote(vec![(order(7), intent(100)), (order(8), intent(99))])
-        .await;
+    let by_order = &[(7, -2013), (8, -1015)];
+    let (client, seen) = ws_answering(NO_REST.into(), "NEW", by_order, Vec::new()).await;
+    let mut results = client.batch_requote(vec![leg(7, 100), leg(8, 99)]).await;
     limited(&results.split_off(1));
     assert!(
         matches!(results[0], Err(VenueError::UnknownQuote)),
         "{results:?}"
     );
-    assert_eq!(*seen.lock().unwrap(), ["order.modify", "order.modify"]);
+    assert_eq!(*seen.lock().unwrap(), ["order.modify 1", "order.modify 1"]);
 }
 
 /// The legs leave together, so one the venue took stays taken.
 #[tokio::test]
 async fn over_the_websocket_each_leg_of_a_limited_batch_keeps_its_own_answer() {
-    let (client, seen) = ws_answering(vec![Some(-1015), None, Some(-1015), None]).await;
+    let codes = vec![Some(-1015), None, Some(-1015), None];
+    let (client, seen) = ws_answering(NO_REST.into(), "NEW", &[], codes).await;
     let mut placed = client.batch_quote(vec![intent(100), intent(99)]).await;
     assert_eq!(placed.pop().unwrap().unwrap(), order(1));
     limited(&placed);
@@ -673,6 +702,188 @@ async fn a_websocket_ban_waits_as_long_as_one_over_rest() {
     }
 }
 
+/// The open orders: 7 with 0.4 filled, 8 with 2, and one that does not say.
+const OPEN: Reply = Reply::Answer(
+    "200 OK",
+    r#"[{"orderId":7,"executedQty":"0.400"},{"orderId":8,"executedQty":"2"},{"orderId":6}]"#,
+);
+
+const AMENDED: Reply = Reply::Answer("200 OK", r#"{"orderId":7,"status":"NEW"}"#);
+
+/// The amend among the requests seen.
+fn amend_sent(seen: &Seen) -> String {
+    let seen = seen.lock().unwrap();
+    let amend = seen.iter().find(|line| line.starts_with("PUT "));
+    amend
+        .unwrap_or_else(|| panic!("no amend: {seen:?}"))
+        .clone()
+}
+
+/// A batch amend's parameter, as it stands in the request line.
+fn batch_field(name: &str, value: &str) -> String {
+    format!("%22{name}%22%3A%22{value}%22")
+}
+
+/// A fill the caller has yet to hear of is not counted, so it comes off what
+/// rests.
+#[tokio::test]
+async fn an_amend_counts_what_the_caller_says_has_filled() {
+    for (heard, quantity) in [(filled("0"), "1"), (filled("0.400"), "1.4")] {
+        let (client, seen) = serving(vec![AMENDED]).await;
+        client.requote(order(7), intent(100), heard).await.unwrap();
+        let amend = amend_sent(&seen);
+        assert!(amend.contains(&format!("&quantity={quantity}&")), "{amend}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    let legs = Reply::Answer("200 OK", r#"[{"orderId":7},{"orderId":8}]"#);
+    let (client, seen) = serving(vec![legs]).await;
+    let items = vec![
+        (order(7), intent(100), filled("0.4")),
+        (order(8), intent(99), filled("2")),
+    ];
+    let results = client.batch_requote(items).await;
+    let amend = amend_sent(&seen);
+    for quantity in ["1.4", "3"] {
+        assert!(
+            amend.contains(&batch_field("quantity", quantity)),
+            "{amend}"
+        );
+    }
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_amend_reads_what_has_filled_when_the_caller_does_not_know() {
+    let (client, seen) = serving(vec![OPEN, AMENDED]).await;
+    client.requote(order(7), intent(100), None).await.unwrap();
+    let amend = amend_sent(&seen);
+    assert!(amend.contains("&quantity=1.4&"), "{amend}");
+    let read = seen.lock().unwrap()[0].clone();
+    assert!(
+        read.starts_with("GET /fapi/v1/openOrders?symbol=BTCUSDT&"),
+        "{read}"
+    );
+
+    // One reading for a batch, whatever the number of its legs.
+    let legs = Reply::Answer("200 OK", r#"[{"orderId":7},{"orderId":8},{"orderId":9}]"#);
+    let (client, seen) = serving(vec![OPEN, legs]).await;
+    let items = vec![
+        (order(7), intent(100), None),
+        (order(8), intent(99), None),
+        (order(9), intent(98), filled("0.5")),
+    ];
+    let results = client.batch_requote(items).await;
+    let amend = amend_sent(&seen);
+    for quantity in ["1.4", "3", "1.5"] {
+        assert!(
+            amend.contains(&batch_field("quantity", quantity)),
+            "{amend}"
+        );
+    }
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn over_the_websocket_an_amend_counts_what_has_filled() {
+    let (rest_url, read) = listener(vec![OPEN]).await;
+    let (client, seen) = ws_answering(rest_url, "NEW", &[], vec![None, None]).await;
+    let items = vec![
+        (order(7), intent(100), None),
+        (order(8), intent(99), filled("0.5")),
+    ];
+    let results = client.batch_requote(items).await;
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["order.modify 1.4", "order.modify 1.5"]
+    );
+    assert_eq!(read.lock().unwrap().len(), 1);
+}
+
+/// Without what has filled an amend could rest less than asked, and an order
+/// wrongly taken for gone would get a second one beside it.
+#[tokio::test]
+async fn an_order_whose_filled_size_cannot_be_read_is_left_as_it_is() {
+    for (id, reply) in [
+        (6, OPEN),
+        (5, OPEN),
+        (7, Reply::Answer("200 OK", "{}")),
+        (7, Reply::Answer("503 Service Unavailable", "")),
+        (7, Reply::Drop),
+    ] {
+        let (client, seen) = serving(vec![reply, AMENDED]).await;
+        let error = client
+            .requote(order(id), intent(100), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, VenueError::Network(_)), "{id}: {error:?}");
+        assert_eq!(seen.lock().unwrap().len(), 1, "{id}: {error:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_batch_amend_leaves_out_the_orders_it_cannot_amend() {
+    let legs = Reply::Answer("200 OK", r#"[{"orderId":7}]"#);
+    let (client, seen) = serving(vec![OPEN, legs]).await;
+    let items = [7, 5].map(|n| (order(n), intent(100), None)).to_vec();
+    let results = client.batch_requote(items).await;
+    let amend = amend_sent(&seen);
+    assert!(amend.contains(&batch_field("orderId", "7")), "{amend}");
+    assert!(!amend.contains(&batch_field("orderId", "5")), "{amend}");
+    assert!(results[0].is_ok(), "{results:?}");
+    assert!(
+        matches!(results[1], Err(VenueError::Network(_))),
+        "{results:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_batch_amend_sends_nothing_when_its_reading_fails() {
+    for reply in [
+        TOO_MANY,
+        Reply::Answer("503 Service Unavailable", ""),
+        Reply::Drop,
+    ] {
+        let limit = matches!(reply, Reply::Answer("429 Too Many Requests", _));
+        let (client, seen) = serving(vec![reply, AMENDED]).await;
+        let results = client
+            .batch_requote(vec![leg(7, 100), (order(8), intent(99), None)])
+            .await;
+        for result in &results {
+            let as_expected = match result {
+                Err(VenueError::RateLimited { .. }) => limit,
+                Err(VenueError::Network(_)) => !limit,
+                _ => false,
+            };
+            assert!(as_expected, "{results:?}");
+        }
+        assert_eq!(seen.lock().unwrap().len(), 1, "{results:?}");
+    }
+}
+
+/// A fill after the figure was taken can leave the amend's `quantity` not above
+/// what has filled, which cancels the order.
+#[tokio::test]
+async fn an_amend_that_takes_the_order_off_the_book_reports_it_gone() {
+    let is_gone = |result: &Result<(), VenueError>| matches!(result, Err(VenueError::UnknownQuote));
+    let cancelled = r#"{"orderId":7,"status":"CANCELED","origQty":"1","executedQty":"1"}"#;
+    let (client, _) = serving(vec![Reply::Answer("200 OK", cancelled)]).await;
+    let result = client.requote(order(7), intent(100), NONE_FILLED).await;
+    assert!(is_gone(&result), "{result:?}");
+
+    let legs = r#"[{"orderId":7,"status":"EXPIRED"}]"#;
+    let (client, _) = serving(vec![Reply::Answer("200 OK", legs)]).await;
+    let results = client.batch_requote(vec![leg(7, 100)]).await;
+    assert!(is_gone(&results[0]), "{results:?}");
+
+    let (client, _) = ws_answering(NO_REST.into(), "REJECTED", &[], vec![None]).await;
+    let result = client.requote(order(7), intent(100), NONE_FILLED).await;
+    assert!(is_gone(&result), "{result:?}");
+}
+
 async fn spot_holding(id: QuoteId, replies: Vec<Reply>) -> (BinanceClient, Seen) {
     let (mut client, seen) = serving(replies).await;
     client.env = BinanceEnv::SpotTestnet;
@@ -691,7 +902,12 @@ async fn a_spot_replace_places_nothing_when_the_cancel_fails() {
         Reply::Answer("400 Bad Request", r#"{"code":-2010,"msg":"refused"}"#),
     ] {
         let (client, seen) = spot_holding(order(7), vec![reply]).await;
-        assert!(client.requote(order(7), intent(100)).await.is_err());
+        assert!(
+            client
+                .requote(order(7), intent(100), NONE_FILLED)
+                .await
+                .is_err()
+        );
         assert_eq!(seen.lock().unwrap().len(), 1);
     }
 }
@@ -709,7 +925,10 @@ async fn a_spot_replace_that_finds_the_order_gone_places_nothing() {
         let (client, seen) = spot_holding(order(7), vec![gone, placed.clone()]).await;
         // The second time the client no longer knows the id.
         for _ in 0..2 {
-            let error = client.requote(order(7), intent(100)).await.unwrap_err();
+            let error = client
+                .requote(order(7), intent(100), NONE_FILLED)
+                .await
+                .unwrap_err();
             assert!(matches!(error, VenueError::UnknownQuote), "{error:?}");
             assert_eq!(seen.lock().unwrap().len(), 1);
         }
@@ -730,7 +949,10 @@ async fn a_replaced_order_is_cancelled_by_the_id_it_had() {
     let placed = Reply::Answer("200 OK", r#"{"orderId":9}"#);
     let done = Reply::Answer("200 OK", "{}");
     let (client, seen) = spot_holding(order(7), vec![done.clone(), placed, done]).await;
-    client.requote(order(7), intent(100)).await.unwrap();
+    client
+        .requote(order(7), intent(100), NONE_FILLED)
+        .await
+        .unwrap();
     client.cancel(order(7)).await.unwrap();
     let seen = seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 3, "{seen:?}");

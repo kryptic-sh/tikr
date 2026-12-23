@@ -54,7 +54,7 @@ impl Venue for Silent {
         })
     }
 
-    async fn requote(&self, _: QuoteId, _: QuoteIntent) -> Result<(), VenueError> {
+    async fn requote(&self, _: QuoteId, _: QuoteIntent, _: Option<Size>) -> Result<(), VenueError> {
         unimplemented!()
     }
 

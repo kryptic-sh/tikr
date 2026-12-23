@@ -123,6 +123,8 @@ pub(crate) struct LiveDispatch {
     pub(crate) exits: HeldExits,
     pub(crate) unknown: UnknownOrders,
     pub(crate) exit_due: ExitDue,
+    /// Orders whose replace the venue never got, and when each is tried again.
+    requote_waits: HashMap<QuoteId, Backoff>,
 }
 
 impl LiveDispatch {
@@ -140,6 +142,7 @@ impl LiveDispatch {
             exits: HeldExits::default(),
             unknown: UnknownOrders::default(),
             exit_due: ExitDue::default(),
+            requote_waits: HashMap::new(),
         }
     }
 
@@ -418,17 +421,35 @@ impl LiveDispatch {
             self.hold_skipped(skipped.into_iter().map(|(_, intent)| intent), market);
             run = exits;
         }
+        // Each leaves its order as it is: trying it again on every event would
+        // only repeat the request and the warning.
+        self.requote_waits.retain(|id, _| fill_sim.is_tracked(*id));
+        run.retain(|(id, _)| self.requote_waits.get(id).is_none_or(Backoff::due));
         if run.is_empty() {
             return;
         }
+        let filled: Vec<Option<Size>> = run
+            .iter()
+            .map(|(id, _)| fill_sim.heard_filled(*id))
+            .collect();
         let sent = run
             .iter()
-            .map(|(id, intent)| (*id, clamp_to_position(intent.clone(), market.position)))
+            .zip(&filled)
+            .map(|((id, intent), filled)| {
+                let intent = clamp_to_position(intent.clone(), market.position);
+                (*id, intent, *filled)
+            })
             .collect();
         self.sent_since_cancel_all = true;
         let results = venue.batch_requote(sent).await;
         let mut refused = None;
-        for ((id, intent), result) in run.into_iter().zip(results) {
+        for (((id, intent), filled), result) in run.into_iter().zip(filled).zip(results) {
+            if matches!(result, Err(VenueError::Network(_))) {
+                let wait = self.requote_waits.entry(id).or_insert_with(Backoff::now);
+                wait.arm();
+            } else {
+                self.requote_waits.remove(&id);
+            }
             match result {
                 Ok(()) => {
                     info!(
@@ -448,6 +469,9 @@ impl LiveDispatch {
                     }
                     // The venue keeps the id for the replacement.
                     fill_sim.enqueue_place_with_id(intent, market.ts, id);
+                    if filled.is_none() {
+                        fill_sim.forget_filled(id);
+                    }
                 }
                 Err(e) => {
                     warn!(error = ?e, "live: venue.requote failed");
@@ -725,12 +749,13 @@ pub(crate) mod tests {
     use super::*;
     use crate::held_exit::{Cancelled, close_at_market};
     use crate::runner::tests::{Call, MockVenue, Op, fill_sim, make_symbol};
+    use crate::unknown::tests::unanswered;
     use tikr_core::{
         Asset, Fill, Level, MarketEvent, Notional, Position, Price, QuoteKind, SignedSize,
         TimeInForce,
     };
     use tikr_strategy::{Strategy, StrategyContext};
-    use tikr_venue::OpenOrder;
+    use tikr_venue::{OpenOrder, OrderState};
 
     /// A runner's live side: one unit long, unless a test says otherwise.
     pub(crate) struct Bench {
@@ -1489,6 +1514,106 @@ pub(crate) mod tests {
         assert!(bench.after(4).await.is_empty());
         let after = bench.after(1).await;
         assert_eq!(after[..2], ["cancel", "exit Ask 1@100 IOC"], "{after:?}");
+    }
+
+    impl Bench {
+        /// Replace the order `id` with `tenths` of a unit at `price`, and give
+        /// what the venue was told: that size, and what had filled.
+        async fn replace(
+            &mut self,
+            id: QuoteId,
+            price: i64,
+            tenths: i64,
+        ) -> (Decimal, Option<Decimal>) {
+            let mut intent = self.intent(Side::Ask, price, TimeInForce::PostOnly, false);
+            intent.size = Size(Decimal::new(tenths, 1));
+            self.run(vec![Action::Requote { id, intent }]).await;
+            self.venue.amends.lock().unwrap().pop().expect("replaced")
+        }
+
+        /// The mirrored size of the only order.
+        fn mirrored(&mut self) -> Decimal {
+            self.sim.live_quotes_for(&self.symbol)[0].1.size.0
+        }
+
+        /// A fill of `tenths` of a unit of the order `id` is heard of.
+        fn hear_fill(&mut self, id: QuoteId, tenths: i64) {
+            let size = Decimal::new(tenths, 1);
+            self.sim.fill_resting(id, Size(size));
+            self.position -= size;
+        }
+    }
+
+    /// The venue adds what it is told had filled to the size, so that figure
+    /// and the position must count the same fills.
+    #[tokio::test(start_paused = true)]
+    async fn a_replace_is_told_the_fills_the_position_counts() {
+        let tenths = |n| Decimal::new(n, 1);
+        let mut bench = Bench::long();
+        let ask = bench.rest_exit();
+        // 0.4 has filled at the venue and is not heard of yet: the venue takes
+        // it off the size.
+        let told = bench.replace(ask, 102, 10).await;
+        assert_eq!(told, (tenths(10), Some(tenths(0))));
+        bench.hear_fill(ask, 4);
+        assert_eq!(bench.mirrored(), tenths(6));
+        // Heard of, it is counted.
+        let told = bench.replace(ask, 103, 6).await;
+        assert_eq!(told, (tenths(6), Some(tenths(4))));
+        bench.hear_fill(ask, 2);
+        let told = bench.replace(ask, 104, 4).await;
+        assert_eq!(told, (tenths(4), Some(tenths(6))));
+        assert_eq!(bench.mirrored(), tenths(4));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replace_of_an_order_the_mirror_did_not_have_is_told_no_figure() {
+        let mut bench = Bench::long();
+        let unseen = QuoteId::new();
+        for price in [102, 103] {
+            let (_, told) = bench.replace(unseen, price, 10).await;
+            assert_eq!(told, None, "{price}");
+        }
+    }
+
+    /// Its fills may have come before the lookup found it.
+    #[tokio::test(start_paused = true)]
+    async fn an_order_a_lookup_found_is_replaced_with_no_figure() {
+        let mut bench = Bench::long();
+        let found = QuoteId::new();
+        bench.venue.fail(Op::Quote, unanswered());
+        bench.run(vec![bench.entry()]).await;
+        *bench.venue.status.lock().unwrap() = OrderState::Resting(found);
+        bench.after(1).await;
+        let (_, told) = bench.replace(found, 102, 10).await;
+        assert_eq!(told, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replace_the_venue_never_got_waits_before_it_is_tried_again() {
+        let mut bench = Bench::long();
+        let bid = bench.rest(bench.intent(Side::Bid, 99, TimeInForce::PostOnly, false));
+        let intent = bench.intent(Side::Bid, 98, TimeInForce::PostOnly, false);
+        let replace = || Action::Requote {
+            id: bid,
+            intent: intent.clone(),
+        };
+        bench.venue.fail(Op::Requote, network());
+        bench.venue.fail(Op::Requote, network());
+        // Each try waits twice as long as the one before.
+        for wait in [1, 2] {
+            bench.run(vec![replace()]).await;
+            assert_eq!(bench.sent(), ["requote"], "{wait}");
+            tokio::time::advance(Duration::from_secs(wait - 1)).await;
+            bench.run(vec![replace()]).await;
+            assert!(bench.sent().is_empty(), "{wait}");
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        // Once it is taken, the next one is not held up.
+        for _ in 0..2 {
+            bench.run(vec![replace()]).await;
+            assert_eq!(bench.sent(), ["requote"]);
+        }
     }
 
     #[tokio::test]

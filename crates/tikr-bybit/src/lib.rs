@@ -22,7 +22,7 @@ use async_trait::async_trait;
 use futures::stream::{BoxStream, StreamExt};
 use std::str::FromStr;
 
-use tikr_core::{Decimal, MarketEvent, Notional, Position, Price, SignedSize, Symbol};
+use tikr_core::{Decimal, MarketEvent, Notional, Position, Price, SignedSize, Size, Symbol};
 use tikr_venue::{OpenOrder, QuoteId, QuoteIntent, Venue, VenueError};
 
 /// Bybit V5 environment (mainnet vs testnet, linear product).
@@ -126,7 +126,12 @@ impl Venue for BybitClient {
         })
     }
 
-    async fn requote(&self, _id: QuoteId, _intent: QuoteIntent) -> Result<(), VenueError> {
+    async fn requote(
+        &self,
+        _id: QuoteId,
+        _intent: QuoteIntent,
+        _filled: Option<Size>,
+    ) -> Result<(), VenueError> {
         Err(VenueError::Rejected {
             reason: "bybit: live requote not wired in Phase 1".into(),
         })

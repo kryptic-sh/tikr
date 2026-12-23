@@ -2189,6 +2189,8 @@ where
                     // Only a fill with a trade id is known to be applied once.
                     if fill_clone.trade_id.is_some() {
                         fill_sim.fill_resting(fill_clone.quote_id, fill_clone.size);
+                    } else {
+                        fill_sim.forget_filled(fill_clone.quote_id);
                     }
                 publish_live(
                     &config.live_tap,
@@ -2688,6 +2690,9 @@ where
                                 SignedSize(venue_size),
                                 venue_pos.avg_entry,
                             );
+                            // The position now counts fills no order was told
+                            // of.
+                            fill_sim.forget_filled_for(&symbol);
                         }
                         live.unknown.reread_done();
                         if venue_size.is_zero() {
@@ -3939,6 +3944,8 @@ pub(crate) mod tests {
         ReduceOnlyLimit,
     }
 
+    pub(crate) type Amends = Arc<Mutex<Vec<(Decimal, Option<Decimal>)>>>;
+
     pub(crate) struct MockVenue {
         events: Mutex<Option<Vec<MarketEvent>>>,
         infinite: bool,
@@ -3950,6 +3957,8 @@ pub(crate) mod tests {
         cancel_all_calls: Arc<Mutex<u32>>,
         /// Every write, in the order it arrived.
         pub(crate) log: Arc<Mutex<Vec<Call>>>,
+        /// Each replace: the size to rest, and what it was told had filled.
+        pub(crate) amends: Amends,
         /// Errors the next calls of a method answer with, oldest first.
         pub(crate) errors: Arc<Mutex<HashMap<Op, VecDeque<VenueError>>>>,
         /// The event stream stays open after its last event.
@@ -3976,6 +3985,7 @@ pub(crate) mod tests {
                 quote_calls: Arc::new(Mutex::new(Vec::new())),
                 cancel_all_calls: Arc::new(Mutex::new(0)),
                 log: Arc::new(Mutex::new(Vec::new())),
+                amends: Amends::default(),
                 errors: Arc::new(Mutex::new(HashMap::new())),
                 quiet: false,
                 gap: Duration::ZERO,
@@ -4061,7 +4071,16 @@ pub(crate) mod tests {
             self.scripted(Op::Quote)?;
             Ok(QuoteId::new())
         }
-        async fn requote(&self, id: QuoteId, _: QuoteIntent) -> Result<(), VenueError> {
+        async fn requote(
+            &self,
+            id: QuoteId,
+            intent: QuoteIntent,
+            filled: Option<Size>,
+        ) -> Result<(), VenueError> {
+            self.amends
+                .lock()
+                .unwrap()
+                .push((intent.size.0, filled.map(|f| f.0)));
             self.record(Call::Requote(id));
             self.scripted(Op::Requote)
         }
@@ -4152,7 +4171,7 @@ pub(crate) mod tests {
         };
 
         assert!(venue.cancel(id).await.is_err());
-        assert!(venue.requote(id, intent.clone()).await.is_err());
+        assert!(venue.requote(id, intent.clone(), None).await.is_err());
         assert!(
             venue
                 .market_close(&symbol, Side::Ask, Size(Decimal::ONE))
@@ -5706,6 +5725,145 @@ pub(crate) mod tests {
         }
     }
 
+    /// Bids once, then replaces that bid on each book update.
+    #[derive(Default)]
+    struct Repricer {
+        bid: bool,
+        turn: i64,
+    }
+
+    impl Strategy for Repricer {
+        type Config = ();
+
+        fn new((): ()) -> Self {
+            Self::default()
+        }
+
+        fn name(&self) -> &str {
+            "repricer"
+        }
+
+        fn on_event(
+            &mut self,
+            ctx: &StrategyContext<'_>,
+            event: &MarketEvent,
+        ) -> Vec<tikr_strategy::Action> {
+            if !matches!(event, MarketEvent::BookUpdate { .. }) {
+                return Vec::new();
+            }
+            // A price of its own on each update.
+            self.turn += 1;
+            let intent = QuoteIntent {
+                symbol: ctx.symbol.clone(),
+                side: Side::Bid,
+                price: Price(Decimal::from(99 + self.turn % 2)),
+                size: Size(Decimal::ONE),
+                tif: tikr_core::TimeInForce::PostOnly,
+                kind: tikr_core::QuoteKind::Point,
+                reduce_only: false,
+            };
+            match ctx.open_quotes.first() {
+                Some((id, _)) => vec![tikr_strategy::Action::Requote { id: *id, intent }],
+                None if !std::mem::replace(&mut self.bid, true) => {
+                    vec![tikr_strategy::Action::Quote(intent)]
+                }
+                None => Vec::new(),
+            }
+        }
+    }
+
+    /// What the replaces of a bid were told had filled of it, each figure once,
+    /// while `tell` acts on the venue and the fill stream.
+    async fn filled_told(
+        seconds: u64,
+        tell: impl AsyncFnOnce(QuoteId, &Trouble, mpsc::UnboundedSender<Fill>),
+    ) -> Vec<Option<Decimal>> {
+        let temp = TempDir::new().unwrap();
+        let venue = ticking_venue(seconds);
+        let (log, amends) = (venue.log.clone(), venue.amends.clone());
+        let trouble = Trouble {
+            errors: venue.errors.clone(),
+            position: venue.position.clone(),
+        };
+        let (fill_tx, fill_rx) = mpsc::unbounded_channel::<Fill>();
+        let (tx, rx) = watch::channel(false);
+        let run = run_with_resume(
+            venue,
+            Repricer::default(),
+            fill_sim(),
+            make_symbol(),
+            rx,
+            test_config(temp.path().into()),
+            None,
+            None,
+            None,
+            Some(fill_rx),
+            None,
+        );
+        let acts = async {
+            tokio::time::sleep(Duration::from_millis(2_500)).await;
+            let id = log.lock().unwrap().iter().find_map(|call| match call {
+                Call::Requote(id) => Some(*id),
+                _ => None,
+            });
+            tell(id.expect("replaced"), &trouble, fill_tx.clone()).await;
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+            tx.send(true).unwrap();
+        };
+        tokio::join!(run, acts);
+        let mut told: Vec<Option<Decimal>> = amends.lock().unwrap().iter().map(|a| a.1).collect();
+        told.dedup();
+        told
+    }
+
+    /// What a test changes on the venue while the runner trades.
+    struct Trouble {
+        errors: Arc<Mutex<HashMap<Op, VecDeque<VenueError>>>>,
+        position: Arc<Mutex<Decimal>>,
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_fills_the_runner_hears_are_counted_in_its_replaces() {
+        let told = filled_told(8, async |id, _, fills| {
+            // The first of them is heard twice.
+            for trade_id in [7, 7] {
+                fills.send(part_fill(id, Some(trade_id))).unwrap();
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            fills.send(part_fill(id, Some(8))).unwrap();
+        })
+        .await;
+        let heard = [0, 3, 6].map(|tenths| Some(Decimal::new(tenths, 1)));
+        assert_eq!(told, heard);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fill_that_cannot_be_counted_leaves_the_replaces_no_figure() {
+        let told = filled_told(6, async |id, _, fills| {
+            fills.send(part_fill(id, None)).unwrap();
+        })
+        .await;
+        assert_eq!(told, [Some(Decimal::ZERO), None]);
+    }
+
+    /// The position then counts fills no order was told of, also where the
+    /// listing at 30 s that would show it fails.
+    #[tokio::test(start_paused = true)]
+    async fn a_position_set_from_the_venue_leaves_the_replaces_no_figure() {
+        let told = filled_told(33, async |_, trouble, _fills| {
+            *trouble.position.lock().unwrap() = Decimal::ONE;
+            trouble
+                .errors
+                .lock()
+                .unwrap()
+                .entry(Op::OpenOrders)
+                .or_default()
+                .push_back(VenueError::Network(std::io::Error::other("down")));
+        })
+        .await;
+        assert_eq!(told, [Some(Decimal::ZERO), None]);
+    }
+
     /// A venue with a book update each second, for `seconds`.
     fn ticking_venue(seconds: u64) -> MockVenue {
         let mut venue = quiet_venue((1..=seconds).map(|n| book_event(n * 1_000)).collect());
@@ -5962,7 +6120,12 @@ pub(crate) mod tests {
                     reason: "non-transient test error".into(),
                 })
             }
-            async fn requote(&self, _: QuoteId, _: QuoteIntent) -> Result<(), VenueError> {
+            async fn requote(
+                &self,
+                _: QuoteId,
+                _: QuoteIntent,
+                _: Option<Size>,
+            ) -> Result<(), VenueError> {
                 Ok(())
             }
             async fn cancel(&self, _: QuoteId) -> Result<(), VenueError> {

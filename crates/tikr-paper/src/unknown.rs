@@ -358,6 +358,8 @@ impl LiveDispatch {
             OrderState::Resting(id) => {
                 if !fill_sim.is_tracked(id) {
                     fill_sim.enqueue_place_with_id(order.intent.clone(), market.ts, id);
+                    // Fills that came before this found nothing to count on.
+                    fill_sim.forget_filled(id);
                 }
                 match order.origin {
                     Origin::TakeProfit => fill_sim.mark_manager(id),

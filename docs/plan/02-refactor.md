@@ -3,9 +3,10 @@
 Status: **in progress**. The owner asked for the plan and approved fixing F1 to
 F13 now (2026-12-23). F0 and F1 are in progress on `fix/live-orders`, F3 on
 `fix/unknown-outcome`, F4 on `fix/rejected-exit`, F2 on `fix/sweep-exit`, F5 on
-`fix/replace-path`, F6 on `fix/order-mirror`; nothing else is done. The rules
-are in [AGENTS.md](../../AGENTS.md): "File size", "Finding a seam", "Splitting
-is a move", "Rust" and "Naming". All figures were measured at `0dc8a03`.
+`fix/replace-path`, F6 on `fix/order-mirror`, F14 on `fix/amend-quantity`;
+nothing else is done. The rules are in [AGENTS.md](../../AGENTS.md): "File
+size", "Finding a seam", "Splitting is a move", "Rust" and "Naming". All figures
+were measured at `0dc8a03`.
 
 This code places live orders, so the order of work is fixed:
 
@@ -228,8 +229,8 @@ on a planted change before it counts.
 ## Fixes first
 
 This is the gate before slice 1. The numbers rank the risk, worst first;
-[the backlog](../backlog.md) describes each bug. Build order: F0, F1, then F14,
-which was added after the ranking, then F7 to F12; F13 at any time.
+[the backlog](../backlog.md) describes each bug. Build order: F0, F1, then F7 to
+F12; F13 at any time.
 
 **F0. Test seams.** No behaviour change; the existing tests pass unchanged.
 
@@ -370,19 +371,6 @@ which was added after the ranking, then F7 to F12; F13 at any time.
   starts again.
 - Fix: exit for `--check` before the wipe.
 - Test: the session directory survives.
-
-**F14. A Binance futures amend takes the total size, not the size left.**
-
-- Trigger: a requote of a partly filled order. The adapter sends the intent's
-  size as `quantity`, which counts from the start of the order, filled part
-  included.
-- Cost: an exit rests smaller than meant, and part of the position has none.
-- Known: a `quantity` not above `executedQty` cancels a partly filled order, per
-  Binance's own Python connector. What rests after a larger one (`quantity` less
-  `executedQty`) is inferred from that, not tested.
-- Fix: not designed. Adding the filled size in the adapter covers it, and offers
-  more than meant if that figure is stale.
-- Test: R for an amend of a partly filled order, over REST, WebSocket and batch.
 
 ## Slices, in build order
 
@@ -553,7 +541,7 @@ no open pull requests on 2026-12-23. The backlog's `ed25519-dalek` 3 move
 touches `sign.rs`, which no slice moves; a polars update touches `replay.rs` and
 can go before or after slice 7. F0 and F1 are in progress on `fix/live-orders`,
 F3 on `fix/unknown-outcome`, F4 on `fix/rejected-exit`, F2 on `fix/sweep-exit`,
-F5 on `fix/replace-path`, F6 on `fix/order-mirror`.
+F5 on `fix/replace-path`, F6 on `fix/order-mirror`, F14 on `fix/amend-quantity`.
 
 ## Left alone
 

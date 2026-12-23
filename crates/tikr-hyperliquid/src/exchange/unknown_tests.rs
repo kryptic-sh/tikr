@@ -240,7 +240,7 @@ async fn a_replace_that_finds_the_order_gone_places_nothing() {
         r#"{"status":"err","response":"already filled"}"#,
     ] {
         let (url, seen) = in_turn(vec![gone, placed]).await;
-        let result = venue(url).requote(quote_id_from_oid(7), bid()).await;
+        let result = venue(url).requote(quote_id_from_oid(7), bid(), None).await;
         assert!(
             matches!(result, Err(VenueError::UnknownQuote)),
             "{gone}: {result:?}"
@@ -269,8 +269,8 @@ async fn a_replaced_order_is_cancelled_by_the_id_it_had() {
     .await;
     let venue = venue(url);
     let id = quote_id_from_oid(7);
-    venue.requote(id, bid()).await.unwrap();
-    venue.requote(id, bid()).await.unwrap();
+    venue.requote(id, bid(), None).await.unwrap();
+    venue.requote(id, bid(), None).await.unwrap();
     venue.cancel(id).await.unwrap();
 
     let seen = seen.lock().unwrap();

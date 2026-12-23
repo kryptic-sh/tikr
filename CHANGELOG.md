@@ -35,6 +35,11 @@ All notable changes to this project will be documented in this file. Follows
 - `FillSim::reconcile_quotes_for` takes when the listing was asked for, a
   `tokio::time::Instant`: an order of a live mirror that no listing has had is
   not dropped if the venue accepted it too late to be in that one.
+- `Venue::requote` takes a third argument, `filled`: what has filled of the
+  order as far as the caller's position accounts for it, or `None` if the caller
+  does not know. `Venue::batch_requote` takes
+  `(QuoteId, QuoteIntent, Option<Size>)`. A venue whose amend counts the filled
+  part adds it to `intent.size`.
 
 ### Added
 
@@ -52,6 +57,9 @@ All notable changes to this project will be documented in this file. Follows
   (`ClientId`), and answers an `OrderState`. Binance futures and Hyperliquid
   implement it; the default refuses. `VenueError::with_client_id` names the
   order of an `Unknown` placement.
+- `FillSim::heard_filled` tells what has filled of a mirrored order by its
+  fills, across its replaces, and `FillSim::forget_filled` and
+  `forget_filled_for` say that some may be missing.
 
 ### Changed
 
@@ -92,6 +100,17 @@ All notable changes to this project will be documented in this file. Follows
 
 ### Fixed
 
+- A Binance futures amend of a partly filled order now rests the size asked for.
+  It sent that size as the order's whole size, filled part included, so the
+  order rested less, which could leave part of a position without an exit, and
+  was cancelled when the size was not above the filled part. The amend now adds
+  what the bot has heard has filled or, where it cannot tell, what the list of
+  open orders says, one more request for such a batch; when that fails the order
+  is left as it was and tried again after a growing wait. An amend that takes
+  its order off the book is reported as the order gone. Of the live strategies
+  `flat-mm` amends: it now tops a partly filled order back up to its full size,
+  as paper runs do. If you ran it, check that the resting exits cover the
+  positions.
 - A live bot's record of its resting orders now agrees with the venue better, so
   it is less likely to quote beside an order it holds, or to count one that is
   smaller or gone. The record applied the paper run's checks to orders the venue

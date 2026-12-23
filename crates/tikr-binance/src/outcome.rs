@@ -57,7 +57,7 @@ pub(crate) async fn order_status(
     }
 }
 
-fn parse_order_state(body: &Value) -> Result<OrderState, VenueError> {
+pub(crate) fn parse_order_state(body: &Value) -> Result<OrderState, VenueError> {
     let order_id = body.get("orderId").and_then(Value::as_u64);
     let status = body.get("status").and_then(Value::as_str);
     let (Some(order_id), Some(status)) = (order_id, status) else {
