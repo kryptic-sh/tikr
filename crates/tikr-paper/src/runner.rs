@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tikr_backtest::fill_sim::FillSim;
 use tikr_backtest::liquidation::{LiquidationConfig, LiquidationModel};
 use tikr_backtest::pnl::PositionTracker;
@@ -33,6 +33,9 @@ use tikr_risk::{RiskContext, RiskDecision, RiskGate};
 use tikr_strategy::{Strategy, StrategyContext};
 use tikr_venue::{QuoteId, QuoteIntent, Venue, VenueError};
 use tokio::sync::{mpsc, watch};
+// Tokio's clock, not the standard one: a test with paused time can move it past
+// the cooldowns.
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -3965,7 +3968,7 @@ mod tests {
     use tikr_backtest::fill_sim::{FillSim, FillSimConfig, VenueFees};
     use tikr_core::{Asset, Level, MarketKind, Notional, Size, VenueId};
     use tikr_strategy::{LayeredGrid, LayeredGridConfig, Strategy};
-    use tikr_venue::{QuoteId, QuoteIntent, Venue, VenueError};
+    use tikr_venue::{OpenOrder, QuoteId, QuoteIntent, Venue, VenueError};
     use tokio::sync::watch;
 
     fn cap_test_symbol() -> Symbol {
@@ -4329,6 +4332,29 @@ mod tests {
         assert_eq!(quote_size(&out[0]), Decimal::new(1000, 3)); // untouched
     }
 
+    /// A write the runner asked of the venue, logged whether or not it failed.
+    #[derive(Debug, Clone)]
+    enum Call {
+        Quote(QuoteIntent),
+        Requote(QuoteId),
+        Cancel(QuoteId),
+        CancelAll,
+        ReduceOnlyLimit,
+        MarketClose(Side, Decimal),
+    }
+
+    /// The venue methods a test can script to fail.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum Op {
+        Quote,
+        Requote,
+        Cancel,
+        CancelAll,
+        MarketClose,
+        Position,
+        OpenOrders,
+    }
+
     struct MockVenue {
         events: Mutex<Option<Vec<MarketEvent>>>,
         infinite: bool,
@@ -4337,9 +4363,15 @@ mod tests {
         // the venue. When `live_mode` is off, these stay empty because
         // the runner never invokes the write methods.
         quote_calls: Arc<Mutex<Vec<QuoteIntent>>>,
-        cancel_calls: Arc<Mutex<Vec<QuoteId>>>,
         cancel_all_calls: Arc<Mutex<u32>>,
-        requote_calls: Arc<Mutex<Vec<(QuoteId, QuoteIntent)>>>,
+        /// Every write, in the order it arrived.
+        log: Arc<Mutex<Vec<Call>>>,
+        /// Errors the next calls of a method answer with, oldest first.
+        errors: Mutex<HashMap<Op, VecDeque<VenueError>>>,
+        /// Signed position size `position` answers with.
+        position: Mutex<Decimal>,
+        /// What `open_orders` answers with; cancels remove from it.
+        resting: Mutex<Vec<OpenOrder>>,
     }
 
     impl MockVenue {
@@ -4348,20 +4380,42 @@ mod tests {
                 events: Mutex::new(Some(events)),
                 infinite: false,
                 quote_calls: Arc::new(Mutex::new(Vec::new())),
-                cancel_calls: Arc::new(Mutex::new(Vec::new())),
                 cancel_all_calls: Arc::new(Mutex::new(0)),
-                requote_calls: Arc::new(Mutex::new(Vec::new())),
+                log: Arc::new(Mutex::new(Vec::new())),
+                errors: Mutex::new(HashMap::new()),
+                position: Mutex::new(Decimal::ZERO),
+                resting: Mutex::new(Vec::new()),
             }
         }
         fn infinite_heartbeats() -> Self {
             Self {
-                events: Mutex::new(Some(Vec::new())),
                 infinite: true,
-                quote_calls: Arc::new(Mutex::new(Vec::new())),
-                cancel_calls: Arc::new(Mutex::new(Vec::new())),
-                cancel_all_calls: Arc::new(Mutex::new(0)),
-                requote_calls: Arc::new(Mutex::new(Vec::new())),
+                ..Self::finite(Vec::new())
             }
+        }
+        /// Make the next unscripted call of `op` fail with `error`.
+        fn fail(&self, op: Op, error: VenueError) {
+            self.errors
+                .lock()
+                .unwrap()
+                .entry(op)
+                .or_default()
+                .push_back(error);
+        }
+        fn scripted(&self, op: Op) -> Result<(), VenueError> {
+            match self
+                .errors
+                .lock()
+                .unwrap()
+                .get_mut(&op)
+                .and_then(VecDeque::pop_front)
+            {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        }
+        fn record(&self, call: Call) {
+            self.log.lock().unwrap().push(call);
         }
     }
 
@@ -4392,24 +4446,126 @@ mod tests {
             }
         }
         async fn quote(&self, intent: QuoteIntent) -> Result<QuoteId, VenueError> {
-            self.quote_calls.lock().unwrap().push(intent);
+            self.quote_calls.lock().unwrap().push(intent.clone());
+            self.record(Call::Quote(intent));
+            self.scripted(Op::Quote)?;
             Ok(QuoteId::new())
         }
-        async fn requote(&self, id: QuoteId, intent: QuoteIntent) -> Result<(), VenueError> {
-            self.requote_calls.lock().unwrap().push((id, intent));
-            Ok(())
+        async fn requote(&self, id: QuoteId, _: QuoteIntent) -> Result<(), VenueError> {
+            self.record(Call::Requote(id));
+            self.scripted(Op::Requote)
         }
         async fn cancel(&self, id: QuoteId) -> Result<(), VenueError> {
-            self.cancel_calls.lock().unwrap().push(id);
+            self.record(Call::Cancel(id));
+            self.scripted(Op::Cancel)?;
+            self.resting.lock().unwrap().retain(|order| order.id != id);
             Ok(())
         }
         async fn cancel_all(&self, _symbol: &Symbol) -> Result<(), VenueError> {
             *self.cancel_all_calls.lock().unwrap() += 1;
+            self.record(Call::CancelAll);
+            self.scripted(Op::CancelAll)?;
+            self.resting.lock().unwrap().clear();
             Ok(())
         }
-        async fn position(&self, _symbol: &Symbol) -> Result<tikr_core::Position, VenueError> {
-            unimplemented!()
+        async fn position(&self, symbol: &Symbol) -> Result<Position, VenueError> {
+            self.scripted(Op::Position)?;
+            Ok(Position {
+                symbol: symbol.clone(),
+                size: SignedSize(*self.position.lock().unwrap()),
+                avg_entry: Price(Decimal::from(100)),
+                realized_pnl: Notional(Decimal::ZERO),
+            })
         }
+        async fn open_orders(&self, _symbol: &Symbol) -> Result<Vec<OpenOrder>, VenueError> {
+            self.scripted(Op::OpenOrders)?;
+            Ok(self.resting.lock().unwrap().clone())
+        }
+        async fn reduce_only_limit(
+            &self,
+            _: &Symbol,
+            _: Side,
+            _: Price,
+            _: Size,
+        ) -> Result<QuoteId, VenueError> {
+            self.record(Call::ReduceOnlyLimit);
+            Ok(QuoteId::new())
+        }
+        async fn market_close(&self, _: &Symbol, side: Side, qty: Size) -> Result<(), VenueError> {
+            self.record(Call::MarketClose(side, qty.0));
+            self.scripted(Op::MarketClose)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_mock_venue_logs_writes_in_order_and_fails_as_scripted() {
+        let venue = MockVenue::finite(Vec::new());
+        let symbol = make_symbol();
+        let id = QuoteId::new();
+        *venue.position.lock().unwrap() = Decimal::ONE;
+        venue.resting.lock().unwrap().push(OpenOrder {
+            id,
+            symbol: symbol.clone(),
+            side: Side::Ask,
+            price: Price(Decimal::from(101)),
+            size: Size(Decimal::ONE),
+        });
+        venue.fail(Op::Cancel, VenueError::UnknownQuote);
+        for op in [Op::Requote, Op::MarketClose, Op::Position, Op::OpenOrders] {
+            venue.fail(op, VenueError::UnknownQuote);
+        }
+        let intent = QuoteIntent {
+            symbol: symbol.clone(),
+            side: Side::Ask,
+            price: Price(Decimal::from(101)),
+            size: Size(Decimal::ONE),
+            tif: tikr_core::TimeInForce::PostOnly,
+            kind: tikr_core::QuoteKind::Point,
+        };
+
+        assert!(venue.cancel(id).await.is_err());
+        assert!(venue.requote(id, intent.clone()).await.is_err());
+        assert!(
+            venue
+                .market_close(&symbol, Side::Ask, Size(Decimal::ONE))
+                .await
+                .is_err()
+        );
+        assert!(venue.position(&symbol).await.is_err());
+        assert!(venue.open_orders(&symbol).await.is_err());
+        assert_eq!(venue.position(&symbol).await.unwrap().size.0, Decimal::ONE);
+        assert_eq!(venue.open_orders(&symbol).await.unwrap().len(), 1);
+        venue.cancel(id).await.unwrap();
+        assert!(venue.open_orders(&symbol).await.unwrap().is_empty());
+        venue.quote(intent).await.unwrap();
+        venue.cancel_all(&symbol).await.unwrap();
+        venue
+            .reduce_only_limit(
+                &symbol,
+                Side::Ask,
+                Price(Decimal::from(101)),
+                Size(Decimal::ONE),
+            )
+            .await
+            .unwrap();
+
+        let log = venue.log.lock().unwrap();
+        assert!(
+            matches!(
+                log.as_slice(),
+                [
+                    Call::Cancel(a),
+                    Call::Requote(b),
+                    Call::MarketClose(Side::Ask, qty),
+                    Call::Cancel(c),
+                    Call::Quote(quote),
+                    Call::CancelAll,
+                    Call::ReduceOnlyLimit,
+                ] if *a == id && *b == id && *c == id && *qty == Decimal::ONE
+                    && quote.side == Side::Ask
+            ),
+            "{log:?}"
+        );
     }
 
     fn make_symbol() -> Symbol {
