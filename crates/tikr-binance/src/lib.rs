@@ -263,6 +263,12 @@ type Names = (String, String);
 /// # Debug
 ///
 /// Manual impl: `api_key` and `key_material` are never printed.
+///
+/// # Clone
+///
+/// A clone shares the names orders are cancelled by, and the WebSocket
+/// connection, so it can cancel what the original placed.
+#[derive(Clone)]
 pub struct BinanceClient {
     env: BinanceEnv,
     http: HttpClient,

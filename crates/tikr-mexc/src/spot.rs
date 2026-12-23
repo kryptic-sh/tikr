@@ -49,6 +49,28 @@ fn try_parse_error(body: &Value) -> Option<VenueError> {
     })
 }
 
+fn retry_after_of(resp: &reqwest::Response) -> Option<String> {
+    resp.headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_owned())
+}
+
+/// What the answer to a cancel says. An order that is gone already is a success,
+/// also when MEXC says so with HTTP 400.
+fn cancel_outcome(status: u16, retry_after: Option<&str>, body: &[u8]) -> Result<(), VenueError> {
+    // -2011 and -2013 name an order that is gone.
+    let gone = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|body| body.get("code").and_then(Value::as_i64))
+        .is_some_and(|code| matches!(code, -2011 | -2013));
+    if gone && (status == 400 || (200..300).contains(&status)) {
+        return Ok(());
+    }
+    let body = check_response_impl(status, retry_after, body)?;
+    try_parse_error(&body).map_or(Ok(()), Err)
+}
+
 /// Inspect HTTP response status before parsing JSON.
 ///
 /// - 418/429 → [`VenueError::RateLimited`] with `retry_after_ms` parsed from
@@ -59,11 +81,7 @@ fn try_parse_error(body: &Value) -> Option<VenueError> {
 /// - 2xx → JSON [`Value`] parsed from the response body.
 async fn check_response(resp: reqwest::Response) -> Result<Value, VenueError> {
     let status = resp.status().as_u16();
-    let retry_after = resp
-        .headers()
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_owned());
+    let retry_after = retry_after_of(&resp);
     let body = resp
         .bytes()
         .await
@@ -192,17 +210,11 @@ pub async fn cancel_order(
         .send()
         .await
         .map_err(network_err)?;
-    let body = check_response(resp).await?;
-    // MEXC returns -2011 / -2013 for already-gone orders. Treat as success.
-    if let Some(code) = body.get("code").and_then(Value::as_i64)
-        && (code == -2011 || code == -2013)
-    {
-        return Ok(());
-    }
-    if let Some(e) = try_parse_error(&body) {
-        return Err(e);
-    }
-    info!(symbol, client_order_id, "mexc: order canceled");
+    let status = resp.status().as_u16();
+    let retry_after = retry_after_of(&resp);
+    let body = resp.bytes().await.map_err(network_err)?;
+    cancel_outcome(status, retry_after.as_deref(), &body)?;
+    info!(symbol, client_order_id, "mexc: order canceled or gone");
     Ok(())
 }
 
@@ -286,29 +298,33 @@ pub async fn get_balance(
     if let Some(e) = try_parse_error(&body) {
         return Err(e);
     }
+    parse_balance(&body, asset)
+}
+
+/// `asset` in an account answer. One that is not listed holds nothing; a figure
+/// that cannot be read is an error, not zero.
+fn parse_balance(body: &Value, asset: &str) -> Result<SpotBalance, VenueError> {
+    let unreadable = |what: String| VenueError::Internal(Box::new(std::io::Error::other(what)));
     let balances = body
         .get("balances")
         .and_then(Value::as_array)
-        .ok_or_else(|| {
-            VenueError::Internal(Box::new(std::io::Error::other(
-                "mexc account: missing 'balances'",
-            )))
-        })?;
-    let parse = |row: &Value, k: &str| -> tikr_core::Decimal {
-        row.get(k)
+        .ok_or_else(|| unreadable("mexc account: missing 'balances'".to_string()))?;
+    let Some(row) = balances
+        .iter()
+        .find(|row| row.get("asset").and_then(Value::as_str) == Some(asset))
+    else {
+        return Ok(SpotBalance::default());
+    };
+    let figure = |name: &str| {
+        row.get(name)
             .and_then(Value::as_str)
             .and_then(|s| <tikr_core::Decimal as std::str::FromStr>::from_str(s).ok())
-            .unwrap_or_default()
+            .ok_or_else(|| unreadable(format!("mexc account: no readable '{name}' of {asset}")))
     };
-    for row in balances {
-        if row.get("asset").and_then(Value::as_str) == Some(asset) {
-            return Ok(SpotBalance {
-                free: parse(row, "free"),
-                locked: parse(row, "locked"),
-            });
-        }
-    }
-    Ok(SpotBalance::default())
+    Ok(SpotBalance {
+        free: figure("free")?,
+        locked: figure("locked")?,
+    })
 }
 
 /// One open order from MEXC's `openOrders` endpoint.
@@ -590,5 +606,23 @@ mod tests {
         let body: Value = serde_json::from_str(r#"{"code": -1001}"#).unwrap();
         let err = try_parse_error(&body).unwrap();
         assert!(matches!(&err, VenueError::Rejected { reason } if reason.contains("(no msg)")));
+    }
+
+    #[test]
+    fn a_figure_that_cannot_be_read_is_not_a_zero_balance() {
+        let body = serde_json::json!({
+            "balances": [{"asset": "BTC", "free": "?", "locked": "0"}]
+        });
+        assert!(parse_balance(&body, "BTC").is_err());
+        let missing = parse_balance(&body, "ETH").unwrap();
+        assert_eq!(missing.free, tikr_core::Decimal::ZERO);
+    }
+
+    #[test]
+    fn a_cancel_of_a_gone_order_succeeds_also_with_http_400() {
+        let gone = br#"{"code":-2011,"msg":"Unknown order sent."}"#;
+        assert!(cancel_outcome(400, None, gone).is_ok());
+        let other = br#"{"code":-1100,"msg":"Illegal characters."}"#;
+        assert!(cancel_outcome(400, None, other).is_err());
     }
 }

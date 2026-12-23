@@ -317,11 +317,43 @@ no Binance spot path. `bagboy` trades MEXC spot.
     wait is forgotten when another trigger's order fails.
   - A taker flatten goes out right after its own cancel met a rate limit; one
     that comes due while the venue is already limiting waits it out.
-- **Bots leave orders resting on shutdown.** README.md says they cancel them.
-  The runner passes `on_shutdown` actions only to the mirror, and neither the
-  supervisor nor rampage cancels (a comment in rampage says so on purpose).
-  `bagboy` leaves its buys resting and does not count fills made while it was
-  off, so it can pass its hard cap. Its state file holds no last balance.
+- **Stopping the bots: what is not covered.** (2026-12-24.) Read, with unit
+  tests; not run on a venue (`own_orders.rs`, `supervisor.rs`, `bagboy.rs`).
+  - A killed process cancels nothing: `kill -9`, SIGHUP, and on Windows a closed
+    console or Ctrl-Break, which `signals.rs` does not listen for. A signal
+    before the bots are up, as during `--clear`, kills as before.
+  - A placement the venue has not answered when its bot is aborted has no id to
+    cancel by: it is named, not cancelled. So are orders from before a run whose
+    start never got its cancel-all confirmed. A cancel-all would take the exits
+    and hand-made orders with it.
+  - The ids are those of the order mirror. An order one listing lacked is
+    cancelled by a stop only once a later listing has it again, and only the
+    latest such ids are kept (`DROPPED_KEPT`). A hand-made order a strategy
+    replaced counts as the runner's own.
+  - If the next bot's start never gets its cancel-all through, what the bot
+    before it left is no longer named at the stop.
+  - The start of a bot still cancels every order on its symbol, the exits a stop
+    kept and hand-made orders among them.
+  - `run_spot`, the Hyperliquid `run_live` and other callers of
+    `run_with_resume` cancel nothing.
+  - Not tested: the signals and the second one, the dashboard's exit, the exit
+    of the process, and `spawn_bagboy`'s own loop (its `Ledger`, its cancel and
+    its client are tested).
+- **`bagboy`'s counts.** (2026-12-24.) Read; not run on MEXC.
+  - A buy whose placement failed is cancelled by id at a stop for `UNSURE_AGE`,
+    and forgotten after. How late MEXC lists an order, or one it had not
+    answered for can still land, is not verified, nor what it answers to a
+    cancel of an order it never got.
+  - A buy and a sale between two looks at the balance net out, and only the gain
+    is counted. A fall is taken once a second reading agrees, so two bad
+    readings in a row are believed, and so is one followed by a real sale: the
+    difference then counts as bought.
+  - A reached cap, or a state that cannot be read or saved, calls `cancel_all`,
+    which takes hand-made orders too.
+- **Clients with no request timeout.** (2026-12-24.) Read. Hyperliquid's info
+  client (`client.rs`), Bybit's (public data only) and the one `subscribe_fills`
+  builds in `apps/tikr/src/venue.rs` set none. MEXC's and Binance's REST clients
+  do.
 - **Some Binance writes skip the mainnet gate.** (2026-12-23.)
   `check_mainnet_gate` is a method of `BinanceClient`, and the free functions in
   `tikr_binance::futs` do not call it. With `env = "futures-mainnet"`, keys and

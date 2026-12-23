@@ -176,6 +176,10 @@ pub struct RunnerConfig {
     ///
     /// `None` (default) = futures mode.
     pub spot_seed: Option<(Decimal, Decimal, Decimal)>,
+    /// Live only: where the runner keeps the orders it may have resting that
+    /// add exposure. The runner cancels nothing as it ends: whoever stops the
+    /// bot does, with [`OwnOrders::cancel`](crate::OwnOrders::cancel).
+    pub own_orders: crate::OwnOrders,
     /// Optional CSV file to append an equity-curve row to on every
     /// snapshot tick. Format: `ts_ns,sim_secs,fills,pos_size,realized,unrealized,fees,funding,net`.
     /// File is created + header-written on the first tick; subsequent
@@ -367,6 +371,7 @@ impl Default for RunnerConfig {
             inventory_boost: None,
             bagger: crate::bagger::BaggerConfig::default(),
             spot_seed: None,
+            own_orders: Default::default(),
         }
     }
 }
@@ -768,6 +773,7 @@ where
     // Live mode: side lockouts, the venue's rate-limit cooldown, and the
     // cancels and exits still owed to it.
     let mut live = LiveDispatch::new();
+    live.own = config.own_orders.clone();
     // The start cancels every order, a resting exit among them.
     if live_mode {
         live.orders_cancelled();
@@ -1063,6 +1069,8 @@ where
                 live.owe_cancel_all();
             }
         }
+        // A bot aborted before its first dispatch still tells what it holds.
+        live.publish_own(&fill_sim, &symbol, tracker.snapshot().size.0);
     }
 
     loop {
@@ -2782,6 +2790,10 @@ where
         }
     }
 
+    if live_mode {
+        live.publish_own(&fill_sim, &symbol, tracker.snapshot().size.0);
+    }
+
     // Drain pending FillSim actions and emit strategy on_shutdown actions.
     // Shutdown actions skip the risk gate — cancel-all is always allowed.
     let pos = tracker.snapshot();
@@ -3971,6 +3983,12 @@ pub(crate) mod tests {
         pub(crate) limits: Arc<Mutex<Vec<(QuoteId, Decimal)>>>,
         /// The id each accepted `market_close` answered with.
         pub(crate) closes: Arc<Mutex<Vec<QuoteId>>>,
+        /// Each accepted `quote`: the id answered with, and the side.
+        pub(crate) placed: Arc<Mutex<Vec<(QuoteId, Side)>>>,
+        /// Any `quote` past this many never answers.
+        pub(crate) quotes_answered: usize,
+        /// How many of the next cancels never answer.
+        pub(crate) silent_cancels: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl MockVenue {
@@ -3992,6 +4010,9 @@ pub(crate) mod tests {
                 trades: Arc::default(),
                 limits: Arc::default(),
                 closes: Arc::default(),
+                placed: Arc::default(),
+                quotes_answered: usize::MAX,
+                silent_cancels: Arc::default(),
             }
         }
         fn infinite_heartbeats() -> Self {
@@ -4064,10 +4085,17 @@ pub(crate) mod tests {
             }
         }
         async fn quote(&self, intent: QuoteIntent) -> Result<QuoteId, VenueError> {
+            let side = intent.side;
             self.quote_calls.lock().unwrap().push(intent.clone());
             self.record(Call::Quote(intent));
+            let sent = self.quote_calls.lock().unwrap().len();
+            if sent > self.quotes_answered {
+                std::future::pending::<()>().await;
+            }
             self.scripted(Op::Quote)?;
-            Ok(QuoteId::new())
+            let id = QuoteId::new();
+            self.placed.lock().unwrap().push((id, side));
+            Ok(id)
         }
         async fn requote(
             &self,
@@ -4084,6 +4112,11 @@ pub(crate) mod tests {
         }
         async fn cancel(&self, id: QuoteId) -> Result<(), VenueError> {
             self.record(Call::Cancel(id));
+            let order = std::sync::atomic::Ordering::Relaxed;
+            let silent = |left: usize| left.checked_sub(1);
+            if self.silent_cancels.try_update(order, order, silent).is_ok() {
+                std::future::pending::<()>().await;
+            }
             self.scripted(Op::Cancel)?;
             self.resting.lock().unwrap().retain(|order| order.id != id);
             if let Err(error) = self.scripted(Op::ListAfterCancel) {
@@ -4297,6 +4330,7 @@ pub(crate) mod tests {
             inventory_boost: None,
             bagger: crate::bagger::BaggerConfig::default(),
             spot_seed: None,
+            own_orders: Default::default(),
         }
     }
 
@@ -4932,6 +4966,7 @@ pub(crate) mod tests {
             inventory_boost: None,
             bagger: crate::bagger::BaggerConfig::default(),
             spot_seed: None,
+            own_orders: Default::default(),
         };
         // External fills channel: empty, never sends — but `Some` activates
         // live_mode.
@@ -5041,6 +5076,7 @@ pub(crate) mod tests {
             inventory_boost: None,
             bagger: crate::bagger::BaggerConfig::default(),
             spot_seed: None,
+            own_orders: Default::default(),
         };
         let (_tx, rx) = watch::channel(false);
 

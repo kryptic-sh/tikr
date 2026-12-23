@@ -43,6 +43,7 @@ mod held_exit;
 pub mod live;
 pub mod metrics;
 pub mod multi;
+mod own_orders;
 pub mod probe;
 pub mod report;
 pub mod runner;
@@ -59,6 +60,7 @@ pub use held_exit::{Cancelled, close_at_market};
 pub use live::LiveSnapshot;
 pub use metrics::MetricRegistry;
 pub use multi::{MultiPaperReport, MultiSymbolRun, run_multi};
+pub use own_orders::{CANCEL_BUDGET, OwnOrders};
 pub use report::{PaperReport, SCHEMA_VERSION};
 pub use runner::{
     FundingConfig, InventoryBoostConfig, RunnerConfig, SkimConfig, run, run_with_resume,

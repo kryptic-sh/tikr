@@ -180,9 +180,9 @@ its bot's NET PnL (`realized + unrealized − fees`) is green, OR its NET loss i
 within `rotate_loss_pct` of total wallet balance (default `1` = 1%). A bigger
 NET loss keeps the bot running (`defer_underwater`, default on) until it
 recovers or the loss shrinks within tolerance — rotation never crystallizes more
-than the accepted loss. On shutdown, bots cancel their open orders but leave
-positions intact; a restart re-adopts the position (orphan-position adoption)
-and only re-cancels stale orders.
+than the accepted loss. On shutdown positions stay open, with only the orders
+[a stop keeps](#stopping-the-bots); a restart re-adopts the position
+(orphan-position adoption).
 
 The `mode`/`kind` tag and its parameters live in separate tables (the params go
 under a nested `.params` table):
@@ -244,6 +244,50 @@ cargo run --release --example run_spot -- \
 
 Auth lives in `.env` (gitignored). Use Ed25519 PEM for spot (mandatory) or HMAC
 for futures — see `.env.example`.
+
+### Stopping the bots
+
+`q` in the dashboard, Ctrl-C and SIGTERM stop `tikr`. Once a bot has stopped,
+the orders it placed that could add to a position are cancelled. The same
+follows a bot that ends or panics on its own.
+
+**What stays on the book:**
+
+- reduce-only exits, the take-profit and bagger orders among them;
+- orders you made by hand, on the same symbol too.
+
+**What does not:** grid quotes carry no reduce-only flag, so a stopped grid or
+`wave` bot keeps no order at all, and neither does a `simple-gap` or
+`ladder-reentry` exit. The position is never closed. `tikr` names every position
+left without an exit order: look after it yourself, or start the bot again.
+
+**The next start cancels every order on a bot's symbol**, the exits kept and
+your own orders included, and a strategy that prices exits places its exit
+again.
+
+`bagboy` cancels the buys it placed, and counts at the next start what filled
+while it was off, from the gain in the base balance: coins you bought or
+deposited meanwhile are counted too. A large enough deposit can so use up
+`max_total_base` or `max_total_usdt` for good, and it then places nothing. To
+reset, stop `tikr` and lower `cumulative_base_acquired` and
+`cumulative_quote_spent` in `bagboy_state.json`, under
+`~/.cache/tikr/<id of the config>/<symbol>/` (`$XDG_CACHE_HOME` in place of
+`~/.cache` if set). A state file it cannot read is left as it is, and it places
+nothing: fix or delete the file, then restart `tikr`. Deleting it starts the
+caps from zero.
+
+Cancelling takes up to about twenty seconds. A second Ctrl-C or SIGTERM exits at
+once. Either way, `tikr` prints each order that may still be open with its
+symbol, side, size and price: check the venue and cancel it there.
+
+**Nothing is cancelled if the process is killed**: `kill -9`, a closed terminal
+(SIGHUP), on Windows a closed console window or Ctrl-Break, a crash of the
+machine or a lost network. Orders then stay until you cancel them or start the
+bot again. A service manager or container runtime has to allow the time above
+before it kills.
+
+The `run_spot` and Hyperliquid `run_live` examples cancel nothing when they
+stop.
 
 ## Contributing
 

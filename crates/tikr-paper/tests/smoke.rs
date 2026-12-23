@@ -78,6 +78,7 @@ async fn paper_runner_against_testnet_5min() {
         inventory_boost: None,
         bagger: tikr_paper::bagger::BaggerConfig::default(),
         spot_seed: None,
+        own_orders: Default::default(),
     };
 
     let (tx, rx) = watch::channel(false);

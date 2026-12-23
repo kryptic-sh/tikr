@@ -401,6 +401,7 @@ async fn risk_resume_alerting_capstone() {
         inventory_boost: None,
         bagger: tikr_paper::bagger::BaggerConfig::default(),
         spot_seed: None,
+        own_orders: Default::default(),
     };
     let (_tx1, rx1) = watch::channel(false);
 

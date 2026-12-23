@@ -151,6 +151,7 @@ pub fn to_spec(
         mark_series: None,
         retrace_boundary_ts: None,
         spot_seed: None,
+        own_orders: Default::default(),
         // Inventory-aware order-size boost — account-level, applied to every
         // strategy by the runner (scales the reducing side up on a curve).
         inventory_boost,

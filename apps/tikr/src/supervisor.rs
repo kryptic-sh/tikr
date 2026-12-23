@@ -11,7 +11,9 @@ use std::time::Duration;
 use anyhow::Result;
 use rust_decimal::Decimal;
 use tikr_binance::BinanceClient;
-use tikr_paper::{BotHandle, InventoryBoostConfig, close_at_market};
+use tikr_paper::{
+    BotHandle, CANCEL_BUDGET, InventoryBoostConfig, OwnOrders, PaperReport, close_at_market,
+};
 use tikr_venue::Venue;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -21,6 +23,14 @@ use crate::build::to_spec;
 use crate::config::BotConfig;
 use crate::state::{BotStatus, SharedBotState};
 use crate::venue;
+
+/// How long a bot gets to stop before it is aborted.
+const BOT_STOP_WAIT: Duration = Duration::from_secs(5);
+
+/// The longest a supervisor takes to stop its bot and cancel its orders.
+pub(crate) const STOP_BUDGET: Duration = BOT_STOP_WAIT
+    .saturating_add(CANCEL_BUDGET)
+    .saturating_add(Duration::from_secs(1));
 
 /// Inputs needed to (re)build a bot incarnation.
 pub struct SupervisorCtx {
@@ -83,180 +93,195 @@ pub struct SupervisorCtx {
 pub fn spawn_supervisor(
     ctx: SupervisorCtx,
     shared_state: SharedBotState,
-    mut global_shutdown: watch::Receiver<bool>,
+    global_shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let symbol_str = ctx.cfg.symbol.clone();
-        let span = tracing::info_span!("bot", symbol = %symbol_str);
-        async move {
-            let mut attempt: u32 = 0;
-            loop {
-                if *global_shutdown.borrow() {
-                    info!("global shutdown observed before respawn — exiting supervisor");
-                    return;
-                }
+    let symbol_str = ctx.cfg.symbol.clone();
+    let span = tracing::info_span!("bot", symbol = %symbol_str);
+    let ctx = Arc::new(ctx);
+    let spawn = move || {
+        let ctx = Arc::clone(&ctx);
+        async move { run_once(&ctx).await }
+    };
+    tokio::spawn(supervise(symbol_str, shared_state, global_shutdown, spawn).instrument(span))
+}
 
-                // Account-wide rate-limit gate: if ANY component (another bot's
-                // spawn, discovery, BNB refill, account poll) hit a venue
-                // RateLimited, hold off here too — Binance limits are
-                // per-account, so spawning into an active ban just extends it.
-                let gate_ms = shared_state.rate_limit_remaining_ms();
-                if gate_ms > 0 {
-                    warn!(
-                        wait_ms = gate_ms,
-                        "account rate-limited — holding spawn until the gate clears"
-                    );
-                    shared_state.set_status(
-                        &symbol_str,
-                        BotStatus::Restarting(format!("rate-limited {}s", gate_ms / 1000)),
-                    );
+/// Keep `symbol_str`'s bot, built by `spawn`, running until global shutdown.
+async fn supervise<V, F, Fut>(
+    symbol_str: String,
+    shared_state: SharedBotState,
+    mut global_shutdown: watch::Receiver<bool>,
+    mut spawn: F,
+) where
+    V: Venue,
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<SpawnedBot<V>>>,
+{
+    let mut attempt: u32 = 0;
+    // The last bot's venue and orders, for what its end left behind.
+    let mut last = None;
+    loop {
+        if *global_shutdown.borrow() {
+            info!("global shutdown observed before respawn — exiting supervisor");
+            break;
+        }
+
+        // Account-wide rate-limit gate: if ANY component (another bot's
+        // spawn, discovery, BNB refill, account poll) hit a venue
+        // RateLimited, hold off here too — Binance limits are
+        // per-account, so spawning into an active ban just extends it.
+        let gate_ms = shared_state.rate_limit_remaining_ms();
+        if gate_ms > 0 {
+            warn!(
+                wait_ms = gate_ms,
+                "account rate-limited — holding spawn until the gate clears"
+            );
+            shared_state.set_status(
+                &symbol_str,
+                BotStatus::Restarting(format!("rate-limited {}s", gate_ms / 1000)),
+            );
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(gate_ms)) => {}
+                _ = global_shutdown.changed() => {
+                    if *global_shutdown.borrow() { break; }
+                }
+            }
+            continue;
+        }
+
+        shared_state.set_status(&symbol_str, BotStatus::Starting);
+
+        // Honored rate-limit respawn floor (ms): set when a spawn fails
+        // with a venue RateLimited so we wait out `retry_after` instead
+        // of the (shorter) exponential backoff, which would just re-hit
+        // the limit.
+        let mut rate_limit_delay_ms: Option<u64> = None;
+        let handle_result = spawn().await;
+        match handle_result {
+            Ok(SpawnedBot {
+                handle,
+                us_shutdown_tx,
+                price_decimals,
+                symbol,
+                own,
+                canceller,
+            }) => {
+                // Backoff is reset only after the bot proves it's
+                // actually healthy (see below) — NOT just because it
+                // spawned. A bot that spawns and crashes within
+                // MIN_HEALTHY_UPTIME must keep growing the backoff,
+                // or a crash-loop hammers the venue at a constant
+                // ~1s cadence forever.
+                let spawn_time = std::time::Instant::now();
+                if let Some(d) = price_decimals {
+                    shared_state.set_price_decimals(&symbol_str, d);
+                }
+                shared_state.attach_handle(&symbol_str, &handle);
+                shared_state.watch_orders(&symbol_str, own.clone());
+                let shutdown_tx = handle.shutdown_tx.clone();
+                let mut join = handle.join;
+                // Wait for either the bot to finish OR global shutdown.
+                loop {
                     tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(gate_ms)) => {}
+                        res = &mut join => {
+                            match res {
+                                Ok(report) => {
+                                    info!(
+                                        realized = %report.realized.0,
+                                        unrealized = %report.unrealized.0,
+                                        fees = %report.fees.0,
+                                        funding = %report.funding.0,
+                                        net = %report.net.0,
+                                        fills = report.fills_emitted,
+                                        "bot ended cleanly"
+                                    );
+                                    shared_state.set_final(&symbol_str, report.clone());
+                                    shared_state.set_status(&symbol_str, BotStatus::Crashed("clean exit".into()));
+                                }
+                                Err(e) => {
+                                    warn!("bot task join error: {e}");
+                                    shared_state.set_status(&symbol_str, BotStatus::Crashed(format!("join error: {e}")));
+                                }
+                            }
+                            // Bot is done — tell its dedicated user-stream
+                            // tasks (keepalive + WS pump) to wind down so
+                            // they don't outlive this incarnation.
+                            let _ = us_shutdown_tx.send(true);
+                            // Ended by itself, or panicked: the respawn
+                            // may be long in coming.
+                            cancel_left(&canceller, &symbol, &own).await;
+                            break;
+                        }
                         _ = global_shutdown.changed() => {
-                            if *global_shutdown.borrow() { return; }
+                            if *global_shutdown.borrow() {
+                                info!("global shutdown — stopping bot");
+                                let _ = shutdown_tx.send(true);
+                                stop_and_cancel(&mut join, &canceller, &symbol, &own).await;
+                                if let Some(position) = own.unprotected() {
+                                    warn!("{position}");
+                                }
+                                let _ = us_shutdown_tx.send(true);
+                                return;
+                            }
                         }
                     }
-                    continue;
                 }
-
-                shared_state.set_status(&symbol_str, BotStatus::Starting);
-
-                // Honored rate-limit respawn floor (ms): set when a spawn fails
-                // with a venue RateLimited so we wait out `retry_after` instead
-                // of the (shorter) exponential backoff, which would just re-hit
-                // the limit.
-                let mut rate_limit_delay_ms: Option<u64> = None;
-                let handle_result = run_once(&ctx).await;
-                match handle_result {
-                    Ok(spawned) => {
-                        // Backoff is reset only after the bot proves it's
-                        // actually healthy (see below) — NOT just because it
-                        // spawned. A bot that spawns and crashes within
-                        // MIN_HEALTHY_UPTIME must keep growing the backoff,
-                        // or a crash-loop hammers the venue at a constant
-                        // ~1s cadence forever.
-                        let spawn_time = std::time::Instant::now();
-                        if let Some(d) = spawned.price_decimals {
-                            shared_state.set_price_decimals(&symbol_str, d);
-                        }
-                        shared_state.attach_handle(&symbol_str, &spawned.handle);
-                        let shutdown_tx = spawned.handle.shutdown_tx.clone();
-                        let us_shutdown_tx = spawned.us_shutdown_tx;
-                        let mut join = spawned.handle.join;
-                        // Wait for either the bot to finish OR global shutdown.
-                        loop {
-                            tokio::select! {
-                                res = &mut join => {
-                                    match res {
-                                        Ok(report) => {
-                                            info!(
-                                                realized = %report.realized.0,
-                                                unrealized = %report.unrealized.0,
-                                                fees = %report.fees.0,
-                                                funding = %report.funding.0,
-                                                net = %report.net.0,
-                                                fills = report.fills_emitted,
-                                                "bot ended cleanly"
-                                            );
-                                            shared_state.set_final(&symbol_str, report.clone());
-                                            shared_state.set_status(&symbol_str, BotStatus::Crashed("clean exit".into()));
-                                        }
-                                        Err(e) => {
-                                            warn!("bot task join error: {e}");
-                                            shared_state.set_status(&symbol_str, BotStatus::Crashed(format!("join error: {e}")));
-                                        }
-                                    }
-                                    // Bot is done — tell its dedicated user-stream
-                                    // tasks (keepalive + WS pump) to wind down so
-                                    // they don't outlive this incarnation.
-                                    let _ = us_shutdown_tx.send(true);
-                                    break;
-                                }
-                                _ = global_shutdown.changed() => {
-                                    if *global_shutdown.borrow() {
-                                        info!("global shutdown — stopping bot");
-                                        let _ = shutdown_tx.send(true);
-                                        // A bare timeout that elapses merely drops
-                                        // the JoinHandle, which DETACHES the task —
-                                        // it keeps running and can re-quote /
-                                        // re-open a position after rampage flattens
-                                        // it. Abort + reap on timeout so the task
-                                        // cannot outlive the supervisor.
-                                        if tokio::time::timeout(Duration::from_secs(5), &mut join)
-                                            .await
-                                            .is_err()
-                                        {
-                                            warn!(
-                                                "bot did not stop within 5s — aborting task to prevent a zombie re-quoting after shutdown"
-                                            );
-                                            join.abort();
-                                            let _ = join.await;
-                                        }
-                                        let _ = us_shutdown_tx.send(true);
-                                        return;
-                                    }
-                                }
+                last = Some((canceller, symbol, own));
+                // Only forgive prior crash-loop backoff once the bot has
+                // proven itself healthy for a minimum uptime — otherwise
+                // a spawn-then-immediately-crash cycle would reset to a
+                // ~1s backoff every time and hammer the venue REST API.
+                // Below the threshold, `attempt` is left untouched so the
+                // saturating_add below keeps growing it.
+                const MIN_HEALTHY_UPTIME: Duration = Duration::from_secs(60);
+                if spawn_time.elapsed() >= MIN_HEALTHY_UPTIME {
+                    attempt = 0;
+                }
+            }
+            Err(e) => {
+                warn!("bot spawn failed: {e}");
+                // Find a venue RateLimited anywhere in the error chain.
+                rate_limit_delay_ms =
+                    e.chain()
+                        .find_map(|c| match c.downcast_ref::<tikr_venue::VenueError>() {
+                            Some(tikr_venue::VenueError::RateLimited { retry_after_ms }) => {
+                                Some(*retry_after_ms)
                             }
-                        }
-                        // Only forgive prior crash-loop backoff once the bot has
-                        // proven itself healthy for a minimum uptime — otherwise
-                        // a spawn-then-immediately-crash cycle would reset to a
-                        // ~1s backoff every time and hammer the venue REST API.
-                        // Below the threshold, `attempt` is left untouched so the
-                        // saturating_add below keeps growing it.
-                        const MIN_HEALTHY_UPTIME: Duration = Duration::from_secs(60);
-                        if spawn_time.elapsed() >= MIN_HEALTHY_UPTIME {
-                            attempt = 0;
-                        }
-                    }
-                    Err(e) => {
-                        warn!("bot spawn failed: {e}");
-                        // Find a venue RateLimited anywhere in the error chain.
-                        rate_limit_delay_ms = e.chain().find_map(|c| {
-                            match c.downcast_ref::<tikr_venue::VenueError>() {
-                                Some(tikr_venue::VenueError::RateLimited { retry_after_ms }) => {
-                                    Some(*retry_after_ms)
-                                }
-                                _ => None,
-                            }
+                            _ => None,
                         });
-                        // Publish to the account-wide gate so every OTHER bot's
-                        // supervisor (and the pollers) also waits this out.
-                        if let Some(ms) = rate_limit_delay_ms {
-                            shared_state.note_rate_limit(ms);
-                        }
-                        shared_state.set_status(&symbol_str, BotStatus::Crashed(format!("spawn: {e}")));
-                    }
+                // Publish to the account-wide gate so every OTHER bot's
+                // supervisor (and the pollers) also waits this out.
+                if let Some(ms) = rate_limit_delay_ms {
+                    shared_state.note_rate_limit(ms);
                 }
-
-                // Exponential backoff: 2^attempt seconds, capped at 60. If the
-                // spawn was rate limited, honor `retry_after` as a floor (capped
-                // at `MAX_RETRY_AFTER`) so we don't respawn into the same
-                // active limit.
-                let backoff = (1u64 << attempt.min(6)).min(60);
-                let delay = match rate_limit_delay_ms {
-                    Some(ms) => backoff.max((ms / 1000).clamp(1, MAX_RETRY_AFTER.as_secs())),
-                    None => backoff,
-                };
-                warn!(delay_secs = delay, "respawning bot in {delay}s");
-                shared_state.set_status(
-                    &symbol_str,
-                    BotStatus::Restarting(format!("in {delay}s")),
-                );
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
-                    _ = global_shutdown.changed() => {
-                        if *global_shutdown.borrow() {
-                            return;
-                        }
-                    }
-                }
-                attempt = attempt.saturating_add(1);
+                shared_state.set_status(&symbol_str, BotStatus::Crashed(format!("spawn: {e}")));
             }
         }
-        .instrument(span)
-        .await
-    })
+
+        // Exponential backoff: 2^attempt seconds, capped at 60. If the
+        // spawn was rate limited, honor `retry_after` as a floor (capped
+        // at `MAX_RETRY_AFTER`) so we don't respawn into the same
+        // active limit.
+        let backoff = (1u64 << attempt.min(6)).min(60);
+        let delay = match rate_limit_delay_ms {
+            Some(ms) => backoff.max((ms / 1000).clamp(1, MAX_RETRY_AFTER.as_secs())),
+            None => backoff,
+        };
+        warn!(delay_secs = delay, "respawning bot in {delay}s");
+        shared_state.set_status(&symbol_str, BotStatus::Restarting(format!("in {delay}s")));
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+            _ = global_shutdown.changed() => {
+                if *global_shutdown.borrow() {
+                    break;
+                }
+            }
+        }
+        attempt = attempt.saturating_add(1);
+    }
+    // Stopped between two bots: what the last one left is tried once more.
+    if let Some((canceller, symbol, own)) = &last {
+        cancel_left(canceller, symbol, own).await;
+    }
 }
 
 /// A bot + the shutdown sender for its dedicated user-stream tasks.
@@ -265,12 +290,50 @@ pub fn spawn_supervisor(
 /// keepalive + WS pump tasks spawned by `subscribe_user_data_stream` to
 /// exit. The supervisor fires it after the bot's join resolves (success
 /// OR crash) so those tasks don't outlive the bot.
-struct SpawnedBot {
+struct SpawnedBot<V = BinanceClient> {
     handle: BotHandle,
     us_shutdown_tx: watch::Sender<bool>,
     /// Price decimal places from the venue tick size, for coin-precision
     /// rendering in the TUI. `None` if the venue had no tick for the symbol.
     price_decimals: Option<u32>,
+    symbol: tikr_core::Symbol,
+    /// The bot's orders that a stop has to cancel.
+    own: OwnOrders,
+    /// A clone of the bot's venue, which can cancel what that placed.
+    canceller: V,
+}
+
+/// Cancel what a bot that has stopped left, and log what may be left still.
+async fn cancel_left<V: Venue>(venue: &V, symbol: &tikr_core::Symbol, own: &OwnOrders) {
+    own.cancel(venue, symbol).await;
+    for line in own.left_open() {
+        error!("{line}");
+    }
+}
+
+/// Wait for a bot that was told to stop, abort one that does not, and only then
+/// cancel its orders: none of them can follow the cancel.
+async fn stop_and_cancel<V: Venue>(
+    join: &mut JoinHandle<PaperReport>,
+    venue: &V,
+    symbol: &tikr_core::Symbol,
+    own: &OwnOrders,
+) {
+    // A bare timeout that elapses merely drops the JoinHandle, which DETACHES
+    // the task — it keeps running and can re-quote / re-open a position after
+    // rampage flattens it. Abort + reap on timeout so the task cannot outlive
+    // the supervisor.
+    if tokio::time::timeout(BOT_STOP_WAIT, &mut *join)
+        .await
+        .is_err()
+    {
+        warn!(
+            "bot did not stop within 5s — aborting task to prevent a zombie re-quoting after shutdown"
+        );
+        join.abort();
+        let _ = join.await;
+    }
+    cancel_left(venue, symbol, own).await;
 }
 
 /// Decimal places implied by a price tick size (e.g. `0.0001` → 4, `1` → 0).
@@ -445,11 +508,17 @@ async fn run_once(ctx: &SupervisorCtx) -> Result<SpawnedBot> {
     };
     // Capture the coin's price precision before the venue is moved into the bot.
     let price_decimals = venue_for_run.tick_size(&symbol).map(decimals_from_tick);
+    let own = OwnOrders::default();
+    spec.runner_config.own_orders = own.clone();
+    let canceller = venue_for_run.clone();
     let handle = tikr_paper::spawn_bot(spec, venue_for_run, Some(fill_rx), external_liqs);
     Ok(SpawnedBot {
         handle,
         us_shutdown_tx,
         price_decimals,
+        symbol,
+        own,
+        canceller,
     })
 }
 

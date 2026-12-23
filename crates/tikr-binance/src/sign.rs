@@ -44,6 +44,7 @@ type HmacSha256 = Hmac<Sha256>;
 /// # Debug
 ///
 /// Manual `Debug` impl — never prints the secret or signing key bytes.
+#[derive(Clone)]
 pub enum BinanceKeyMaterial {
     /// HMAC-SHA256: symmetric key. Both you and Binance hold the secret.
     /// Signature is lowercase hex.

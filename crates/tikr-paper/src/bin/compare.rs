@@ -4147,6 +4147,7 @@ async fn run_one<S: Strategy>(
         inventory_boost: inventory_boost(),
         bagger: bagger(),
         spot_seed: symbol_spot_seed,
+        own_orders: Default::default(),
     };
     let (_tx, rx) = watch::channel(false);
     let external_fills: Option<tokio::sync::mpsc::UnboundedReceiver<Fill>> = None;
@@ -4254,6 +4255,7 @@ fn spawn_preset_with_liqs<S: Strategy + Send + 'static>(
             inventory_boost: inventory_boost(),
             bagger: bagger(),
             spot_seed: symbol_spot_seed,
+            own_orders: Default::default(),
         };
         let (_tx, rx) = watch::channel(false);
         info!(strategy = strategy.name(), preset = %state_id, "preset start (liq-gated)");

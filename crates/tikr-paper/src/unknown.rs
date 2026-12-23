@@ -160,6 +160,15 @@ impl UnknownOrders {
             .any(|order| order.origin == Origin::Strategy && order.intent.side == side)
     }
 
+    /// The placements still unanswered that would add exposure, each with when
+    /// it can no longer be on its way.
+    pub(crate) fn adding(&self) -> impl Iterator<Item = (Option<ClientId>, Instant, &QuoteIntent)> {
+        self.open
+            .iter()
+            .filter(|order| !order.intent.reduce_only)
+            .map(|order| (order.client_id, order.lands_by, &order.intent))
+    }
+
     /// An order of `origin` is still to be settled.
     pub(crate) fn holds(&self, origin: Origin) -> bool {
         self.open.iter().any(|order| order.origin == origin)
@@ -355,6 +364,11 @@ impl LiveDispatch {
         {
             fill_sim.mark_manager(id);
         }
+        if let OrderState::Resting(id) = state
+            && !order.intent.reduce_only
+        {
+            self.adding.insert(id, (&order.intent).into());
+        }
         let state = match state {
             OrderState::Resting(id) if order.unwanted => {
                 self.owe_cancel(id);
@@ -394,6 +408,8 @@ impl LiveDispatch {
                 .settled
                 .push((order.origin, state, order.intent));
         }
+        // Another lookup may follow, and the bot be aborted during it.
+        self.publish_own(fill_sim, market.symbol, market.position);
     }
 
     /// Nothing will say what became of the order: cancel all, so that it

@@ -18,6 +18,7 @@ mod config;
 mod logs;
 mod rampage;
 mod selection;
+mod signals;
 mod state;
 mod supervisor;
 mod theme;
@@ -37,7 +38,17 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::logs::LogStore;
 use crate::state::{ApiAccountSnapshot, ApiPositionSnapshot, BotStatus, BotView, SharedBotState};
-use crate::supervisor::{SupervisorCtx, spawn_supervisor};
+use crate::supervisor::{STOP_BUDGET, SupervisorCtx, spawn_supervisor};
+
+/// How long shutdown waits for the bots and their cancels.
+const SHUTDOWN_WAIT: std::time::Duration =
+    STOP_BUDGET.saturating_add(std::time::Duration::from_secs(2));
+
+/// Write one line about the stop. A terminal that is gone must not end the stop
+/// part way, as `eprintln!` would: the Ctrl-C of `tikr | tee` takes `tee` too.
+fn tell(out: &mut impl std::io::Write, line: std::fmt::Arguments<'_>) {
+    let _ = writeln!(out, "tikr: {line}");
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "tikr", about = "Multi-bot live trading orchestrator")]
@@ -1030,6 +1041,7 @@ async fn main() -> anyhow::Result<()> {
                 take_profit_pct: cfg.account.take_profit_pct,
                 bagger: cfg.account.bagger(),
                 bnb_price_rx: bnb_price_rx.clone(),
+                stop_rx: global_shutdown_rx.clone(),
             },
             shared_state.clone(),
             global_shutdown_rx.clone(),
@@ -1086,9 +1098,11 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    // From here a signal no longer kills the process: the bots' orders are
+    // cancelled first.
+    let mut signals = signals::StopSignals::listen()?;
     if args.headless {
-        // No TUI — wait for Ctrl-C (or --minutes timer if set).
-        let ctrl_c = tokio::signal::ctrl_c();
+        // No TUI — wait for a signal (or the --minutes timer if set).
         if args.minutes > 0 {
             let dur = std::time::Duration::from_secs(args.minutes as u64 * 60);
             tracing::info!(
@@ -1097,7 +1111,7 @@ async fn main() -> anyhow::Result<()> {
                 "headless mode — running until time cap or Ctrl-C"
             );
             tokio::select! {
-                _ = ctrl_c => tracing::info!("Ctrl-C received"),
+                name = signals.recv() => tracing::info!("{name} received"),
                 _ = tokio::time::sleep(dur) => tracing::info!("time cap reached"),
             }
         } else {
@@ -1105,27 +1119,50 @@ async fn main() -> anyhow::Result<()> {
                 bots = cfg.bots.len(),
                 "headless mode — running until Ctrl-C"
             );
-            let _ = ctrl_c.await;
-            tracing::info!("Ctrl-C received");
+            let name = signals.recv().await;
+            tracing::info!("{name} received");
         }
     } else if let Some(tui_thread) = tui_handle {
         // The TUI thread was started earlier (so it renders during startup /
         // --clear). It runs on a dedicated OS thread OFF the tokio runtime —
         // crossterm event-poll + ratatui draws are sync I/O. Wait for it to
-        // exit (user `q`), which flips the global shutdown.
-        let _ = tokio::task::spawn_blocking(move || tui_thread.join()).await;
+        // exit (user `q`, or the shutdown a signal asks for), which restores
+        // the terminal.
+        let mut joined = tokio::task::spawn_blocking(move || tui_thread.join());
+        tokio::select! {
+            _ = &mut joined => {}
+            _ = signals.recv() => {
+                let _ = global_shutdown_tx.send(true);
+                let _ = joined.await;
+            }
+        }
     }
 
     // Tell supervisors to wind down (the TUI thread already did this
     // on exit, but redundant signaling is harmless).
     let _ = global_shutdown_tx.send(true);
+    let since = tokio::time::Instant::now();
+    let mut stderr = std::io::stderr();
+    tell(
+        &mut stderr,
+        format_args!("stopping bots and cancelling the orders that add exposure"),
+    );
 
-    // Give supervisors up to 6s to finish.
-    let _ = tokio::time::timeout(
-        std::time::Duration::from_secs(6),
-        futures::future::join_all(supervisors),
-    )
-    .await;
+    // Each supervisor cancels after its bot has stopped, all at once, so the
+    // wait does not grow with the number of bots.
+    tokio::select! {
+        _ = futures::future::join_all(supervisors) => {}
+        () = tokio::time::sleep(SHUTDOWN_WAIT) => {
+            tell(&mut stderr, format_args!("shutdown timed out"));
+        }
+        () = signals.again(since) => {
+            tell(&mut stderr, format_args!("asked again, not waiting for the bots"));
+        }
+    }
+    // Said on stderr, as the TUI's log panel is gone by now.
+    for line in shared_state.left_open() {
+        tell(&mut stderr, format_args!("{line}"));
+    }
 
     // Drop snapshots of rotated-out bots BEFORE the final save: session_state
     // banks their P&L into the retired totals and leaves them off the roster, so
@@ -1138,7 +1175,32 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!(error = ?e, "final session save failed");
     }
 
-    Ok(())
+    // Returning would wait for blocking work still under way, as a DNS lookup
+    // with the network down: after a second signal nothing is to be waited for.
+    std::process::exit(0)
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::tell;
+
+    /// A stderr whose reader is gone.
+    struct Closed;
+
+    impl std::io::Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_closed_stderr_does_not_end_the_stop() {
+        tell(&mut Closed, format_args!("stopping bots"));
+    }
 }
 
 #[cfg(test)]

@@ -214,11 +214,11 @@ pub trait Strategy: Send {
 
     /// Called once when the executor is shutting down.
     ///
-    /// Default: NOTHING. Killing/turning off a bot must leave its resting orders
-    /// AND open position intact on the venue — they persist across restarts and
-    /// are resumed (or re-adopted by the manager) on the next start. Closing is
-    /// exclusively the manager's job during rotation (`reset_symbol_state` /
-    /// `flatten_symbols`), never a side effect of a bot stopping.
+    /// Default: NOTHING. Stopping a bot never closes its position; that is the
+    /// manager's job during rotation (`reset_symbol_state` /
+    /// `flatten_symbols`). The live runner sends none of these actions to the
+    /// venue: whoever stops the bot cancels the orders that add exposure and
+    /// leaves the reduce-only ones.
     fn on_shutdown(&mut self, _ctx: &StrategyContext<'_>) -> Vec<Action> {
         Vec::new()
     }

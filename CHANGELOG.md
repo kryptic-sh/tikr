@@ -13,6 +13,9 @@ All notable changes to this project will be documented in this file. Follows
 - `tikr_venue::QuoteIntent` has a new field, `reduce_only`. Every place that
   builds one must set it: `true` for a close or exit, `false` for an order that
   may open a position.
+- `tikr_paper::RunnerConfig` has a new field, `own_orders`, where a live runner
+  keeps the orders that add exposure. The runner cancels nothing as it ends:
+  call `OwnOrders::cancel` once the bot has stopped.
 - `VenueError` has a new variant, `ReduceOnlyRejected`. An exhaustive `match`
   needs an arm for it. Binance error `-2022` now returns it; it was `Rejected`,
   wrongly labelled a duplicate `clientOrderId`.
@@ -58,6 +61,10 @@ All notable changes to this project will be documented in this file. Follows
   rate limit.
 - `tikr_paper::close_at_market`, a `market_close` that clears the way when the
   venue refuses it and reports what it cancelled and the close's id.
+- `tikr_paper::OwnOrders`, which cancels by id what a stopped bot left that adds
+  exposure, within `CANCEL_BUDGET`, and tells what may still be open.
+  `tikr_binance::BinanceClient` and `BinanceKeyMaterial` are now `Clone`, and a
+  clone of the client can cancel what the original placed.
 - `tikr_binance::BinanceClient::min_qty`, the smallest order size of a symbol.
 - `tikr_strategy::Strategy::resting_exit`, the exit for a position, asked for by
   the live runner after it has cancelled its orders. It defaults to `None`.
@@ -113,6 +120,30 @@ All notable changes to this project will be documented in this file. Follows
 
 ### Fixed
 
+- Stopping a live bot now cancels the orders it placed that add exposure, which
+  stayed on the book to fill with no bot running. This holds for `q`, Ctrl-C,
+  SIGTERM (which used to kill `tikr` outright), a bot that ends or panics, one
+  aborted for not stopping in time, and rampage's bots. Reduce-only exits stay,
+  as do orders made by hand. Grid and `wave` quotes are not reduce-only, so
+  those bots keep no order: `tikr` names each position left without an exit, and
+  each order that may still be open. A second signal exits at once, and a
+  terminal that is gone no longer ends the stop part way. See "Stopping the
+  bots" in README.md. A killed process still cancels nothing.
+- `bagboy` now cancels its resting buys when it stops, and counts at start what
+  filled while it was off, which its hard cap did not see. It prices such fills
+  at the last bid it saved, and counts any other gain of the base balance in
+  that time as a fill. A state file from an earlier version holds no balance, so
+  the first start counts nothing.
+- After a sale or a withdrawal of the base asset, `bagboy` did not count its
+  buys until the balance passed its old height, so it could pass its hard cap. A
+  lower balance is now counted from once a second reading bears it out.
+- A MEXC balance figure that could not be read was taken as zero; it is now an
+  error. A cancel of an order that is gone is a success also when MEXC says so
+  with HTTP 400.
+- `bagboy` no longer saves over a state file it cannot read, which gave the next
+  start a fresh budget.
+- MEXC requests had no timeout, so one with no answer hung `bagboy`. They now
+  time out.
 - A live bot's bagger now has one order out at a time, and a full flatten takes
   the resting grid off the book. In maker mode each trigger placed another
   reduce-only order beside the last, and a full flatten left the grid to fill

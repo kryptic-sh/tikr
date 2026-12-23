@@ -27,6 +27,7 @@ use tracing::{debug, info, warn};
 
 use crate::exit_due::ExitDue;
 use crate::held_exit::{HeldExits, Standing, is_close, keep_nearest, reducing_side, rests_against};
+use crate::own_orders::{Dropped, Order, OwnOrders};
 use crate::unknown::{Origin, UnknownOrders};
 
 /// Max consecutive venue rejections per side before switching to single-sided quoting.
@@ -133,6 +134,12 @@ pub(crate) struct LiveDispatch {
     pub(crate) flattening: bool,
     /// Orders whose replace the venue never got, and when each is tried again.
     requote_waits: HashMap<QuoteId, Backoff>,
+    /// Those the runner placed or replaced that add exposure.
+    pub(crate) adding: HashMap<QuoteId, Order>,
+    /// Those of them gone from the mirror, in case they are listed again.
+    pub(crate) dropped: Dropped,
+    /// Where they are told to whoever stops the bot.
+    pub(crate) own: OwnOrders,
 }
 
 impl LiveDispatch {
@@ -152,6 +159,9 @@ impl LiveDispatch {
             exit_due: ExitDue::default(),
             flattening: false,
             requote_waits: HashMap::new(),
+            adding: HashMap::new(),
+            dropped: Dropped::default(),
+            own: OwnOrders::default(),
         }
     }
 
@@ -179,6 +189,11 @@ impl LiveDispatch {
     /// whatever is placed now.
     pub(crate) fn owes_cancel_all(&self) -> bool {
         self.owed.all
+    }
+
+    /// The orders whose cancel is unconfirmed.
+    pub(crate) fn owed_ids(&self) -> &[QuoteId] {
+        &self.owed.ids
     }
 
     /// A whole-symbol cancel failed or could not be sent.
@@ -285,6 +300,7 @@ impl LiveDispatch {
         self.retry_maker_exit(venue, fill_sim, market).await;
         // Last: a lookup only reads, and no close or cancel waits for one.
         self.look_up_unknown(venue, fill_sim, market).await;
+        self.publish_own(fill_sim, market.symbol, market.position);
     }
 
     /// Why no order that adds exposure may go out now, if anything.
@@ -460,6 +476,12 @@ impl LiveDispatch {
             })
             .collect();
         self.sent_since_cancel_all = true;
+        // Whatever becomes of the replace, the order under this id is the
+        // runner's from here on: kept before the bot can be aborted.
+        for (id, intent) in run.iter().filter(|(_, intent)| !intent.reduce_only) {
+            self.adding.insert(*id, intent.into());
+        }
+        self.publish_own(fill_sim, market.symbol, market.position);
         let results = venue.batch_requote(sent).await;
         let mut refused = None;
         for (((id, intent), filled), result) in run.into_iter().zip(filled).zip(results) {
@@ -634,6 +656,8 @@ impl LiveDispatch {
             .map(|intent| clamp_to_position(intent.clone(), market.position))
             .collect();
         self.sent_since_cancel_all = true;
+        let adding = send.iter().filter(|intent| !intent.reduce_only);
+        self.own.sending(adding.map(Order::from).collect());
         let results = venue.batch_quote(sized).await;
         let mut refused_close = false;
         let mut refused = None;
@@ -683,6 +707,9 @@ impl LiveDispatch {
                         {
                             self.exits.maker.clear();
                         }
+                    }
+                    if !intent.reduce_only {
+                        self.adding.insert(id, Order::from(&intent));
                     }
                     fill_sim.enqueue_place_with_id(intent, market.ts, id);
                 }
@@ -735,6 +762,7 @@ impl LiveDispatch {
         if let Some((exit, error)) = refused {
             self.hold_rejected(exit, &error);
         }
+        self.publish_own(fill_sim, market.symbol, market.position);
         if refused_close {
             self.clear_way_and_close(venue, fill_sim, market).await;
         }
@@ -782,7 +810,7 @@ pub(crate) mod tests {
         pub(crate) venue: MockVenue,
         pub(crate) sim: FillSim,
         pub(crate) live: LiveDispatch,
-        symbol: Symbol,
+        pub(crate) symbol: Symbol,
         book: Snapshot,
         pub(crate) position: Decimal,
         min_notional: Decimal,

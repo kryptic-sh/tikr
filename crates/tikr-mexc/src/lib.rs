@@ -17,10 +17,24 @@ pub mod sign;
 pub mod spot;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use reqwest::Client as HttpClient;
 use tikr_core::QuoteId;
 use tikr_venue::VenueError;
+
+/// Connect and request timeout of every call. reqwest has none by default, and
+/// one stalled request would hold up whoever waits for it, a stop's cancels
+/// included.
+const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn new_http_client() -> HttpClient {
+    HttpClient::builder()
+        .connect_timeout(HTTP_TIMEOUT)
+        .timeout(HTTP_TIMEOUT)
+        .build()
+        .expect("reqwest client build")
+}
 
 /// Holds the credentials + reqwest client shared across REST calls.
 #[derive(Clone)]
@@ -42,7 +56,7 @@ impl MexcClient {
         let mainnet_writes_enabled =
             std::env::var("TIKR_MEXC_ENABLE_MAINNET").as_deref() == Ok("1");
         Self {
-            http: HttpClient::new(),
+            http: new_http_client(),
             base_url: "https://api.mexc.com".to_string(),
             api_key: Arc::new(api_key),
             api_secret: Arc::new(api_secret),
@@ -58,7 +72,7 @@ impl MexcClient {
         mainnet_writes_enabled: bool,
     ) -> Self {
         Self {
-            http: HttpClient::new(),
+            http: new_http_client(),
             base_url: "https://api.mexc.com".to_string(),
             api_key: Arc::new(api_key),
             api_secret: Arc::new(api_secret),

@@ -237,6 +237,10 @@ pub fn run(
 
     let res: Result<()> = (|| {
         loop {
+            // A signal asked for the shutdown.
+            if *global_shutdown.borrow() {
+                break;
+            }
             // Compute remaining budget before the next forced redraw.
             let elapsed = last_draw.elapsed();
             let wait = frame.saturating_sub(elapsed);

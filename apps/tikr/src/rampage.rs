@@ -35,12 +35,16 @@ use crate::config::{
     TideParams, WaveParams,
 };
 use crate::state::{BotStatus, BotView, SharedBotState};
-use crate::supervisor::{SupervisorCtx, reset_symbol_state, spawn_supervisor};
+use crate::supervisor::{STOP_BUDGET, SupervisorCtx, reset_symbol_state, spawn_supervisor};
 use crate::venue;
 
 /// Recheck cycles a rotated-out (off) bot lingers in the dashboard before its
 /// tab is removed. If it rotates back in before this, the counter resets.
 const RETIRE_AFTER_CYCLES: u32 = 5;
+
+/// How long a bot's supervisor gets before it is aborted: it must finish
+/// cancelling the bot's orders first, and aborted it would leave the bot running.
+const STOP_WAIT: Duration = STOP_BUDGET.saturating_add(Duration::from_secs(1));
 
 /// Account/env context shared by all spawned supervisors under the rampage
 /// manager.
@@ -63,6 +67,9 @@ pub struct RampageAccountCtx {
     pub take_profit_pct: Decimal,
     pub bagger: tikr_paper::bagger::BaggerConfig,
     pub bnb_price_rx: watch::Receiver<Decimal>,
+    /// The global shutdown, which every bot follows at once: the manager may be
+    /// busy when it is asked for.
+    pub stop_rx: watch::Receiver<bool>,
 }
 
 struct ActiveBot {
@@ -190,15 +197,12 @@ pub fn spawn_rampage_manager(
                 _ = tick.tick() => {}
                 _ = global_shutdown.changed() => {
                     if *global_shutdown.borrow() {
-                        // Stop the bots but leave their resting orders AND open
-                        // positions UNTOUCHED on shutdown — no cancel, no
-                        // flatten. Positions persist across restarts; the next
-                        // start cancels the orphan orders (clear_on_start=false)
-                        // and resumes managing the inherited position.
-                        info!("rampage: global shutdown — stopping bots (orders + positions left intact)");
-                        // Stop ALL bots concurrently so manager teardown is near
-                        // instant — sequential awaits would sum each bot's stop
-                        // latency. Nothing is cancelled/flattened here.
+                        // Each bot's supervisor cancels the orders that add
+                        // exposure; positions and reduce-only exits stay, and
+                        // the next start resumes managing them.
+                        info!("rampage: global shutdown — stopping bots (positions left open)");
+                        // Stop ALL bots concurrently so that their stop times
+                        // do not add up. Nothing is flattened here.
                         let stops = active.drain().map(|(_, bot)| stop_bot(bot));
                         futures::future::join_all(stops).await;
                         return;
@@ -540,6 +544,8 @@ pub fn spawn_rampage_manager(
                         active.insert(symbol.clone(), bot);
                         continue;
                     }
+                    // The flatten cancelled every order of the symbol.
+                    shared_state.forget_orders(&symbol);
                     shared_state.set_status(&symbol, BotStatus::Rotated);
                     // PERMANENTLY bank this bot's P&L into the session retired
                     // totals now (not at prune) and delete its snapshot so a
@@ -728,11 +734,8 @@ fn total_wallet_balance(shared_state: &SharedBotState) -> Decimal {
 async fn stop_bot(bot: ActiveBot) {
     let _ = bot.shutdown_tx.send(true);
     let mut handle = bot.handle;
-    if tokio::time::timeout(Duration::from_secs(5), &mut handle)
-        .await
-        .is_err()
-    {
-        warn!("rampage: bot did not stop in 5s — aborting before cancel/flatten");
+    if tokio::time::timeout(STOP_WAIT, &mut handle).await.is_err() {
+        warn!("rampage: bot did not stop in time — aborting before cancel/flatten");
         handle.abort();
         let _ = handle.await;
     }
@@ -863,6 +866,23 @@ fn bot_with_strategy(symbol: &str, strategy: &str) -> BotConfig {
     }
 }
 
+/// A bot's own shutdown channel, for rotation, which the global shutdown also
+/// flips at once.
+fn follow(global: &watch::Receiver<bool>) -> (watch::Sender<bool>, watch::Receiver<bool>) {
+    let (tx, rx) = watch::channel(*global.borrow());
+    let forward = tx.clone();
+    let mut global = global.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            () = async { let _ = global.wait_for(|stop| *stop).await; } => {
+                let _ = forward.send(true);
+            }
+            () = forward.closed() => {}
+        }
+    });
+    (tx, rx)
+}
+
 fn spawn_one_bot(
     symbol: &str,
     account: &RampageAccountCtx,
@@ -870,7 +890,7 @@ fn spawn_one_bot(
     cfg: &RampageConfig,
     template: Option<&BotConfig>,
 ) -> ActiveBot {
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (shutdown_tx, shutdown_rx) = follow(&account.stop_rx);
     let (bot_cfg, strategy_name): (BotConfig, String) = match &cfg.strategy {
         RampageStrategy::Wave {
             levels,
@@ -1119,5 +1139,39 @@ fn spawn_one_bot(
     ActiveBot {
         shutdown_tx,
         handle,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bot_gets_time_to_cancel_before_its_supervisor_is_aborted() {
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let done = Arc::new(AtomicBool::new(false));
+        let finished = done.clone();
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(STOP_BUDGET).await;
+            finished.store(true, Ordering::Relaxed);
+        });
+        stop_bot(ActiveBot {
+            shutdown_tx,
+            handle,
+        })
+        .await;
+        assert!(done.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bot_follows_the_global_shutdown_without_the_manager() {
+        let (global_tx, global_rx) = watch::channel(false);
+        let (_tx, mut rx) = follow(&global_rx);
+        assert!(!*rx.borrow());
+        global_tx.send(true).unwrap();
+        let told = tokio::time::timeout(Duration::from_secs(1), rx.wait_for(|stop| *stop)).await;
+        assert!(told.is_ok());
     }
 }

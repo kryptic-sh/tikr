@@ -1,12 +1,12 @@
 //! Dashboard-side aggregate state shared between the supervisors and
 //! the TUI render loop.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, RwLock};
 
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use tikr_paper::{BotHandle, LiveSnapshot, PaperReport};
+use tikr_paper::{BotHandle, LiveSnapshot, OwnOrders, PaperReport};
 use tokio::sync::watch;
 
 /// Account balance read directly from Binance REST.
@@ -248,6 +248,10 @@ pub struct SharedBotState {
     /// component holds off until it clears — instead of each independently
     /// retrying and keeping the ban alive. `0` = clear.
     rate_limited_until_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// The orders of each bot that a stop has to cancel, by symbol.
+    own_orders: Arc<Mutex<BTreeMap<String, OwnOrders>>>,
+    /// What may be left open by a bot that keeps no [`OwnOrders`].
+    open_notes: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
 }
 
 /// Current unix time in milliseconds.
@@ -281,7 +285,52 @@ impl SharedBotState {
             state_dir: Arc::new(RwLock::new(None)),
             price_decimals: Arc::new(RwLock::new(HashMap::new())),
             rate_limited_until_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            own_orders: Arc::default(),
+            open_notes: Arc::default(),
         }
+    }
+
+    /// Keep the orders of the bot now running `symbol`.
+    pub fn watch_orders(&self, symbol: &str, own: OwnOrders) {
+        if let Ok(mut orders) = self.own_orders.lock() {
+            orders.insert(symbol.to_string(), own);
+        }
+    }
+
+    /// Nothing of `symbol`'s bot is left to tell of.
+    pub fn forget_orders(&self, symbol: &str) {
+        if let Ok(mut orders) = self.own_orders.lock() {
+            orders.remove(symbol);
+        }
+    }
+
+    /// What may be left open on `symbol`; nothing clears it.
+    pub fn note_open(&self, symbol: &str, lines: Vec<String>) {
+        if let Ok(mut notes) = self.open_notes.lock() {
+            if lines.is_empty() {
+                notes.remove(symbol);
+            } else {
+                notes.insert(symbol.to_string(), lines);
+            }
+        }
+    }
+
+    /// Every order that may still be open, and every position left without an
+    /// exit, one line each.
+    pub fn left_open(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Ok(orders) = self.own_orders.lock() {
+            for (symbol, own) in orders.iter() {
+                let left = own.left_open().into_iter().chain(own.unprotected());
+                lines.extend(left.map(|line| format!("{symbol}: {line}")));
+            }
+        }
+        if let Ok(notes) = self.open_notes.lock() {
+            for (symbol, left) in notes.iter() {
+                lines.extend(left.iter().map(|line| format!("{symbol}: {line}")));
+            }
+        }
+        lines
     }
 
     /// Push the account-wide rate-limit gate forward by `retry_after_ms` from
@@ -503,6 +552,7 @@ impl SharedBotState {
     /// Then deletes its per-symbol snapshot so the same realized P&L can't be
     /// resumed (and double-counted) if the symbol later rotates back in.
     pub fn remove(&self, symbol: &str) {
+        self.forget_orders(symbol);
         if let Ok(mut g) = self.inner.lock()
             && let Some(view) = g.remove(symbol)
             && !view.banked // already banked at rotate-out → don't double-fold

@@ -5,9 +5,10 @@ F13 now (2026-12-23). F0 and F1 are in progress on `fix/live-orders`, F3 on
 `fix/unknown-outcome`, F4 on `fix/rejected-exit`, F2 on `fix/sweep-exit`, F5 on
 `fix/replace-path`, F6 on `fix/order-mirror`, F14 on `fix/amend-quantity`, F7 on
 `fix/cancel-all-exit`, F15 on `fix/runner-order-fills`, F8 on
-`fix/bagger-orders`; nothing else is done. The rules are in
-[AGENTS.md](../../AGENTS.md): "File size", "Finding a seam", "Splitting is a
-move", "Rust" and "Naming". All figures were measured at `0dc8a03`.
+`fix/bagger-orders`, F9 on `fix/shutdown-orders`; nothing else is done. The
+rules are in [AGENTS.md](../../AGENTS.md): "File size", "Finding a seam",
+"Splitting is a move", "Rust" and "Naming". All figures were measured at
+`0dc8a03`.
 
 This code places live orders, so the order of work is fixed:
 
@@ -230,8 +231,8 @@ on a planted change before it counts.
 ## Fixes first
 
 This is the gate before slice 1. The numbers rank the risk, worst first;
-[the backlog](../backlog.md) describes each bug. Build order: F0, F1, then F9 to
-F12; F13 at any time.
+[the backlog](../backlog.md) describes each bug. Build order: F0, F1, then F10
+to F12; F13 at any time.
 
 **F0. Test seams.** No behaviour change; the existing tests pass unchanged.
 
@@ -287,23 +288,6 @@ F12; F13 at any time.
   exposure follows. A dust close goes out with its side locked. With a resting
   exit, a failed cancel and a -2022 reply, the log shows the cancel and then the
   stop, in that order. A flat position sends nothing more.
-
-**F9. Orders stay on the book after shutdown.**
-
-- Trigger: every stop.
-- Cost: orders that add exposure fill while no bot runs. `bagboy` leaves its
-  buys resting and does not count fills made while it was off, so it can pass
-  its hard cap.
-- Fix (D8): cancel the orders that add exposure and keep reduce-only exits.
-  Plain grid quotes carry no flag, so a stopped grid or `wave` position keeps no
-  orders at all. The supervisor cancels after the bot has stopped, since it
-  aborts a bot after 5 s; rampage the same. `bagboy` cancels its resting buys,
-  and counts at start the fills made while it was off. Its existing state files
-  hold no last balance, so the first start must not count the whole balance as
-  fills. README.md says what stays.
-- Test: C: a shutdown cancels only the adding orders, also for an aborted bot. A
-  `bagboy` restart counts a fill made in between; a start from an old state file
-  counts none.
 
 **F10. Writes skip the mainnet gate, and two gate tests cannot fail.**
 
@@ -517,7 +501,7 @@ can go before or after slice 7. F0 and F1 are in progress on `fix/live-orders`,
 F3 on `fix/unknown-outcome`, F4 on `fix/rejected-exit`, F2 on `fix/sweep-exit`,
 F5 on `fix/replace-path`, F6 on `fix/order-mirror`, F14 on `fix/amend-quantity`,
 F7 on `fix/cancel-all-exit`, F15 on `fix/runner-order-fills`, F8 on
-`fix/bagger-orders`.
+`fix/bagger-orders`, F9 on `fix/shutdown-orders`.
 
 ## Left alone
 
@@ -562,5 +546,4 @@ F7 on `fix/cancel-all-exit`, F15 on `fix/runner-order-fills`, F8 on
 - **D8. Resting orders on shutdown.** Settled for the fix, the owner may change
   it: cancel the orders that add exposure and keep reduce-only exits. Plain grid
   quotes carry no flag, so a stopped grid or `wave` position then keeps no
-  orders at all. Or cancel all, as README.md promises today; or leave all, as
-  rampage says it does on purpose, and correct README.md.
+  orders at all. Or cancel all, or leave all.

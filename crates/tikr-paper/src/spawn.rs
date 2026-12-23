@@ -565,5 +565,6 @@ pub fn live_runner_config(state_dir: PathBuf) -> RunnerConfig {
         inventory_boost: None,
         bagger: crate::bagger::BaggerConfig::default(),
         spot_seed: None,
+        own_orders: Default::default(),
     }
 }
