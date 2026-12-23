@@ -2110,6 +2110,11 @@ where
                         trade_id = tid,
                         "WS fill already applied via REST reconciliation; skipping duplicate"
                     );
+                    // Only the stream says an order is done: the REST trade
+                    // shrank it and left it in the mirror.
+                    if fill.is_full {
+                        fill_sim.drop_filled(fill.quote_id);
+                    }
                     continue;
                 }
                 let fill_clone = fill.clone();
@@ -2177,10 +2182,14 @@ where
                         *guard = Some(report);
                     }
                 }
-                // Partial fill: order is still resting on the book, do not
-                // drop from FillSim and do not notify the strategy — the
-                // strategy should keep waiting for the remaining size.
+                // Partial fill: order is still resting on the book, shrink it
+                // in FillSim and do not notify the strategy — the strategy
+                // should keep waiting for the remaining size.
                 if !fill_is_full {
+                    // Only a fill with a trade id is known to be applied once.
+                    if fill_clone.trade_id.is_some() {
+                        fill_sim.fill_resting(fill_clone.quote_id, fill_clone.size);
+                    }
                 publish_live(
                     &config.live_tap,
                     &tracker,
@@ -2428,9 +2437,6 @@ where
                     // Detect a TP fill against the UNFILTERED quote list — the
                     // strategy-facing `quotes` excludes manager orders, so it
                     // would always look "gone" and false-detect a fill.
-                    // `is_tracked` also sees the pending (in-flight) queue —
-                    // an enqueued place not yet promoted must not read as a
-                    // fill on a quiet symbol.
                     if let Some(id) = tp_quote_id
                         && !fill_sim.is_tracked(id)
                     {
@@ -2609,6 +2615,9 @@ where
                                 None => continue,
                                 Some(_) => {}
                             }
+                            // `is_full` of a REST trade does not say whether
+                            // the order is done: the listing below does.
+                            fill_sim.fill_resting(fill.quote_id, fill.size);
                             apply_fill(
                                 fill,
                                 &mut tracker,
@@ -2694,6 +2703,7 @@ where
                 // Drop any FillSim ghosts (silent cancel / expiry / lost WS
                 // events). One REST call every 30 s per bot — cheap relative
                 // to event rate.
+                let asked = Instant::now();
                 match venue.open_orders(&symbol).await {
                     Ok(orders) => {
                         let venue_open = orders.len();
@@ -2738,7 +2748,7 @@ where
                         let (removed, added) = if swept {
                             (0, 0)
                         } else {
-                            fill_sim.reconcile_quotes_for(&symbol, &orders)
+                            fill_sim.reconcile_quotes_for(&symbol, &orders, asked)
                         };
                         if removed > 0 || added > 0 {
                             warn!(
@@ -3954,6 +3964,8 @@ pub(crate) mod tests {
         pub(crate) status: Arc<Mutex<OrderState>>,
         /// How often `fills_since` was asked: once per reconciliation.
         reconciles: Arc<Mutex<u32>>,
+        /// What `fills_since` answers with.
+        trades: Arc<Mutex<Vec<Fill>>>,
     }
 
     impl MockVenue {
@@ -3971,6 +3983,7 @@ pub(crate) mod tests {
                 resting: Arc::new(Mutex::new(Vec::new())),
                 status: Arc::new(Mutex::new(OrderState::Absent)),
                 reconciles: Arc::new(Mutex::new(0)),
+                trades: Arc::default(),
             }
         }
         fn infinite_heartbeats() -> Self {
@@ -4107,7 +4120,7 @@ pub(crate) mod tests {
         }
         async fn fills_since(&self, _: &Symbol, _: u64) -> Result<Vec<Fill>, VenueError> {
             *self.reconciles.lock().unwrap() += 1;
-            Ok(Vec::new())
+            Ok(self.trades.lock().unwrap().clone())
         }
     }
 
@@ -5640,6 +5653,191 @@ pub(crate) mod tests {
             // Long before the next regular one.
             assert_eq!(*reconciles.lock().unwrap(), 1, "{position}");
         }
+    }
+
+    /// The orders a strategy was last shown, each as id and size.
+    type Shown = Arc<Mutex<Vec<(QuoteId, Decimal)>>>;
+
+    /// Bids once, and keeps what it sees resting on each book update.
+    struct Watcher {
+        bid: bool,
+        shown: Shown,
+    }
+
+    impl Strategy for Watcher {
+        type Config = ();
+
+        fn new((): ()) -> Self {
+            Self {
+                bid: false,
+                shown: Shown::default(),
+            }
+        }
+
+        fn name(&self) -> &str {
+            "watcher"
+        }
+
+        fn on_event(
+            &mut self,
+            ctx: &StrategyContext<'_>,
+            event: &MarketEvent,
+        ) -> Vec<tikr_strategy::Action> {
+            if !matches!(event, MarketEvent::BookUpdate { .. }) {
+                return Vec::new();
+            }
+            *self.shown.lock().unwrap() = ctx
+                .open_quotes
+                .iter()
+                .map(|(id, quote)| (*id, quote.size.0))
+                .collect();
+            if std::mem::replace(&mut self.bid, true) {
+                return Vec::new();
+            }
+            vec![tikr_strategy::Action::Quote(QuoteIntent {
+                symbol: ctx.symbol.clone(),
+                side: Side::Bid,
+                price: Price(Decimal::from(100)),
+                size: Size(Decimal::ONE),
+                tif: tikr_core::TimeInForce::PostOnly,
+                kind: tikr_core::QuoteKind::Point,
+                reduce_only: false,
+            })]
+        }
+    }
+
+    /// A venue with a book update each second, for `seconds`.
+    fn ticking_venue(seconds: u64) -> MockVenue {
+        let mut venue = quiet_venue((1..=seconds).map(|n| book_event(n * 1_000)).collect());
+        venue.gap = Duration::from_secs(1);
+        venue
+    }
+
+    /// A partial fill of three tenths of the bid `id`.
+    fn part_fill(id: QuoteId, trade_id: Option<u64>) -> Fill {
+        Fill {
+            quote_id: id,
+            price: Price(Decimal::from(100)),
+            size: Size(Decimal::new(3, 1)),
+            fee_asset: Asset::new("USDC"),
+            fee_amount: Decimal::ZERO,
+            fee_quote: Notional(Decimal::ZERO),
+            side: Side::Bid,
+            // The reconciliation forgets the ids of older trades.
+            ts: Timestamp(wall_clock_ns()),
+            is_full: false,
+            trade_id,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_partial_fill_shrinks_the_mirrored_order_once() {
+        let temp = TempDir::new().unwrap();
+        let shown = Shown::default();
+        let (fill_tx, fill_rx) = mpsc::unbounded_channel::<Fill>();
+        let (tx, rx) = watch::channel(false);
+        let run = run_with_resume(
+            ticking_venue(3),
+            Watcher {
+                bid: false,
+                shown: shown.clone(),
+            },
+            fill_sim(),
+            make_symbol(),
+            rx,
+            test_config(temp.path().into()),
+            None,
+            None,
+            None,
+            Some(fill_rx),
+            None,
+        );
+        let fills = async {
+            tokio::time::sleep(Duration::from_millis(2_500)).await;
+            let id = shown.lock().unwrap()[0].0;
+            // One fill twice, and one that cannot be told from a repeat.
+            for trade_id in [Some(7), Some(7), None] {
+                fill_tx.send(part_fill(id, trade_id)).unwrap();
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            tx.send(true).unwrap();
+        };
+        tokio::join!(run, fills);
+        let sizes: Vec<Decimal> = shown
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, size)| *size)
+            .collect();
+        assert_eq!(sizes, [Decimal::new(7, 1)]);
+    }
+
+    /// What the strategy sees resting after the fill `change` makes of a partial
+    /// one is replayed from the venue's trades, then delivered by the stream.
+    async fn replayed_then_streamed(change: fn(&mut Fill)) -> Vec<Decimal> {
+        let temp = TempDir::new().unwrap();
+        let shown = Shown::default();
+        let venue = ticking_venue(33);
+        let (trades, errors) = (venue.trades.clone(), venue.errors.clone());
+        let (fill_tx, fill_rx) = mpsc::unbounded_channel::<Fill>();
+        let (tx, rx) = watch::channel(false);
+        let run = run_with_resume(
+            venue,
+            Watcher {
+                bid: false,
+                shown: shown.clone(),
+            },
+            fill_sim(),
+            make_symbol(),
+            rx,
+            test_config(temp.path().into()),
+            None,
+            None,
+            None,
+            Some(fill_rx),
+            None,
+        );
+        let fills = async {
+            tokio::time::sleep(Duration::from_millis(5_500)).await;
+            let mut fill = part_fill(shown.lock().unwrap()[0].0, Some(7));
+            change(&mut fill);
+            trades.lock().unwrap().push(fill.clone());
+            // The listing at 30 s fails, so only the trade tells of the fill.
+            errors
+                .lock()
+                .unwrap()
+                .entry(Op::OpenOrders)
+                .or_default()
+                .push_back(VenueError::Network(std::io::Error::other("down")));
+            // The stream delivers it late.
+            tokio::time::sleep(Duration::from_secs(26)).await;
+            fill_tx.send(fill).unwrap();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            tx.send(true).unwrap();
+        };
+        tokio::join!(run, fills);
+        shown
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, size)| *size)
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fill_the_stream_missed_shrinks_the_mirrored_order_once() {
+        let sizes = replayed_then_streamed(|_| {}).await;
+        assert_eq!(sizes, [Decimal::new(7, 1)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_fill_the_stream_repeats_late_removes_the_order() {
+        let sizes = replayed_then_streamed(|fill| {
+            fill.size = Size(Decimal::ONE);
+            fill.is_full = true;
+        })
+        .await;
+        assert!(sizes.is_empty(), "still resting: {sizes:?}");
     }
 
     pub(crate) fn book_event(ts: u64) -> MarketEvent {

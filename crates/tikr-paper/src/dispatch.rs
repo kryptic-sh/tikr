@@ -446,8 +446,8 @@ impl LiveDispatch {
                     {
                         self.exits.maker.clear();
                     }
-                    // FillSim's delayed replace path.
-                    fill_sim.on_action(Action::Requote { id, intent }, market.ts);
+                    // The venue keeps the id for the replacement.
+                    fill_sim.enqueue_place_with_id(intent, market.ts, id);
                 }
                 Err(e) => {
                     warn!(error = ?e, "live: venue.requote failed");
@@ -902,8 +902,7 @@ pub(crate) mod tests {
             id
         }
 
-        /// A book update reaches the mirror, which takes in the orders sent to
-        /// it, as it does live.
+        /// A book update reaches the mirror, as it does live.
         pub(crate) fn update_mirror(&mut self) {
             let event = MarketEvent::BookUpdate {
                 snapshot: self.book.clone(),
@@ -1490,6 +1489,22 @@ pub(crate) mod tests {
         assert!(bench.after(4).await.is_empty());
         let after = bench.after(1).await;
         assert_eq!(after[..2], ["cancel", "exit Ask 1@100 IOC"], "{after:?}");
+    }
+
+    #[tokio::test]
+    async fn a_replaced_order_is_mirrored_once_at_its_new_price() {
+        let mut bench = Bench::long();
+        let bid = bench.rest(bench.intent(Side::Bid, 99, TimeInForce::PostOnly, false));
+        bench.update_mirror();
+        let intent = bench.intent(Side::Bid, 98, TimeInForce::PostOnly, false);
+        bench.run(vec![Action::Requote { id: bid, intent }]).await;
+        let mirror: Vec<(QuoteId, Decimal)> = bench
+            .sim
+            .live_quotes_for(&bench.symbol)
+            .iter()
+            .map(|(id, quote)| (*id, quote.price.0))
+            .collect();
+        assert_eq!(mirror, [(bid, Decimal::from(98))]);
     }
 
     #[tokio::test(start_paused = true)]

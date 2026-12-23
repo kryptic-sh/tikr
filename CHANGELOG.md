@@ -31,11 +31,16 @@ All notable changes to this project will be documented in this file. Follows
 - `Venue::requote` returns no id, so an implementor must keep `id` naming any
   order it places for it, and must place nothing for an order it finds gone and
   answer `VenueError::UnknownQuote`: the live runner then forgets the order and
-  reads the position. The Binance futures adapter does both; the Binance spot
-  and Hyperliquid ones do not yet tell a gone order apart.
+  reads the position. The Binance and Hyperliquid adapters do both.
+- `FillSim::reconcile_quotes_for` takes when the listing was asked for, a
+  `tokio::time::Instant`: an order of a live mirror that no listing has had is
+  not dropped if the venue accepted it too late to be in that one.
 
 ### Added
 
+- `FillSim::fill_resting` takes a partial fill off an order of a live mirror,
+  and `FillSim::drop_filled` drops one those fills were for once the venue says
+  it is done.
 - `tikr_venue::BatchLimit`, which an adapter's own batch methods use to end at a
   rate limit.
 - `tikr_paper::close_at_market`, a `market_close` that clears the way when the
@@ -50,6 +55,16 @@ All notable changes to this project will be documented in this file. Follows
 
 ### Changed
 
+- A `FillSim` in live-mirror mode applies none of its gates:
+  `enqueue_place_with_id` puts a resting order in the mirror at once, in the
+  stead of any with the same id, and `reconcile_quotes_for` also takes the
+  listed size, and a price that changed between two listings. Paper and backtest
+  runs are unchanged.
+- `spread-scalp` sizes the exit it rests in a book too tight to quote to one
+  chunk capped at the position, as its other exits are. Default `spread-scalp`
+  paper and backtest runs change, `close_side_always_quotes` being on by default
+  in `apps/tikr` and `compare`: that exit could fill past the position. A live
+  bot already sent no more than the position.
 - Hyperliquid reconciliation now filters account fills by symbol, keeps
   individual fills partial until open-order reconciliation confirms completion,
   aborts requotes on ambiguous cancellation failures, and closes positions with
@@ -77,6 +92,20 @@ All notable changes to this project will be documented in this file. Follows
 
 ### Fixed
 
+- A live bot's record of its resting orders now agrees with the venue better, so
+  it is less likely to quote beside an order it holds, or to count one that is
+  smaller or gone. The record applied the paper run's checks to orders the venue
+  had already accepted, and left out one that would cross the last book seen, or
+  one past Binance's order limit. A partial fill did not shrink an order, and
+  the 30 s reconciliation compared ids only. Now an accepted order or replace is
+  recorded at once, a partial fill takes its size off, and the reconciliation
+  takes the venue's size and a changed price, without dropping an order accepted
+  too recently to be listed. On Hyperliquid and Binance spot, a replace that
+  finds its order gone, which usually means filled, now places nothing, as on
+  Binance futures. A strategy that compares sizes now sees a partly filled order
+  as smaller, as in paper runs: `spread-scalp` cancels the rest and places its
+  full size again, so more can fill than before; `flat-mm` and `keel` amend it.
+  Nothing needs setting; keeping the record changes no paper or backtest run.
 - A rate limit now stops a live bot's orders and cancels instead of drawing
   more, which could lengthen a ban; its position and order reads still go out.
   The Binance adapter sends no further chunk of a batch after a limited request

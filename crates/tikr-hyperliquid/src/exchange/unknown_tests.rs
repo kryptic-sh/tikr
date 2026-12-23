@@ -209,6 +209,46 @@ async fn a_venue_that_was_never_reached_got_nothing() {
     assert!(matches!(result, Err(VenueError::Network(_))), "{result:?}");
 }
 
+fn venue(url: String) -> Hyperliquid {
+    let mut venue = Hyperliquid::with_config(HyperliquidConfig::default());
+    venue.exchange = Some(client(url));
+    venue
+}
+
+fn bid() -> QuoteIntent {
+    QuoteIntent {
+        symbol: Symbol {
+            base: Asset::new("BTC"),
+            quote: Asset::new("USDC"),
+            venue: VenueId::new("hyperliquid"),
+            kind: MarketKind::Perp,
+        },
+        side: Side::Bid,
+        price: Price(Decimal::from(100)),
+        size: Size(Decimal::ONE),
+        tif: TimeInForce::PostOnly,
+        kind: QuoteKind::Point,
+        reduce_only: false,
+    }
+}
+
+#[tokio::test]
+async fn a_replace_that_finds_the_order_gone_places_nothing() {
+    let placed = r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":9}}]}}}"#;
+    for gone in [
+        r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":[{"error":"Order was never placed, already canceled, or filled."}]}}}"#,
+        r#"{"status":"err","response":"already filled"}"#,
+    ] {
+        let (url, seen) = in_turn(vec![gone, placed]).await;
+        let result = venue(url).requote(quote_id_from_oid(7), bid()).await;
+        assert!(
+            matches!(result, Err(VenueError::UnknownQuote)),
+            "{gone}: {result:?}"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1, "{gone}");
+    }
+}
+
 /// `requote` returns no id: later replaces and the cancel come with the first
 /// one, and must reach the order placed last.
 #[tokio::test]
@@ -227,25 +267,10 @@ async fn a_replaced_order_is_cancelled_by_the_id_it_had() {
         cancelled,
     ])
     .await;
-    let mut venue = Hyperliquid::with_config(HyperliquidConfig::default());
-    venue.exchange = Some(client(url));
+    let venue = venue(url);
     let id = quote_id_from_oid(7);
-    let intent = QuoteIntent {
-        symbol: Symbol {
-            base: Asset::new("BTC"),
-            quote: Asset::new("USDC"),
-            venue: VenueId::new("hyperliquid"),
-            kind: MarketKind::Perp,
-        },
-        side: Side::Bid,
-        price: Price(Decimal::from(100)),
-        size: Size(Decimal::ONE),
-        tif: TimeInForce::PostOnly,
-        kind: QuoteKind::Point,
-        reduce_only: false,
-    };
-    venue.requote(id, intent.clone()).await.unwrap();
-    venue.requote(id, intent).await.unwrap();
+    venue.requote(id, bid()).await.unwrap();
+    venue.requote(id, bid()).await.unwrap();
     venue.cancel(id).await.unwrap();
 
     let seen = seen.lock().unwrap();

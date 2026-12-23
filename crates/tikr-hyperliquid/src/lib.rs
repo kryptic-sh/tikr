@@ -316,13 +316,12 @@ impl Venue for Hyperliquid {
         Ok(quote_id_from_oid(oid))
     }
 
-    /// Cancel the old quote, then place a new one, also when the old one is
-    /// gone, which [`ExchangeClient::cancel_order`] does not tell.
+    /// Cancel the old quote, then place a new one.
     ///
-    /// Cancel errors propagate: only proceed on a successful or idempotent
-    /// unknown-order cancellation (the [`ExchangeClient`] already maps those
-    /// to `Ok`). Ambiguous failures retain the old local order state for
-    /// reconciliation.
+    /// Cancel errors propagate: nothing is placed unless the venue says it
+    /// cancelled the old order. One it no longer has, which usually means
+    /// filled, is [`VenueError::UnknownQuote`]. Ambiguous failures retain the
+    /// old local order state for reconciliation.
     async fn requote(&self, id: QuoteId, intent: QuoteIntent) -> Result<(), VenueError> {
         // Before the cancel: an order that cannot be placed must not cost the
         // one it replaces.
@@ -332,7 +331,13 @@ impl Venue for Hyperliquid {
 
         // Cancel old.  Errors propagate — ambiguous cancel failures must not
         // silently create a duplicate resting order.
-        exchange.cancel_order(coin, self.current_oid(id)).await?;
+        let cancelled = exchange
+            .cancel_resting_order(coin, self.current_oid(id))
+            .await;
+        if matches!(cancelled, Err(VenueError::UnknownQuote)) {
+            self.replaced().remove(&oid_from_quote_id(id));
+        }
+        cancelled?;
 
         // Place new.
         let is_buy = intent.side == tikr_core::Side::Bid;

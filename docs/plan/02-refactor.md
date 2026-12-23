@@ -3,9 +3,9 @@
 Status: **in progress**. The owner asked for the plan and approved fixing F1 to
 F13 now (2026-12-23). F0 and F1 are in progress on `fix/live-orders`, F3 on
 `fix/unknown-outcome`, F4 on `fix/rejected-exit`, F2 on `fix/sweep-exit`, F5 on
-`fix/replace-path`; nothing else is done. The rules are in
-[AGENTS.md](../../AGENTS.md): "File size", "Finding a seam", "Splitting is a
-move", "Rust" and "Naming". All figures were measured at `0dc8a03`.
+`fix/replace-path`, F6 on `fix/order-mirror`; nothing else is done. The rules
+are in [AGENTS.md](../../AGENTS.md): "File size", "Finding a seam", "Splitting
+is a move", "Rust" and "Naming". All figures were measured at `0dc8a03`.
 
 This code places live orders, so the order of work is fixed:
 
@@ -228,8 +228,8 @@ on a planted change before it counts.
 ## Fixes first
 
 This is the gate before slice 1. The numbers rank the risk, worst first;
-[the backlog](../backlog.md) describes each bug. Build order: F0, F1, F6, then
-F7 to F12; F13 at any time.
+[the backlog](../backlog.md) describes each bug. Build order: F0, F1, then F14,
+which was added after the ranking, then F7 to F12; F13 at any time.
 
 **F0. Test seams.** No behaviour change; the existing tests pass unchanged.
 
@@ -285,23 +285,6 @@ F7 to F12; F13 at any time.
   exposure follows. A dust close goes out with its side locked. With a resting
   exit, a failed cancel and a -2022 reply, the log shows the cancel and then the
   stop, in that order. A flat position sends nothing more.
-
-**F6. The order mirror disagrees with the venue.**
-
-- Trigger: an accepted order that a paper gate refuses, a refused or successful
-  replace, a partial fill.
-- Cost: duplicate orders, and a wrong exposure figure for the inventory cap.
-- Fix: live mode skips every gate. Mirror only on `Ok`. Reconcile price and
-  size, not ids only. A partial fill shrinks the entry by the order's cumulative
-  filled size.
-- Also here, for Hyperliquid and Binance spot (`apps/tikr` runs neither): a
-  replace that finds the order gone returns `UnknownQuote` and places nothing
-  (D7), as the Binance futures amend does. Their cancel answers `Ok` for an
-  order that is gone, so a fresh one is placed, though gone usually means
-  filled. The old id then names it, so a late fill of the old order drops the
-  mirror entry of the new one.
-- Test: `FillSim` tests, and C with partial and duplicate fills. R with scripted
-  unknown-order replies, over REST and WebSocket. T unchanged for paper mode.
 
 **F7. A cancel-all also cancels the take-profit.**
 
@@ -387,6 +370,19 @@ F7 to F12; F13 at any time.
   starts again.
 - Fix: exit for `--check` before the wipe.
 - Test: the session directory survives.
+
+**F14. A Binance futures amend takes the total size, not the size left.**
+
+- Trigger: a requote of a partly filled order. The adapter sends the intent's
+  size as `quantity`, which counts from the start of the order, filled part
+  included.
+- Cost: an exit rests smaller than meant, and part of the position has none.
+- Known: a `quantity` not above `executedQty` cancels a partly filled order, per
+  Binance's own Python connector. What rests after a larger one (`quantity` less
+  `executedQty`) is inferred from that, not tested.
+- Fix: not designed. Adding the filled size in the adapter covers it, and offers
+  more than meant if that figure is stale.
+- Test: R for an amend of a partly filled order, over REST, WebSocket and batch.
 
 ## Slices, in build order
 
@@ -557,7 +553,7 @@ no open pull requests on 2026-12-23. The backlog's `ed25519-dalek` 3 move
 touches `sign.rs`, which no slice moves; a polars update touches `replay.rs` and
 can go before or after slice 7. F0 and F1 are in progress on `fix/live-orders`,
 F3 on `fix/unknown-outcome`, F4 on `fix/rejected-exit`, F2 on `fix/sweep-exit`,
-F5 on `fix/replace-path`.
+F5 on `fix/replace-path`, F6 on `fix/order-mirror`.
 
 ## Left alone
 

@@ -696,6 +696,33 @@ async fn a_spot_replace_places_nothing_when_the_cancel_fails() {
     }
 }
 
+const GONE: Reply = Reply::Answer(
+    "400 Bad Request",
+    r#"{"code":-2011,"msg":"Unknown order sent."}"#,
+);
+
+#[tokio::test]
+async fn a_spot_replace_that_finds_the_order_gone_places_nothing() {
+    let placed = Reply::Answer("200 OK", r#"{"orderId":9}"#);
+    let in_a_reply = Reply::Answer("200 OK", r#"{"code":-2013,"msg":"gone"}"#);
+    for gone in [GONE, in_a_reply] {
+        let (client, seen) = spot_holding(order(7), vec![gone, placed.clone()]).await;
+        // The second time the client no longer knows the id.
+        for _ in 0..2 {
+            let error = client.requote(order(7), intent(100)).await.unwrap_err();
+            assert!(matches!(error, VenueError::UnknownQuote), "{error:?}");
+            assert_eq!(seen.lock().unwrap().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_spot_cancel_of_a_gone_order_succeeds() {
+    let (client, seen) = spot_holding(order(7), vec![GONE]).await;
+    client.cancel(order(7)).await.unwrap();
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
 /// `requote` returns no id: the order a spot replace places is cancelled by
 /// the old one.
 #[tokio::test]

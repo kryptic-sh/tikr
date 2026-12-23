@@ -130,6 +130,31 @@ pub async fn cancel_order(
     symbol: &str,
     client_order_id: &str,
 ) -> Result<(), VenueError> {
+    let cancelled = cancel_resting_order(
+        http,
+        base_url,
+        api_key,
+        key_material,
+        symbol,
+        client_order_id,
+    )
+    .await;
+    match cancelled {
+        Err(VenueError::UnknownQuote) => Ok(()),
+        other => other,
+    }
+}
+
+/// [`cancel_order`] for a replace, which has to know: an order the venue no
+/// longer has is [`VenueError::UnknownQuote`].
+pub(crate) async fn cancel_resting_order(
+    http: &HttpClient,
+    base_url: &str,
+    api_key: &str,
+    key_material: &BinanceKeyMaterial,
+    symbol: &str,
+    client_order_id: &str,
+) -> Result<(), VenueError> {
     let params = format!("symbol={symbol}&origClientOrderId={client_order_id}");
     let signed = append_auth_dispatch(&params, key_material);
 
@@ -143,16 +168,8 @@ pub async fn cancel_order(
         .await
         .map_err(send_err)?;
 
-    let body: Value = match read_json(resp).await {
-        Ok(b) => b,
-        // -2011/-2013 (HTTP 400) → order already gone; idempotent cancel success.
-        Err(VenueError::UnknownQuote) => return Ok(()),
-        Err(e) => return Err(e),
-    };
+    let body: Value = read_json(resp).await?;
     if let Some(code) = extract_error_code(&body) {
-        if is_cancel_idempotent(code) {
-            return Ok(());
-        }
         let msg = body.get("msg").and_then(Value::as_str).unwrap_or("unknown");
         return Err(parse_binance_error_code(code, msg));
     }

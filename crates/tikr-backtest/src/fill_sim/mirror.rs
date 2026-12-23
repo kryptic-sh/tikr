@@ -1,0 +1,431 @@
+//! The sim as the live runner's mirror of the orders resting on the venue
+//! ([`FillSim::set_live_mirror`]). Paper and backtest runs use none of it.
+
+use std::time::Duration;
+
+use tikr_core::{Decimal, Price, Size, TimeInForce, Timestamp};
+use tikr_venue::{OpenOrder, QuoteId, QuoteIntent};
+use tokio::time::Instant;
+
+use super::{FillSim, LiveQuote};
+
+/// How long after the venue accepts an order its listing may still lack it.
+const LISTING_LAG: Duration = Duration::from_secs(5);
+
+/// What a mirrored order is measured against. Matching ignores it.
+#[derive(Default)]
+pub(super) struct VenueFigures {
+    /// Size the order was sent with, for as long as every listing has agreed
+    /// with it less `filled`. `None` once one has not, and for an order only a
+    /// listing told of: what is left then comes from the listing alone.
+    sent_size: Option<Decimal>,
+    /// Summed size of its fills.
+    filled: Decimal,
+    /// Price in the last listing that had the order.
+    listed_price: Option<Price>,
+    /// When the venue accepted it, if it was mirrored then.
+    accepted: Option<Instant>,
+}
+
+impl VenueFigures {
+    /// Whether the fills add up to the size sent. The venue rounds a size down
+    /// to its lot step before resting it, so `sent` is cut to the decimals the
+    /// fills are written with.
+    fn filled_whole(&self) -> bool {
+        self.filled > Decimal::ZERO
+            && self
+                .sent_size
+                .is_some_and(|sent| self.filled >= sent.trunc_with_scale(self.filled.scale()))
+    }
+
+    /// Of an order sent with `size`.
+    pub(super) fn sent(size: Size) -> Self {
+        Self {
+            sent_size: Some(size.0),
+            ..Self::default()
+        }
+    }
+
+    /// Of an order first seen in a listing, at `price`.
+    pub(super) fn listed(price: Price) -> Self {
+        Self {
+            listed_price: Some(price),
+            ..Self::default()
+        }
+    }
+}
+
+impl LiveQuote {
+    /// Whether a listing asked for at `asked` may lack this order although the
+    /// venue has it. One its fills have used up is not there to be listed.
+    pub(super) fn may_be_unlisted(&self, asked: Instant) -> bool {
+        self.venue.listed_price.is_none()
+            && !self.venue.filled_whole()
+            && self
+                .venue
+                .accepted
+                .is_some_and(|accepted| asked < accepted + LISTING_LAG)
+    }
+
+    /// Take what the venue lists of this order.
+    pub(super) fn take_listing(&mut self, order: &OpenOrder) {
+        // The first price listed may only be the venue's rounding of the one
+        // sent, by which a strategy knows its order: a change after that is a
+        // reprice.
+        if self
+            .venue
+            .listed_price
+            .is_some_and(|last| last != order.price)
+        {
+            self.price = order.price;
+        }
+        self.venue.listed_price = Some(order.price);
+        // A fill the listing has may still be on its way here, and would be
+        // taken off twice: once the two disagree, only the listing counts.
+        if self
+            .venue
+            .sent_size
+            .is_some_and(|sent| sent - self.venue.filled != order.size.0)
+        {
+            self.venue.sent_size = None;
+        }
+        self.size_remaining = order.size;
+    }
+}
+
+impl FillSim {
+    /// The venue has taken `intent` as the order `id`: none of the sim's gates
+    /// applies to it, and it replaces what was mirrored under that id. An IOC
+    /// or FOK does not rest.
+    pub(super) fn mirror(&mut self, intent: QuoteIntent, id: QuoteId, ts: Timestamp) {
+        if matches!(intent.tif, TimeInForce::IOC | TimeInForce::FOK) {
+            return;
+        }
+        self.cancel_id(id);
+        let mut quote = LiveQuote::new(id, intent, Decimal::ZERO, ts);
+        quote.venue.accepted = Some(Instant::now());
+        self.live_quotes.push(quote);
+        self.committed_dirty = true;
+    }
+
+    /// Live mode: one venue fill of `size` of the resting order `id`, to be
+    /// passed once. What is left is the size sent less every fill so far, and
+    /// no more than the venue last listed. A fill never removes the order: the
+    /// venue says that with a full fill ([`Self::drop_quote`]) or its listing.
+    pub fn fill_resting(&mut self, id: QuoteId, size: Size) {
+        if let Some(quote) = self.live_quotes.iter_mut().find(|q| q.id == id) {
+            quote.venue.filled += size.0;
+            if let Some(sent) = quote.venue.sent_size
+                && sent > quote.venue.filled
+            {
+                quote.size_remaining =
+                    Size((sent - quote.venue.filled).min(quote.size_remaining.0));
+                self.committed_dirty = true;
+            }
+        }
+    }
+
+    /// Live mode: the venue says the order `id` is filled, by a fill already
+    /// passed to [`Self::fill_resting`]. Drops it, unless a replacement has
+    /// taken its id since: that one has had no fill.
+    pub fn drop_filled(&mut self, id: QuoteId) {
+        if self
+            .live_quotes
+            .iter()
+            .any(|q| q.id == id && q.venue.filled > Decimal::ZERO)
+        {
+            self.drop_quote(id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use tikr_core::{
+        Asset, Level, MarketEvent, MarketKind, QuoteKind, Side, Snapshot, Symbol, VenueId,
+    };
+
+    use super::*;
+    use crate::fill_sim::{FillSimConfig, VenueFees};
+
+    fn dec(text: &str) -> Decimal {
+        Decimal::from_str_exact(text).unwrap()
+    }
+
+    fn symbol() -> Symbol {
+        Symbol {
+            base: Asset::new("BTC"),
+            quote: Asset::new("USDT"),
+            venue: VenueId::new("test"),
+            kind: MarketKind::Perp,
+        }
+    }
+
+    fn order(side: Side, price: &str, size: &str, tif: TimeInForce) -> QuoteIntent {
+        QuoteIntent {
+            symbol: symbol(),
+            side,
+            price: Price(dec(price)),
+            size: Size(dec(size)),
+            tif,
+            kind: QuoteKind::Point,
+            reduce_only: false,
+        }
+    }
+
+    fn bid(price: &str, size: &str) -> QuoteIntent {
+        order(Side::Bid, price, size, TimeInForce::PostOnly)
+    }
+
+    /// A sim with every gate set tight: one resting order, and 50 of position.
+    fn sim() -> FillSim {
+        let mut sim = FillSim::new(FillSimConfig {
+            submit_latency_ms: 10,
+            cancel_latency_ms: 10,
+            fees: VenueFees {
+                maker_bps: 0,
+                taker_bps: 0,
+            },
+            max_position_notional_usdt: Some(Decimal::from(50)),
+            leverage: Decimal::ONE,
+            max_position_frac: Decimal::ZERO,
+            silent_cancel_rate_per_min: 0.0,
+            rng_seed: 0,
+            latency_jitter_ms: 0,
+            max_open_orders: Some(1),
+            queue_cancel_decay_per_sec: 0.0,
+            spot: false,
+        });
+        sim.set_wallet(Decimal::from(100));
+        sim
+    }
+
+    fn mirror() -> FillSim {
+        let mut sim = sim();
+        sim.set_live_mirror(true);
+        sim
+    }
+
+    /// A book of 100 bid and 101 asked reaches the sim.
+    fn tick(sim: &mut FillSim, ns: u64) {
+        let level = |price: i64| Level {
+            price: Price(Decimal::from(price)),
+            size: Size(Decimal::from(10)),
+        };
+        let event = MarketEvent::BookUpdate {
+            snapshot: Snapshot {
+                symbol: symbol(),
+                bids: vec![level(100)],
+                asks: vec![level(101)],
+                ts: Timestamp(ns),
+            },
+        };
+        let _ = sim.on_market_event(&event, Timestamp(ns));
+    }
+
+    fn place(sim: &mut FillSim, intent: QuoteIntent) -> QuoteId {
+        let id = QuoteId::new();
+        sim.enqueue_place_with_id(intent, Timestamp(2), id);
+        id
+    }
+
+    /// What the strategy is shown, each as id, price and size.
+    fn open(sim: &mut FillSim) -> Vec<(QuoteId, Decimal, Decimal)> {
+        sim.open_quotes(&symbol())
+            .iter()
+            .map(|(id, q)| (*id, q.price.0, q.size.0))
+            .collect()
+    }
+
+    /// A listing of `orders`, asked for long enough after every acceptance that
+    /// one it lacks is gone.
+    fn list(sim: &mut FillSim, orders: &[(QuoteId, &str, &str)]) {
+        let orders: Vec<OpenOrder> = orders
+            .iter()
+            .map(|&(id, price, size)| OpenOrder {
+                id,
+                symbol: symbol(),
+                side: Side::Bid,
+                price: Price(dec(price)),
+                size: Size(dec(size)),
+            })
+            .collect();
+        let asked = Instant::now() + LISTING_LAG;
+        let _ = sim.reconcile_quotes_for(&symbol(), &orders, asked);
+    }
+
+    #[test]
+    fn an_order_the_venue_took_rests_whatever_the_gates_of_the_sim_say() {
+        let mut sim = mirror();
+        tick(&mut sim, 1);
+        // The first crosses the book the sim last saw; both are past the
+        // position cap, and the second past the order count.
+        let crossing = place(&mut sim, bid("102", "1"));
+        let second = place(&mut sim, bid("99", "1"));
+        place(&mut sim, order(Side::Ask, "100", "1", TimeInForce::IOC));
+        tick(&mut sim, 20_000_000);
+        let resting: HashSet<QuoteId> = open(&mut sim).iter().map(|(id, ..)| *id).collect();
+        assert_eq!(resting, HashSet::from([crossing, second]));
+        assert_eq!(
+            sim.committed_notional_by_side(&symbol()),
+            (Decimal::from(201), Decimal::ZERO)
+        );
+        assert!(sim.drain_rejections().is_empty());
+    }
+
+    #[test]
+    fn an_order_and_its_replace_are_mirrored_at_once_and_once() {
+        let mut sim = mirror();
+        let id = place(&mut sim, bid("99", "1"));
+        assert_eq!(open(&mut sim), [(id, dec("99"), dec("1"))]);
+        sim.enqueue_place_with_id(bid("98", "2"), Timestamp(3), id);
+        assert_eq!(open(&mut sim), [(id, dec("98"), dec("2"))]);
+    }
+
+    #[test]
+    fn a_listing_asked_before_the_venue_had_an_order_does_not_drop_it() {
+        let mut sim = mirror();
+        let asked = Instant::now();
+        let id = place(&mut sim, bid("99", "1"));
+        // One asked for before the acceptance, and one just after it.
+        for asked in [asked, Instant::now()] {
+            let _ = sim.reconcile_quotes_for(&symbol(), &[], asked);
+            assert_eq!(open(&mut sim), [(id, dec("99"), dec("1"))]);
+        }
+        list(&mut sim, &[]);
+        assert!(open(&mut sim).is_empty());
+    }
+
+    #[test]
+    fn an_order_a_listing_has_had_goes_with_the_next_that_lacks_it() {
+        let mut sim = mirror();
+        let asked = Instant::now();
+        let id = place(&mut sim, bid("99", "1"));
+        list(&mut sim, &[(id, "99", "1")]);
+        assert_eq!(open(&mut sim), [(id, dec("99"), dec("1"))]);
+        let _ = sim.reconcile_quotes_for(&symbol(), &[], asked);
+        assert!(open(&mut sim).is_empty());
+    }
+
+    #[test]
+    fn an_order_filled_whole_gets_no_time_to_be_listed() {
+        let mut sim = mirror();
+        let asked = Instant::now();
+        let exact = place(&mut sim, bid("99", "2"));
+        // Sent unrounded, as `notional / price` is: the venue rests 0.012.
+        let rounded = place(&mut sim, bid("98", "0.0123456"));
+        let part = place(&mut sim, bid("97", "2"));
+        let untouched = place(&mut sim, bid("96", "0.5"));
+        sim.fill_resting(exact, Size(dec("2")));
+        sim.fill_resting(rounded, Size(dec("0.012")));
+        sim.fill_resting(part, Size(dec("1")));
+        let _ = sim.reconcile_quotes_for(&symbol(), &[], asked);
+        let resting: HashSet<QuoteId> = open(&mut sim).iter().map(|(id, ..)| *id).collect();
+        assert_eq!(resting, HashSet::from([part, untouched]));
+    }
+
+    #[test]
+    fn a_full_fill_told_twice_leaves_a_replacement_under_its_id() {
+        let mut sim = mirror();
+        let id = place(&mut sim, bid("99", "1"));
+        sim.fill_resting(id, Size(dec("1")));
+        sim.enqueue_place_with_id(bid("98", "1"), Timestamp(3), id);
+        sim.drop_filled(id);
+        assert_eq!(open(&mut sim), [(id, dec("98"), dec("1"))]);
+        sim.fill_resting(id, Size(dec("1")));
+        sim.drop_filled(id);
+        assert!(open(&mut sim).is_empty());
+    }
+
+    #[test]
+    fn partial_fills_shrink_an_order_by_their_sum() {
+        let mut sim = mirror();
+        let id = place(&mut sim, bid("99", "10"));
+        assert_eq!(open(&mut sim)[0].2, dec("10"));
+        sim.fill_resting(id, Size(dec("3")));
+        sim.fill_resting(id, Size(dec("4")));
+        // An order the mirror does not know.
+        sim.fill_resting(QuoteId::new(), Size(dec("1")));
+        assert_eq!(open(&mut sim), [(id, dec("99"), dec("3"))]);
+        assert_eq!(sim.committed_notional_by_side(&symbol()).0, dec("297"));
+    }
+
+    #[test]
+    fn a_partial_fill_never_removes_an_order() {
+        let mut sim = mirror();
+        let id = place(&mut sim, bid("99", "1"));
+        // The venue holds more than was sent: it says the order still rests.
+        sim.fill_resting(id, Size(dec("1")));
+        assert_eq!(open(&mut sim), [(id, dec("99"), dec("1"))]);
+    }
+
+    #[test]
+    fn a_fill_the_listing_already_has_is_not_taken_off_twice() {
+        let mut sim = mirror();
+        let id = place(&mut sim, bid("99", "10"));
+        list(&mut sim, &[(id, "99", "7")]);
+        sim.fill_resting(id, Size(dec("3")));
+        assert_eq!(open(&mut sim)[0].2, dec("7"));
+        list(&mut sim, &[(id, "99", "5")]);
+        sim.fill_resting(id, Size(dec("2")));
+        assert_eq!(open(&mut sim)[0].2, dec("5"));
+    }
+
+    #[test]
+    fn fills_go_on_counting_after_a_listing_that_agrees() {
+        let mut sim = mirror();
+        let id = place(&mut sim, bid("99", "10"));
+        sim.fill_resting(id, Size(dec("3")));
+        list(&mut sim, &[(id, "99", "7")]);
+        sim.fill_resting(id, Size(dec("2")));
+        assert_eq!(open(&mut sim)[0].2, dec("5"));
+    }
+
+    #[test]
+    fn an_order_listed_bigger_than_sent_is_counted_by_the_listing() {
+        let mut sim = mirror();
+        let id = place(&mut sim, bid("99", "1"));
+        list(&mut sim, &[(id, "99", "1.5")]);
+        sim.fill_resting(id, Size(dec("0.2")));
+        assert_eq!(open(&mut sim)[0].2, dec("1.5"));
+    }
+
+    #[test]
+    fn an_order_only_the_listing_told_of_is_counted_by_it() {
+        let mut sim = mirror();
+        let id = QuoteId::new();
+        list(&mut sim, &[(id, "99", "2")]);
+        sim.fill_resting(id, Size(dec("1")));
+        assert_eq!(open(&mut sim), [(id, dec("99"), dec("2"))]);
+        list(&mut sim, &[(id, "98", "1")]);
+        assert_eq!(open(&mut sim), [(id, dec("98"), dec("1"))]);
+    }
+
+    #[test]
+    fn a_reprice_is_taken_and_the_venues_rounding_is_not() {
+        let mut sim = mirror();
+        let id = place(&mut sim, bid("99.004", "1"));
+        for _ in 0..2 {
+            list(&mut sim, &[(id, "99.00", "1")]);
+            assert_eq!(open(&mut sim)[0].1, dec("99.004"));
+        }
+        list(&mut sim, &[(id, "97", "1")]);
+        assert_eq!(open(&mut sim)[0].1, dec("97"));
+    }
+
+    #[test]
+    fn a_paper_sim_keeps_its_latency_and_gates() {
+        let mut sim = sim();
+        tick(&mut sim, 1);
+        place(&mut sim, bid("102", "1"));
+        let resting = place(&mut sim, bid("40", "1"));
+        assert!(sim.all_live_quotes_for(&symbol()).is_empty());
+        tick(&mut sim, 20_000_000);
+        place(&mut sim, bid("39", "1"));
+        tick(&mut sim, 40_000_000);
+        assert_eq!(open(&mut sim), [(resting, dec("40"), dec("1"))]);
+        assert_eq!(sim.drain_rejections().len(), 2);
+    }
+}

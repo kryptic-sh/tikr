@@ -380,6 +380,29 @@ impl ExchangeClient {
     ///
     /// Idempotent: "never placed", "already canceled", "already filled" → `Ok(())`.
     pub async fn cancel_order(&self, coin: &str, oid: u64) -> Result<(), VenueError> {
+        parse_cancel_response(&self.send_cancel(coin, oid).await?)
+    }
+
+    /// [`Self::cancel_order`] for a replace, which has to know: an order the
+    /// venue no longer has is [`VenueError::UnknownQuote`].
+    pub(crate) async fn cancel_resting_order(
+        &self,
+        coin: &str,
+        oid: u64,
+    ) -> Result<(), VenueError> {
+        let resp = self.send_cancel(coin, oid).await?;
+        parse_cancel_response(&resp)?;
+        match resp
+            .pointer("/response/data/statuses/0")
+            .and_then(Value::as_str)
+        {
+            Some("success") => Ok(()),
+            _ => Err(VenueError::UnknownQuote),
+        }
+    }
+
+    /// Send the cancel of one order, and give the answer unread.
+    async fn send_cancel(&self, coin: &str, oid: u64) -> Result<Value, VenueError> {
         self.check_mainnet_gate()?;
 
         let asset = self.asset_index_for(coin)?;
@@ -392,8 +415,7 @@ impl ExchangeClient {
         let nonce = self.next_nonce();
         info!(coin, oid, nonce, "canceling order");
 
-        let resp = self.post_action(action, nonce).await?;
-        parse_cancel_response(&resp)
+        self.post_action(action, nonce).await
     }
 
     /// Cancel all orders for a coin via cancel-by-coin (bulk cancel).

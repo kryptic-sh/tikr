@@ -61,6 +61,11 @@ no Binance spot path. `bagboy` trades MEXC spot.
     book: a post-only price that would cross, and a size not above the filled
     one. And what it answers for a filled or cancelled order, over REST, in a
     batch and over the WebSocket: only `-2011` and `-2013` count as gone.
+  - A partly filled order amended in price only: what rests afterwards, and what
+    `GET /fapi/v1/openOrders` lists for its `price`, `origQty` and
+    `executedQty`. And for how long an order just accepted can be missing from
+    that list, which `LISTING_LAG` in
+    `crates/tikr-backtest/src/fill_sim/mirror.rs` allows for.
   - On Hyperliquid testnet: `orderStatus` by cloid for a resting, a filled and a
     cancelled order, and how late a request cut off by the client's timeout can
     still land.
@@ -137,16 +142,18 @@ no Binance spot path. `bagboy` trades MEXC spot.
   moved far enough. Entries withheld during the read are not sent again by the
   runner. Passing the replayed fills on would need their actions dispatched from
   that tick.
-- **Hyperliquid and Binance spot replaces: what is left.** (2026-12-23.) The
-  live bot runs neither. Their cancel answers `Ok` for an order that is gone, so
-  a replace places a fresh one, though gone usually means filled (plan 02, F6,
-  D7). The old id names the new order, so a late fill of the old one drops the
-  mirror entry of the new, and the strategy can quote beside it. A replace whose
-  old order was cancelled and whose placement is then refused or rate limited
-  returns that error, and the mirror keeps the dead order until the
-  reconciliation (spot has no listing, so there until it is named again);
-  `UnknownQuote` would drop it but hide the rate limit from the runner. Read in
-  the code; not run on a venue.
+- **Hyperliquid and Binance spot mirrors: what is left.** (2026-12-23.) The live
+  bot runs neither: `venue::parse_env` in `apps/tikr` takes Binance futures
+  only, so spot is not reachable live. A replace whose old order was cancelled
+  and whose placement is then refused or rate limited returns that error, and
+  the mirror keeps the dead order until a reconciliation; `UnknownQuote` would
+  drop it but hide the rate limit from the runner. A replaced order keeps its
+  id, so a late partial fill of the old one is taken off the new one, and the
+  mirror counts it too small until a reconciliation. On Binance spot
+  `open_orders` answers an empty list instead of an error, so every 30 s the
+  reconciliation drops the mirrored orders, and a strategy can quote beside what
+  rests. An error instead would stop `retry_maker_exit`, which lists before it
+  sends; the listing needs writing. Read in the code; not run on a venue.
 - **A taker stop waits out a rate limit: decision for the owner.** (2026-12-23.)
   In a cooldown neither the bagger's taker flatten nor a held close is sent. The
   cooldown is 1 s for a 429 or 403 without `Retry-After` and for `-1003` or
@@ -169,11 +176,45 @@ no Binance spot path. `bagboy` trades MEXC spot.
   replaced: from the documentation, to check on testnet. Hyperliquid's
   `replaced` map lives in memory, and keeps the entry of a replaced order that
   ends by filling or in a `cancel_all`.
-- **The live order mirror disagrees with the venue.** In live mode
-  `FillSim::place_or_reject` still applies the paper gates, so an accepted order
-  can be left out, and the rejections are never drained. `reconcile_quotes_for`
-  compares ids only, and a partial fill does not shrink the entry. The strategy
-  can then place a duplicate, or count an order that is not there.
+- **Order mirror: what is not covered.** (2026-12-23.) Until the next 30 s
+  reconciliation the mirror counts an order too big in these cases: a
+  reduce-only order the runner cut to the position, an amended order that had
+  filled in part, an order only a listing told of that then fills in part, one a
+  partial fill reached after a listing disagreed with the fills, and one gone
+  within `LISTING_LAG` of its acceptance before any listing had it, for which an
+  exit is not offered again meanwhile. An order its fills have used up is not
+  kept that way, judged with the size sent cut to the decimals the venue writes
+  a fill with: trailing zeros past the lot step keep a rounded order in all the
+  same, and stripped ones, like a size the venue enlarged, can drop a partly
+  filled order the listing also lacks, counted too small until the next one.
+  `simple-gap`, `ladder-reentry`, `layered-grid` and `micro-mean-reversion` do
+  not round sizes, so the first listing disagrees with the size sent and later
+  partial fills only show at the next listing: counted too big, which is the
+  safe side. The mirror takes a price from the listing only once that changes
+  from one listing to the next, because the first one may be the venue's
+  rounding, by which a strategy would no longer know its order; a reprice by
+  hand before the first listing is never taken. An order the venue rounds or
+  enlarges is counted as sent until it is listed.
+
+  A strategy that compares sizes now sees a partly filled order. `spread-scalp`
+  cancels the rest and places its full size again, as in paper runs, except an
+  exit for less than a chunk: the owner may want it to leave a partly filled
+  order instead. `flat-mm` and `keel` amend it, after each partial fill past
+  their size tolerance. Without `frozen_lattice` the `flat-mm` amend carries the
+  new slot price, so the order moves and loses its place in the queue. With it,
+  and in `keel`, the price is the resting one, which Binance futures refuses as
+  no change (`-5027`) while the size is the one first sent; Hyperliquid and spot
+  cancel and place, which offers the full size again. Read and unit tested; not
+  run on a venue.
+
+- **A Binance futures amend takes the total size, not the size left.**
+  (2026-12-23.) F14 in [the plan](plan/02-refactor.md). `modify_order` sends the
+  intent's size as `quantity`, which the Binance documentation counts from the
+  start of the order, filled part included. A partly filled exit that a strategy
+  reprices therefore rests smaller than asked, and part of the position has no
+  exit. A `quantity` not above `executedQty` cancels a partly filled order, per
+  Binance's own Python connector; what rests after a larger one is inferred from
+  that, not tested.
 - **A cancel-all also cancels the take-profit.** `drop_quotes_for` keeps manager
   orders in the mirror, but the venue cancels them. The next reconcile removes
   the id, and the take-profit block reads its absence as a fill and sets

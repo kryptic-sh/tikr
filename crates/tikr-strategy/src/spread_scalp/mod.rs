@@ -285,14 +285,12 @@ impl SpreadScalp {
         side: Side,
         price: Price,
         size_multiplier: Decimal,
-        reduce_only: bool,
     ) -> Vec<Action> {
         let action = self.make_quote(ctx, side, price, size_multiplier);
-        let Action::Quote(mut intent) = action else {
+        let Action::Quote(intent) = action else {
             // make_quote always returns Action::Quote.
             unreachable!()
         };
-        intent.reduce_only = reduce_only;
         let decision = policy_diff(
             self.resting.current_for(side),
             intent.price,
@@ -328,6 +326,17 @@ impl SpreadScalp {
         if self.config.min_notional > Decimal::ZERO && qty * price.0 < self.config.min_notional {
             return Vec::new();
         }
+        self.diff_emit_exit(ctx, side, price, qty)
+    }
+
+    /// Reduce-only emit of exactly `qty`, diffed against what rests.
+    fn diff_emit_exit(
+        &mut self,
+        ctx: &StrategyContext<'_>,
+        side: Side,
+        price: Price,
+        qty: Decimal,
+    ) -> Vec<Action> {
         let intent = QuoteIntent {
             symbol: ctx.symbol.clone(),
             side,
@@ -372,6 +381,18 @@ impl SpreadScalp {
         let raw = self.quote_size(price, size_multiplier);
         size_at_least_min_notional(raw, price, self.config.min_notional, self.config.step_size)
     }
+    /// Size of the exit at `price` for a position of `pos_abs`: one entry chunk,
+    /// capped at the position. The live runner cuts a reduce-only order to the
+    /// position, so a bigger target would never match what rests.
+    fn close_qty(&self, pos_abs: Decimal, price: Price) -> Decimal {
+        let chunk = self.size_at_least_min_notional(price, Decimal::ONE);
+        if chunk > Decimal::ZERO {
+            pos_abs.min(chunk)
+        } else {
+            pos_abs
+        }
+    }
+
     /// Whether the strategy is allowed to (re-)place orders on `side`
     /// right now given the per-side reject cooldown.
     fn side_in_cooldown(&self, side: Side, now: Timestamp) -> bool {
@@ -473,17 +494,12 @@ impl SpreadScalp {
             Some(Side::Ask) => ask,
             None => bid,
         };
-        let entry_chunk = self.size_at_least_min_notional(chunk_price, Decimal::ONE);
-        let close_qty = if entry_chunk > Decimal::ZERO {
-            pos_abs.min(entry_chunk)
-        } else {
-            pos_abs
-        };
+        let close_qty = self.close_qty(pos_abs, chunk_price);
         if want_bid {
             if close_side == Some(Side::Bid) && close_qty > Decimal::ZERO {
                 actions.extend(self.diff_emit_close(ctx, Side::Bid, bid, close_qty));
             } else {
-                actions.extend(self.diff_emit(ctx, Side::Bid, bid, size_mult.0, false));
+                actions.extend(self.diff_emit(ctx, Side::Bid, bid, size_mult.0));
             }
         } else {
             // Side not wanted — drop the resting quote on it.
@@ -493,7 +509,7 @@ impl SpreadScalp {
             if close_side == Some(Side::Ask) && close_qty > Decimal::ZERO {
                 actions.extend(self.diff_emit_close(ctx, Side::Ask, ask, close_qty));
             } else {
-                actions.extend(self.diff_emit(ctx, Side::Ask, ask, size_mult.1, false));
+                actions.extend(self.diff_emit(ctx, Side::Ask, ask, size_mult.1));
             }
         } else {
             actions.extend(self.drop_tracked_side(Side::Ask));
@@ -744,7 +760,10 @@ impl SpreadScalp {
             Side::Ask => self.last_ask = None,
         }
         // Place / refresh the close-side quote.
-        let close_actions = self.diff_emit(ctx, close_side, price, Decimal::ONE, true);
+        // Not through `diff_emit_close`: a venue may take a reduce-only order
+        // under the minimum notional, and skipping it leaves no exit.
+        let close_qty = self.close_qty(ctx.position.size.0.abs(), price);
+        let close_actions = self.diff_emit_exit(ctx, close_side, price, close_qty);
         actions.extend(close_actions);
         // Stamp state: we still have at least the close side live.
         // Reset last_requote_ts so the next spread-widening event can
@@ -1346,6 +1365,62 @@ mod tests {
             },
         );
         assert!(matches!(actions.as_slice(), [Action::CancelAll]));
+    }
+
+    /// A strategy holding `size` from 100, and what it does in a book too tight
+    /// to quote both sides of, with `open` resting.
+    fn exit_actions(
+        strategy: &mut SpreadScalp,
+        size: i64,
+        open: &[(tikr_venue::QuoteId, QuoteIntent)],
+    ) -> Vec<Action> {
+        let symbol = sym();
+        let snapshot = book(&symbol, 100, 101, 1);
+        let mut position = pos_with_size(&symbol, Decimal::from(size));
+        position.avg_entry = Price(Decimal::from(100));
+        let mut ctx = ctx(&symbol, &snapshot, &position);
+        ctx.open_quotes = open;
+        strategy.on_event(
+            &ctx,
+            &MarketEvent::BookUpdate {
+                snapshot: snapshot.clone(),
+            },
+        )
+    }
+
+    /// Exits on, a chunk of nine units, and no quoting under a 200 bps spread.
+    fn exiting_strategy(min_notional: i64) -> SpreadScalp {
+        let mut strategy = strategy();
+        strategy.config.close_side_always_quotes = true;
+        strategy.config.notional_per_order = Decimal::from(1_000);
+        strategy.config.min_spread_bps = Decimal::from(200);
+        strategy.config.min_notional = Decimal::from(min_notional);
+        strategy
+    }
+
+    #[test]
+    fn an_exit_under_a_chunk_is_sized_to_the_position_and_stays() {
+        let mut strategy = exiting_strategy(0);
+        let actions = exit_actions(&mut strategy, 2, &[]);
+        let [Action::Quote(exit)] = actions.as_slice() else {
+            panic!("expected the exit, got {actions:?}");
+        };
+        assert_eq!(exit.size.0, Decimal::from(2));
+        assert!(exit.reduce_only);
+        // The venue lists it, then fills half of it.
+        let mut open = [(tikr_venue::QuoteId::new(), exit.clone())];
+        assert!(exit_actions(&mut strategy, 2, &open).is_empty());
+        open[0].1.size = Size(Decimal::ONE);
+        assert!(exit_actions(&mut strategy, 1, &open).is_empty());
+    }
+
+    #[test]
+    fn a_position_under_the_min_notional_still_gets_its_exit() {
+        let actions = exit_actions(&mut exiting_strategy(500), 2, &[]);
+        let [Action::Quote(exit)] = actions.as_slice() else {
+            panic!("expected the exit, got {actions:?}");
+        };
+        assert_eq!(exit.size.0, Decimal::from(2));
     }
 
     #[test]

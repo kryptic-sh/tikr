@@ -13,6 +13,9 @@ use tikr_core::{
 };
 use tikr_strategy::Action;
 use tikr_venue::{OpenOrder, QuoteId, QuoteIntent};
+use tokio::time::Instant;
+
+mod mirror;
 
 /// Per-venue fee schedule. Negative maker = rebate.
 #[derive(Debug, Clone, Copy)]
@@ -146,6 +149,24 @@ struct LiveQuote {
     queue_ahead: Decimal,
     #[allow(dead_code)]
     ts_submitted: Timestamp,
+    venue: mirror::VenueFigures,
+}
+
+impl LiveQuote {
+    /// `intent` resting under `id`, with all of its size left.
+    fn new(id: QuoteId, intent: QuoteIntent, queue_ahead: Decimal, ts: Timestamp) -> Self {
+        Self {
+            id,
+            symbol: intent.symbol,
+            side: intent.side,
+            price: intent.price,
+            size_remaining: intent.size,
+            reduce_only: intent.reduce_only,
+            queue_ahead,
+            ts_submitted: ts,
+            venue: mirror::VenueFigures::sent(intent.size),
+        }
+    }
 }
 
 /// Per-symbol book aggregates for queue-priority + cancel attribution.
@@ -362,10 +383,11 @@ pub struct FillSim {
     /// the cache against multi-symbol callers).
     open_quotes_cache_symbol: Option<Symbol>,
     /// Live-mode mirror: the sim only REGISTERS resting orders (so the
-    /// runner/strategy can see them); fills, silent cancels, and queue decay
-    /// come from the real venue. When set, public trades must NOT consume
-    /// mirrored quotes — the real order still rests on the venue, and a
-    /// simulated fill here would make the strategy re-quote a duplicate.
+    /// runner/strategy can see them), and no gate of its own applies to them;
+    /// fills, silent cancels, and queue decay come from the real venue. When
+    /// set, public trades must NOT consume mirrored quotes — the real order
+    /// still rests on the venue, and a simulated fill here would make the
+    /// strategy re-quote a duplicate.
     live_mirror: bool,
 }
 
@@ -599,13 +621,14 @@ impl FillSim {
                 },
             ));
         }
-        // Include ALL in-flight Place ops — both live (venue id) and pure-paper
-        // (no id yet). They occupy their lattice slot the moment they're sent;
-        // excluding them makes the strategy think the slot is empty during the
-        // submit-latency window and re-emit a DUPLICATE order at the same price
-        // (acute on a fast book where many events fire before the ack). Live
-        // ops carry their venue id; paper ops get the nil placeholder (the
-        // strategy dedups by price, so the id is only cosmetic here).
+        // Include ALL in-flight Place ops — with a venue id (live, IOC only) and
+        // pure-paper (no id yet). They occupy their lattice slot the moment
+        // they're sent; excluding them makes the strategy think the slot is
+        // empty during the submit-latency window and re-emit a DUPLICATE order
+        // at the same price (acute on a fast book where many events fire before
+        // the ack). Live ops carry their venue id; paper ops get the nil
+        // placeholder (the strategy dedups by price, so the id is only cosmetic
+        // here).
         for p in &self.pending {
             match &p.op {
                 Op::Place {
@@ -673,10 +696,10 @@ impl FillSim {
     /// (id, side, price, remaining size, reduce-only) plus in-flight `Place`
     /// ops carrying a venue id. Cheap (integer folds, no allocation, no
     /// `Symbol` clone) so it can run every event to gate the expensive rebuild.
-    /// `price`/`side` never mutate in place — only `size_remaining` does, and
-    /// entries are added/removed wholesale — so this captures every change that
-    /// can alter the output. Order is stable (both loops iterate `Vec`s in place), so
-    /// the fold is deterministic.
+    /// Only `size_remaining`, and `price` in a live mirror, mutate in place,
+    /// and entries are added/removed wholesale — so this captures every change
+    /// that can alter the output. Order is stable (both loops iterate `Vec`s
+    /// in place), so the fold is deterministic.
     fn open_quotes_signature(&self, symbol: &Symbol) -> u128 {
         // Two independent FNV-1a-style accumulators → 128-bit combined width,
         // making an aliasing collision (which would deterministically return a
@@ -814,12 +837,21 @@ impl FillSim {
     /// when the venue has already returned an id for a successful `quote()`.
     /// `live_quotes_for` will then return venue ids — so strategy-emitted
     /// `Cancel(id)` actions reference ids the venue knows about.
+    ///
+    /// In live-mirror mode the order rests at once, in the stead of any under
+    /// the same id, which is how a replace is mirrored too.
     pub fn enqueue_place_with_id(
         &mut self,
         intent: QuoteIntent,
         now: Timestamp,
         venue_id: QuoteId,
     ) {
+        // A mirrored order is on the venue already. An IOC or FOK is queued
+        // all the same, so that it is seen until the next event.
+        if self.live_mirror && !matches!(intent.tif, TimeInForce::IOC | TimeInForce::FOK) {
+            self.mirror(intent, venue_id, now);
+            return;
+        }
         let submit_base = self.cfg.submit_latency_ms;
         // `.max(1)`: same same-tick look-ahead guard as `on_action` — see
         // its comment on the `Action::Quote` arm.
@@ -835,7 +867,7 @@ impl FillSim {
     }
 
     /// Switch the sim into live-mirror mode (see the `live_mirror` field):
-    /// resting-order registry + book tracking only; no simulated fills,
+    /// resting-order registry + book tracking only; no gates, simulated fills,
     /// silent cancels, or queue decay.
     pub fn set_live_mirror(&mut self, on: bool) {
         self.live_mirror = on;
@@ -1036,6 +1068,12 @@ impl FillSim {
         ts: Timestamp,
         override_id: Option<QuoteId>,
     ) -> Option<Fill> {
+        // The venue has accepted a mirrored order: a gate here would only hide
+        // it from the runner.
+        if self.live_mirror {
+            self.mirror(intent, override_id.unwrap_or_default(), ts);
+            return None;
+        }
         // Synthetic Binance `-1015` (too many orders). Resting orders count
         // against the venue's per-symbol `MAX_NUM_ORDERS` filter; a Place that
         // would exceed the cap is rejected before it can rest. Only orders that
@@ -1314,16 +1352,8 @@ impl FillSim {
             .map(|b| b.level_size(intent.side, intent.price))
             .unwrap_or(Decimal::ZERO);
         let id = override_id.unwrap_or_default();
-        self.live_quotes.push(LiveQuote {
-            id,
-            symbol: intent.symbol,
-            side: intent.side,
-            price: intent.price,
-            size_remaining: intent.size,
-            reduce_only: intent.reduce_only,
-            queue_ahead,
-            ts_submitted: ts,
-        });
+        self.live_quotes
+            .push(LiveQuote::new(id, intent, queue_ahead, ts));
         self.committed_dirty = true;
         None
     }
@@ -1434,16 +1464,35 @@ impl FillSim {
     /// Reconcile in-memory live quote state to the venue's authoritative open
     /// order list. Unlike [`Self::retain_quotes_for`], this is bidirectional:
     /// it drops local ghosts AND imports venue-resting orders missing from the
-    /// local mirror.
+    /// local mirror. An order both have takes the listed size, and the listed
+    /// price once that has changed from one listing to the next.
+    ///
+    /// `asked` is when the listing was requested: a mirrored order no listing
+    /// has had is not dropped if the venue accepted it after that, or too
+    /// shortly before to be in it.
     ///
     /// Returns `(removed_ghosts, added_missing)`.
     pub fn reconcile_quotes_for(
         &mut self,
         symbol: &Symbol,
         orders: &[OpenOrder],
+        asked: Instant,
     ) -> (usize, usize) {
-        let valid_ids: std::collections::HashSet<QuoteId> = orders.iter().map(|o| o.id).collect();
+        let mut valid_ids: std::collections::HashSet<QuoteId> =
+            orders.iter().map(|o| o.id).collect();
+        valid_ids.extend(
+            self.live_quotes
+                .iter()
+                .filter(|q| q.may_be_unlisted(asked))
+                .map(|q| q.id),
+        );
         let removed = self.retain_quotes_for(symbol, &valid_ids);
+        let listed: HashMap<QuoteId, &OpenOrder> = orders.iter().map(|o| (o.id, o)).collect();
+        for quote in self.live_quotes.iter_mut().filter(|q| &q.symbol == symbol) {
+            if let Some(order) = listed.get(&quote.id) {
+                quote.take_listing(order);
+            }
+        }
 
         let mut known_ids: std::collections::HashSet<QuoteId> = self
             .live_quotes
@@ -1480,6 +1529,7 @@ impl FillSim {
                 // targeting, not paper-mode fill simulation.
                 queue_ahead: Decimal::ZERO,
                 ts_submitted: Timestamp(0),
+                venue: mirror::VenueFigures::listed(order.price),
             });
             known_ids.insert(order.id);
             added += 1;

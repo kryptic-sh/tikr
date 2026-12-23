@@ -996,8 +996,8 @@ impl Venue for BinanceClient {
     ///
     /// **Spot**: no equivalent modify endpoint exists — falls back to the
     /// cancel-then-place path. Nothing is placed when the cancel fails, and
-    /// `id` names the new order. It is placed even when the old one is gone,
-    /// which the cancel does not tell.
+    /// `id` names the new order. An order that is gone, or an `id` this client
+    /// no longer knows, returns `UnknownQuote` as on futures.
     async fn requote(&self, id: QuoteId, intent: QuoteIntent) -> Result<(), VenueError> {
         self.check_mainnet_gate()?;
 
@@ -1076,16 +1076,14 @@ impl Venue for BinanceClient {
                 Ok(map) => map.get(&id).cloned(),
                 Err(_) => None,
             };
-            let coid = if let Some((_, c)) = entry {
-                c
-            } else {
-                // Unknown id — just place a fresh quote.
-                warn!(?id, "requote (spot): unknown id — placing fresh order");
-                return self.place_for(id, intent).await;
+            let Some((_, coid)) = entry else {
+                warn!(?id, "requote (spot): unknown id — nothing placed");
+                return Err(VenueError::UnknownQuote);
             };
             // A cancel that failed leaves the order resting, or may have: a new
-            // one beside it would double it.
-            crate::spot::cancel_order(
+            // one beside it would double it. One that found it gone usually
+            // means filled.
+            let cancelled = crate::spot::cancel_resting_order(
                 &self.http,
                 base_url,
                 &self.api_key,
@@ -1093,12 +1091,15 @@ impl Venue for BinanceClient {
                 &sym_str,
                 &coid,
             )
-            .await?;
-            // Old order is gone — drop its tracking entry (this path bypasses
+            .await;
+            // Gone either way — drop its tracking entry (this path bypasses
             // `self.cancel`, which normally does the prune).
-            if let Ok(mut map) = self.quote_symbols.lock() {
+            if matches!(cancelled, Ok(()) | Err(VenueError::UnknownQuote))
+                && let Ok(mut map) = self.quote_symbols.lock()
+            {
                 map.remove(&id);
             }
+            cancelled?;
             self.place_for(id, intent).await
         }
     }
@@ -1519,8 +1520,8 @@ impl Venue for BinanceClient {
         let sym_str = binance_symbol(symbol);
         let base_url = self.rest_url.as_str();
         if !self.env.is_futures() {
-            // Spot path not implemented yet — fall through to empty so
-            // the runner's reconciliation simply does nothing on spot.
+            // Spot listing not written yet. The runner reads this empty list
+            // as "nothing rests" and drops its mirrored orders.
             return Ok(Vec::new());
         }
         // Snapshot tracked ids BEFORE the fetch: anything placed while the
