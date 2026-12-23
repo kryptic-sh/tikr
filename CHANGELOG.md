@@ -6,6 +6,26 @@ All notable changes to this project will be documented in this file. Follows
 
 ## [Unreleased]
 
+### Breaking
+
+- `tikr_venue::QuoteIntent` has a new field, `reduce_only`. Every place that
+  builds one must set it: `true` for a close or exit, `false` for an order that
+  may open a position.
+- `VenueError` has a new variant, `ReduceOnlyRejected`. An exhaustive `match`
+  needs an arm for it. Binance error `-2022` now returns it; it was `Rejected`,
+  wrongly labelled a duplicate `clientOrderId`.
+- `tikr_binance::futs::place_order` and `WsOrderClient::place` take a
+  `reduce_only` argument, and `futs::BatchOrderReq` has a `reduce_only` field.
+- `tikr_paper::RunnerConfig` has a new field, `min_qty`. Set it to the venue's
+  smallest order size. At zero, dust left by a close that no order can fill
+  keeps new orders held back.
+
+### Added
+
+- `tikr_paper::close_at_market`, a `market_close` that clears the way when the
+  venue refuses it and reports what it cancelled.
+- `tikr_binance::BinanceClient::min_qty`, the smallest order size of a symbol.
+
 ### Changed
 
 - Hyperliquid reconciliation now filters account fills by symbol, keeps
@@ -32,6 +52,40 @@ All notable changes to this project will be documented in this file. Follows
 
 ### Fixed
 
+- Live trading no longer places new orders after a cancel failed. A failed
+  `cancel_all` or `cancel` was only logged, so the old orders kept resting
+  beside the new ones, and an old and a new exit could both fill and flip the
+  position. Anyone running a live bot was affected. Orders that add exposure are
+  now held back until the cancel succeeds, which is retried with backoff and
+  waits out the venue's rate limit. The same happens when the startup
+  reconciliation cannot list the open orders. A stop or other IOC close still
+  goes out at once. A resting exit waits for the cancel, unless the venue lists
+  no order on its side. Held orders are not kept across a restart, so check the
+  position and open orders after stopping a bot whose log reports a failed
+  cancel.
+- A close that fails or does not fill completely is sent again until the
+  position is flat, and no order that adds exposure goes out meanwhile. It is
+  given up when the strategy rests an exit for that side instead, or when what
+  is left is under the venue's smallest order. A reduce-only order that failed
+  or was refused is retried with backoff, however often the strategy repeats it;
+  after a post-only rejection the wait does not grow.
+- A requote the venue refused no longer changes the local record of the resting
+  order.
+- Closes and exits are now sent reduce-only, so the venue refuses one that would
+  open or flip a position: stop, take-profit and timeout closes, resting exits
+  and the supervisor's limit flatten. Such an order is no longer dropped by the
+  side lockout or the minimum-notional filter, nor enlarged to the minimum
+  notional.
+- When Binance refuses a close as reduce-only while a position is left, the
+  orders resting on the closing side are cancelled and the close is sent again.
+  This includes market closes from the bagger, the flattens and `--clear`. A
+  resting order of your own on that side of the symbol is cancelled with them.
+- `micro-mean-reversion` took the side of its exit from the fill. After a partly
+  filled exit it sent an order that added to the position and left the rest with
+  no exit. The exit now takes its side and size from the position, which also
+  changes its size in paper and backtest runs.
+- The Hyperliquid adapter sent every order post-only, so an IOC close never
+  executed. IOC and GTC now go out as such; fill-or-kill is refused.
 - Dependencies bumped for security advisories: `tokio` 1.54.1
   (RUSTSEC-2026-0386), `rustls` 0.23.46 (RUSTSEC-2026-0285, -0346, -0348,
   -0349), `rustls-webpki` 0.103.16 and `webpki-roots` 1.0.11 (RUSTSEC-2026-0381,

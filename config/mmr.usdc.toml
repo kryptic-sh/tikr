@@ -17,6 +17,10 @@
 # dislocations and balances profit across all four symbols (no longer
 # NEAR-carried).
 #
+# These figures were taken before the exit took its side and size from the
+# position instead of the fill, which changes backtest results. Run it again
+# before trusting them.
+#
 # Backtest (4 symbols, ONLY ~13.07h frozen each, 76/27ms latency, faithful
 # -5022 reject, $600 @ 5x, cooldown 500ms, tp 6bps, max_position_pct 80):
 #   sum NET +72.13   NEAR +13.92   SUI +9.28   WLD +27.62   ZEC +21.31

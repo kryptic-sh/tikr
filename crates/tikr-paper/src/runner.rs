@@ -17,7 +17,6 @@ use crate::report::{PaperReport, SCHEMA_VERSION};
 use crate::state;
 use futures::StreamExt;
 use rust_decimal::MathematicalOps;
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -31,7 +30,7 @@ use tikr_core::{
 };
 use tikr_risk::{RiskContext, RiskDecision, RiskGate};
 use tikr_strategy::{Strategy, StrategyContext};
-use tikr_venue::{QuoteId, QuoteIntent, Venue, VenueError};
+use tikr_venue::{QuoteId, QuoteIntent, Venue};
 use tokio::sync::{mpsc, watch};
 // Tokio's clock, not the standard one: a test with paused time can move it past
 // the cooldowns.
@@ -39,22 +38,8 @@ use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-/// Max consecutive venue rejections per side before switching to single-sided quoting.
-/// When one side hits this threshold, that side is skipped in subsequent quote rounds
-/// until either (a) a fill on this symbol arrives, (b) a `CancelAll` action
-/// is dispatched, or (c) `SIDE_FAILS_RESET_AFTER` elapses since the most
-/// recent rejection. The time-based recovery exists because the original
-/// reset triggers don't fire when the position is capped + the close-side
-/// itself is what's blocked — without it, a brief burst of `-5022` cross
-/// rejections during a fast move can strand the position for hours.
-const MAX_FAILS_PER_SIDE: u32 = 3;
-
-/// Time after which a side-lockout auto-recovers even without a fill or
-/// `CancelAll`. Picked to be long enough that a continuing burst of
-/// rejections still produces back-pressure (each new rejection re-stamps
-/// the timestamp), but short enough that a transient venue hiccup doesn't
-/// strand a position.
-const SIDE_FAILS_RESET_AFTER: Duration = Duration::from_secs(10);
+use crate::dispatch::{LiveDispatch, Market};
+use crate::held_exit::close_at_market;
 
 /// REST `userTrades` reconciliation look-back overlap. Each reconciliation
 /// tick re-fetches trades back to `last_seen − this` and relies on the
@@ -217,6 +202,10 @@ pub struct RunnerConfig {
     /// risk module TP/SL on a near-empty position, etc.). `0` (default)
     /// disables the guard.
     pub min_notional: Decimal,
+    /// The venue's smallest order size for this symbol. Live mode gives up a
+    /// close for a position under it instead of holding new orders back for an
+    /// order the venue cannot take. `0` (default) disables that.
+    pub min_qty: Decimal,
     /// Strategy's expected maximum open orders. The 30s reconcile
     /// sweep nukes everything when `venue_open` exceeds this — an
     /// orphan-accumulation safety net. SS quotes at most 1/side = 2.
@@ -364,6 +353,7 @@ impl Default for RunnerConfig {
             order_balance_pct: Decimal::ZERO,
             max_position_pct: Decimal::ZERO,
             min_notional: Decimal::ZERO,
+            min_qty: Decimal::ZERO,
             max_expected_open_orders: 2,
             liquidation: None,
             mark_series: None,
@@ -769,22 +759,9 @@ where
     // the post-tail finalize (the held bag round-tripping out).
     let mut boundary_report: Option<PaperReport> = None;
     let mut last_fill: Option<Fill> = None;
-    // Per-symbol side-failure tracker. When one side's venue.quote() fails
-    // MAX_FAILS_PER_SIDE times consecutively, that side is skipped until the
-    // next CancelAll (full requote cycle) resets the counters.
-    let mut side_fails: HashMap<String, (u32, u32)> = HashMap::new();
-    // Most-recent rejection timestamp per symbol. Drives the
-    // `SIDE_FAILS_RESET_AFTER` time-based auto-recovery so a brief
-    // burst of `-5022` cross rejections during a fast move doesn't
-    // strand a position when the natural reset triggers
-    // (fill + CancelAll) don't fire.
-    let mut side_fails_last: HashMap<String, Instant> = HashMap::new();
-    // Venue rate-limit cooldown (live). When a venue call returns
-    // `RateLimited` (HTTP 429 / 418 IP-ban / 403 CloudFront block), we pause
-    // ALL venue dispatch until this instant — honoring the `Retry-After`
-    // window — instead of re-firing quotes/cancels on every market event and
-    // hammering the REST API while it's blocked.
-    let mut rate_limited_until: Option<Instant> = None;
+    // Live mode: side lockouts, the venue's rate-limit cooldown, and the
+    // cancels and exits still owed to it.
+    let mut live = LiveDispatch::new();
     // Fill reconciliation (live): dedup trade ids already applied to the
     // tracker (via WS or REST) + the REST `userTrades` look-back window start.
     // Initialised to "now" so the gap-fill path only ever replays fills from
@@ -1069,17 +1046,23 @@ where
                     Ok(()) => {
                         info!("initial reconciliation: cancel_all OK — clean slate")
                     }
-                    Err(e) => warn!(
-                        error = ?e,
-                        "initial reconciliation: cancel_all failed — strategy may collide with stale orders"
-                    ),
+                    Err(e) => {
+                        warn!(
+                            error = ?e,
+                            "initial reconciliation: cancel_all failed — holding new orders until it succeeds"
+                        );
+                        live.note_rate_limit(&e);
+                        live.owe_cancel_all();
+                    }
                 }
             }
             Ok(_) => {
                 // No pre-existing orders — nothing to clean.
             }
             Err(e) => {
-                warn!(error = ?e, "initial reconciliation: venue.open_orders failed (cannot check for stale orders)");
+                warn!(error = ?e, "initial reconciliation: venue.open_orders failed — cancelling all before new orders");
+                live.note_rate_limit(&e);
+                live.owe_cancel_all();
             }
         }
     }
@@ -1148,18 +1131,16 @@ where
                             actions,
                             &venue,
                             &mut fill_sim,
-                            &mut strategy,
                             &symbol,
                             last_event_ts.unwrap_or(Timestamp(0)),
                             &pos,
                             &current_book,
                             live_mode,
-                            &mut side_fails,
-                            &mut side_fails_last,
+                            &mut live,
                             config.min_notional,
+                            config.min_qty,
                             current_max_position,
                             inventory_boost,
-                            &mut rate_limited_until,
                         ).await;
                     }
                 }
@@ -1198,18 +1179,16 @@ where
                             actions,
                             &venue,
                             &mut fill_sim,
-                            &mut strategy,
                             &symbol,
                             last_event_ts.unwrap_or(Timestamp(0)),
                             &pos,
                             &current_book,
                             live_mode,
-                            &mut side_fails,
-                            &mut side_fails_last,
+                            &mut live,
                             config.min_notional,
+                            config.min_qty,
                             current_max_position,
                             inventory_boost,
-                            &mut rate_limited_until,
                         ).await;
                     }
                 }
@@ -1544,10 +1523,15 @@ where
                                     // logged — a swallowed reject is what made
                                     // earlier flattens "log but never flatten".
                                     let send = if d.taker {
-                                        venue
-                                            .market_close(&symbol, d.side, tikr_core::Size(qty))
-                                            .await
-                                            .map(|_| ())
+                                        let (cancelled, result) = close_at_market(
+                                            &venue,
+                                            &symbol,
+                                            d.side,
+                                            tikr_core::Size(qty),
+                                        )
+                                        .await;
+                                        cancelled.drop_from(&mut fill_sim, &symbol);
+                                        result
                                     } else {
                                         venue
                                             .reduce_only_limit(
@@ -1645,6 +1629,7 @@ where
                     resting_bid_notional,
                     resting_ask_notional,
                     current_max_position,
+                    live_mode,
                 );
 
                 // Risk-gate filter — same `risk_ctx` for every action in this
@@ -1693,260 +1678,21 @@ where
                     filtered.push(action);
                 }
 
-                // Live mode: dispatch the action to the real venue.
-                // Fills come back via the external_fills channel.
-                // Paper mode: skip the venue call (fill_sim simulates).
-                //
-                // Quote handling is special — we feed the venue's returned
-                // QuoteId into FillSim so subsequent strategy `Cancel(id)`
-                // actions reference ids the venue recognizes.
-                //
-                // Consecutive `Quote` actions in `filtered` are dispatched
-                // concurrently via `join_all` so the venue sees them as
-                // close together in time as possible. The strategy already
-                // emits them inner-out (`sort_inside_out` in StaticGrid),
-                // but with concurrent dispatch they all leave the host at
-                // roughly the same instant — a fast market move can't fill
-                // the early orders on a single side before later orders
-                // even leave the box. Non-Quote actions still execute
-                // sequentially (Cancel/Requote/CancelAll have ordering
-                // semantics relative to neighbouring quotes).
+                // Live mode: send the actions, and whatever is still owed, to
+                // the venue. Fills come back via the external_fills channel.
+                // Paper mode: all actions feed FillSim; no venue calls.
                 if live_mode {
-                    // Venue rate-limit cooldown: while throttled (Retry-After
-                    // window from the last RateLimited response not yet elapsed),
-                    // drop this event's venue actions so we don't hammer the
-                    // REST API every market event. Resumes once the window passes.
-                    if rate_limited_until.is_some_and(|u| u > Instant::now()) {
-                        debug!("live: venue rate-limited — skipping dispatch this event");
-                        filtered.clear();
-                    } else {
-                        rate_limited_until = None;
-                    }
-                    let mut i = 0;
-                    while i < filtered.len() {
-                        if matches!(filtered[i], tikr_strategy::Action::Quote(_)) {
-                            let mut run_intents: Vec<QuoteIntent> = Vec::new();
-                            // Time-based lockout auto-recovery: if the
-                            // last rejection was long enough ago, treat
-                            // the side as healthy again. Stops a brief
-                            // burst of `-5022` cross rejections from
-                            // permanently locking a side when the
-                            // natural reset triggers (fill, CancelAll)
-                            // can't fire (e.g. cap-pinned position with
-                            // close-side itself blocked).
-                            let key = symbol.base.0.to_string();
-                            if let Some(last) = side_fails_last.get(&key)
-                                && last.elapsed() >= SIDE_FAILS_RESET_AFTER
-                            {
-                                side_fails.remove(&key);
-                                side_fails_last.remove(&key);
-                            }
-                            while i < filtered.len() {
-                                if let tikr_strategy::Action::Quote(intent) = &filtered[i] {
-                                    let state = side_fails
-                                        .entry(symbol.base.0.to_string())
-                                        .or_insert((0, 0));
-                                    let skip = match intent.side {
-                                        Side::Bid => state.0 >= MAX_FAILS_PER_SIDE,
-                                        Side::Ask => state.1 >= MAX_FAILS_PER_SIDE,
-                                    };
-                                    // Sub-min-notional guard — drop dust emits
-                                    // before the venue rejects them. Catches
-                                    // residual close-side qty, TP/SL on
-                                    // near-empty positions, etc.
-                                    let below_min = config.min_notional > Decimal::ZERO
-                                        && intent.size.0 * intent.price.0
-                                            < config.min_notional;
-                                    if below_min {
-                                        debug!(
-                                            side = ?intent.side,
-                                            qty = %intent.size.0,
-                                            price = %intent.price.0,
-                                            notional = %(intent.size.0 * intent.price.0),
-                                            min = %config.min_notional,
-                                            "live: dropping sub-min-notional quote"
-                                        );
-                                    } else if !skip {
-                                        run_intents.push(intent.clone());
-                                    } else {
-                                        debug!(
-                                            side = ?intent.side, bid_fails = state.0, ask_fails = state.1,
-                                            "live: skipping quote — side exceeded max failures"
-                                        );
-                                    }
-                                    i += 1;
-                                } else {
-                                    break;
-                                }
-                            }
-                            if run_intents.is_empty() {
-                                debug!("live: all quote intents filtered — skipping dispatch");
-                                continue;
-                            }
-                            // Batch placement: one request per 5 orders
-                            // (`POST /fapi/v1/batchOrders`) instead of N
-                            // concurrent single placements — collapses round
-                            // trips so a fast book doesn't swamp the REST API.
-                            let results = venue.batch_quote(run_intents.clone()).await;
-                            for (intent, r) in run_intents.into_iter().zip(results.into_iter()) {
-                                let state = side_fails
-                                    .entry(symbol.base.0.to_string())
-                                    .or_insert((0, 0));
-                                match r {
-                                    Ok(qid) => {
-                                        info!(
-                                            side = ?intent.side, price = %intent.price.0, size = %intent.size.0,
-                                            quote_id = ?qid, "live: order placed"
-                                        );
-                                        match intent.side {
-                                            Side::Bid => state.0 = 0,
-                                            Side::Ask => state.1 = 0,
-                                        }
-                                        fill_sim.enqueue_place_with_id(intent, ts, qid);
-                                    }
-                                    Err(e) => {
-                                        if let VenueError::RateLimited { retry_after_ms } = e {
-                                            rate_limited_until = Some(
-                                                Instant::now()
-                                                    + Duration::from_millis(retry_after_ms),
-                                            );
-                                        }
-                                        let msg = format!("{e:?}");
-                                        let is_transient = msg.contains("-5022")
-                                            || msg.contains("Post Only")
-                                            || msg.contains("RateLimited")
-                                            || msg.contains("-4400")
-                                            || msg.contains("Quantitative Rules");
-                                        warn!(error = ?e, "live: venue.quote failed");
-                                        // Post-only races are market jitter, not a
-                                        // strategy/config bug — don't burn the
-                                        // side_fails budget on them.
-                                        if !is_transient {
-                                            let key = symbol.base.0.to_string();
-                                            record_side_failure(
-                                                intent.side,
-                                                &mut *state,
-                                                &mut side_fails_last,
-                                                &key,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                            continue;
-                        }
-                        if matches!(filtered[i], tikr_strategy::Action::Cancel(_)) {
-                            // Gather a run of consecutive cancels and fire them
-                            // as one request per 10 (`DELETE /fapi/v1/batchOrders`)
-                            // instead of one round trip each — the big win when a
-                            // moved book prunes a whole side of the grid at once.
-                            let mut cancel_ids: Vec<QuoteId> = Vec::new();
-                            while i < filtered.len() {
-                                if let tikr_strategy::Action::Cancel(id) = &filtered[i] {
-                                    cancel_ids.push(*id);
-                                    i += 1;
-                                } else {
-                                    break;
-                                }
-                            }
-                            let cancelled = venue.batch_cancel(cancel_ids.clone()).await;
-                            for (id, r) in cancel_ids.into_iter().zip(cancelled.into_iter()) {
-                                match r {
-                                    // Already gone → drop the mirror entry so we
-                                    // never re-cancel a phantom (see the single
-                                    // cancel path).
-                                    Ok(()) | Err(VenueError::UnknownQuote) => {
-                                        fill_sim.drop_quote(id)
-                                    }
-                                    Err(e) => {
-                                        if let VenueError::RateLimited { retry_after_ms } = e {
-                                            rate_limited_until = Some(
-                                                Instant::now()
-                                                    + Duration::from_millis(retry_after_ms),
-                                            );
-                                        }
-                                        warn!(error = ?e, "live: venue.cancel failed");
-                                    }
-                                }
-                            }
-                            continue;
-                        }
-                        if matches!(filtered[i], tikr_strategy::Action::Requote { .. }) {
-                            // Gather a run of consecutive Requotes and fire them
-                            // as one batch (`PUT /fapi/v1/batchOrders`) — same
-                            // pattern as the Quote and Cancel gather above.
-                            let mut requote_items: Vec<(QuoteId, QuoteIntent)> = Vec::new();
-                            let mut requote_actions: Vec<tikr_strategy::Action> = Vec::new();
-                            while i < filtered.len() {
-                                if let tikr_strategy::Action::Requote { id, intent } =
-                                    &filtered[i]
-                                {
-                                    requote_items.push((*id, intent.clone()));
-                                    requote_actions.push(filtered[i].clone());
-                                    i += 1;
-                                } else {
-                                    break;
-                                }
-                            }
-                            let results = venue.batch_requote(requote_items.clone()).await;
-                            for ((id, intent), r) in
-                                requote_items.into_iter().zip(results.into_iter())
-                            {
-                                match r {
-                                    Ok(()) => info!(
-                                        side = ?intent.side,
-                                        price = %intent.price.0,
-                                        size = %intent.size.0,
-                                        old_id = ?id,
-                                        "live: order requoted"
-                                    ),
-                                    Err(e) => {
-                                        if let VenueError::RateLimited { retry_after_ms } = e {
-                                            rate_limited_until = Some(
-                                                Instant::now()
-                                                    + Duration::from_millis(retry_after_ms),
-                                            );
-                                        }
-                                        warn!(error = ?e, "live: venue.requote failed");
-                                    }
-                                }
-                            }
-                            // Requotes still use FillSim's delayed replace path.
-                            for action in requote_actions {
-                                fill_sim.on_action(action, ts);
-                            }
-                            continue;
-                        }
-                        match &filtered[i] {
-                            tikr_strategy::Action::Cancel(_) => {
-                                // Handled by the batched cancel-gather above.
-                                unreachable!("Cancel handled before match")
-                            }
-                            tikr_strategy::Action::CancelAll => {
-                                side_fails.remove(symbol.base.0.as_ref());
-                                match venue.cancel_all(&symbol).await {
-                                    Ok(()) | Err(VenueError::UnknownQuote) => {
-                                        fill_sim.drop_quotes_for(&symbol)
-                                    }
-                                    Err(e) => {
-                                        if let VenueError::RateLimited { retry_after_ms } = e {
-                                            rate_limited_until = Some(
-                                                Instant::now()
-                                                    + Duration::from_millis(retry_after_ms),
-                                            );
-                                        }
-                                        warn!(error = ?e, "live: venue.cancel_all failed");
-                                    }
-                                }
-                            }
-                            tikr_strategy::Action::NoOp => {}
-                            tikr_strategy::Action::Quote(_) => unreachable!(),
-                            tikr_strategy::Action::Requote { .. } => unreachable!(),
-                        }
-                        i += 1;
-                    }
+                    let market = Market {
+                        symbol: &symbol,
+                        position: pos.size.0,
+                        book: &current_book,
+                        ts,
+                        min_notional: config.min_notional,
+                        min_qty: config.min_qty,
+                    };
+                    live.dispatch(filtered, &venue, &mut fill_sim, &market)
+                        .await;
                 } else {
-                    // Paper mode: all actions feed FillSim; no venue calls.
                     for action in filtered {
                         fill_sim.on_action(action, ts);
                     }
@@ -2049,18 +1795,16 @@ where
                             fill_actions,
                             &venue,
                             &mut fill_sim,
-                            &mut strategy,
                             &symbol,
                             ts,
                             &post_fill_pos,
                             &current_book,
                             false,
-                            &mut side_fails,
-                            &mut side_fails_last,
+                            &mut live,
                             config.min_notional,
+                            config.min_qty,
                             current_max_position,
                             inventory_boost,
-                            &mut rate_limited_until,
                         )
                         .await;
                     }
@@ -2072,13 +1816,11 @@ where
                 // Paper-mode post-only rejections: FillSim collected any
                 // PostOnly intent whose price would cross the touch this
                 // tick. Route each through `strategy.on_quote_rejected` so
-                // the strategy's recovery path is exercised in backtests
-                // (mirrors the live-mode recovery loop in
-                // dispatch_post_fill_actions). Resulting actions queue
-                // through fill_sim and apply on the NEXT event.
+                // the strategy's recovery path is exercised in backtests.
+                // Resulting actions queue through fill_sim and apply on the
+                // NEXT event.
                 //
-                // Bounded by MAX_RECOVERY_ROUNDS to match live mode
-                // (dispatch_post_fill_actions:1514). Without the cap,
+                // Bounded by MAX_RECOVERY_ROUNDS. Without the cap,
                 // strategies whose `on_quote_rejected` re-emits a full
                 // ladder (LG/SG) can blow up exponentially when the
                 // position cap rejects every grid level — each rejection
@@ -2340,7 +2082,7 @@ where
                 // close-side BID had hit `MAX_FAILS_PER_SIDE` and
                 // `side_fails` only auto-reset on `CancelAll` (which
                 // SS's close-side path never emits).
-                side_fails.remove(symbol.base.0.as_ref());
+                live.side_fails.remove(symbol.base.0.as_ref());
                 last_fill = Some(fill_clone.clone());
                 if let Some(ref tap) = config.snapshot_tap {
                     let mut report = finalize(
@@ -2410,8 +2152,6 @@ where
                 // Notify the strategy of its own fill so re-entry / rolling
                 // ladder logic fires. Dispatch resulting actions to the venue
                 // (Quote => place + record id in fill_sim; Cancel => cancel).
-                // Recovery: rejected Quotes are bounced to on_quote_rejected
-                // for one recovery round inside dispatch_post_fill_actions.
                 let post_fill_pos = tracker.snapshot();
                 let post_fill_quotes = fill_sim.live_quotes_for(&symbol);
                 let fill_event = MarketEvent::Fill(fill_clone.clone());
@@ -2430,18 +2170,16 @@ where
                     fill_actions,
                     &venue,
                     &mut fill_sim,
-                    &mut strategy,
                     &symbol,
                     fill_clone.ts,
                     &post_fill_pos,
                     &current_book,
                     true,
-                    &mut side_fails,
-                    &mut side_fails_last,
+                    &mut live,
                     config.min_notional,
+                    config.min_qty,
                     current_max_position,
                     inventory_boost,
-                    &mut rate_limited_until,
                 )
                 .await;
                 // Publish AFTER local mirror has dropped the filled order and
@@ -2468,6 +2206,19 @@ where
             }
             _ = status_tick.tick() => {
                 let pos = tracker.snapshot();
+                // A quiet market sends no events: retry what is owed here too.
+                if live_mode {
+                    let market = Market {
+                        symbol: &symbol,
+                        position: pos.size.0,
+                        book: &current_book,
+                        ts: last_event_ts.unwrap_or(Timestamp(0)),
+                        min_notional: config.min_notional,
+                        min_qty: config.min_qty,
+                    };
+                    live.dispatch(Vec::new(), &venue, &mut fill_sim, &market)
+                        .await;
+                }
                 let quotes = fill_sim.live_quotes_for(&symbol);
                 let (open_buys, open_sells) = quotes.iter().fold((0u32, 0u32), |(b, s), (_, q)| {
                     match q.side {
@@ -2665,6 +2416,7 @@ where
                                             size: tikr_core::Size(half),
                                             tif: tikr_core::TimeInForce::PostOnly,
                                             kind: tikr_core::QuoteKind::Point,
+                                            reduce_only: false,
                                         },
                                         now_ts,
                                         id,
@@ -2864,6 +2616,8 @@ where
                             );
                             if let Err(e) = venue.cancel_all(&symbol).await {
                                 warn!(error = ?e, "orphan sweep: cancel_all failed");
+                                live.note_rate_limit(&e);
+                                live.owe_cancel_all();
                             } else {
                                 fill_sim.drop_quotes_for(&symbol);
                             }
@@ -2998,22 +2752,6 @@ fn snapshot_mid(book: &tikr_core::Snapshot) -> Option<Decimal> {
     Some((bid + ask) / Decimal::from(2))
 }
 
-/// Record a non-transient side-quote failure: increment the per-side counter
-/// and set `side_fails_last` so `SIDE_FAILS_RESET_AFTER` can clear the lockout.
-/// Both the main dispatch and post-fill paths share this accounting.
-fn record_side_failure(
-    side: Side,
-    state: &mut (u32, u32),
-    side_fails_last: &mut HashMap<String, Instant>,
-    symbol_key: &str,
-) {
-    match side {
-        Side::Bid => state.0 += 1,
-        Side::Ask => state.1 += 1,
-    }
-    side_fails_last.insert(symbol_key.to_string(), Instant::now());
-}
-
 /// Bot-side worst-case inventory cap, applied at order placement (the same
 /// shape as the exchange margin check, but at the bot's own wallet limit
 /// rather than `balance × leverage`). For each add-side Quote, the worst-case
@@ -3026,13 +2764,15 @@ fn record_side_failure(
 ///
 /// `signed_pos_notional` is the current signed position notional (+ = long);
 /// `resting_bid`/`resting_ask` are the summed notionals of orders already
-/// resting on each side. A non-positive `cap` disables the gate.
+/// resting on each side. A non-positive `cap` disables the gate. In `live`
+/// mode a reduce-only quote always passes.
 fn apply_bot_inventory_cap(
     actions: Vec<tikr_strategy::Action>,
     signed_pos_notional: Decimal,
     mut resting_bid: Decimal,
     mut resting_ask: Decimal,
     cap: Decimal,
+    live: bool,
 ) -> Vec<tikr_strategy::Action> {
     if cap <= Decimal::ZERO {
         return actions;
@@ -3047,7 +2787,8 @@ fn apply_bot_inventory_cap(
                 // Worst case: all asks fill → short grows → must stay > -cap.
                 Side::Ask => signed_pos_notional - resting_ask - n < -cap,
             };
-            if breaches {
+            // The venue keeps a live reduce-only order from growing anything.
+            if breaches && !(live && intent.reduce_only) {
                 continue;
             }
             match intent.side {
@@ -3204,33 +2945,23 @@ fn apply_inventory_size_boost(
 /// **Paper mode** (`live_mode == false`): every action is fed directly to
 /// `fill_sim.on_action`; no venue calls are made.
 ///
-/// **Live mode** (`live_mode == true`): Quote actions are submitted to the
-/// venue and the returned `QuoteId` is threaded back into `fill_sim` via
-/// `enqueue_place_with_id`. Requote/Cancel/CancelAll also hit the venue.
-/// Any Quote that the venue rejects is collected and handed to
-/// `strategy.on_quote_rejected` for one recovery round; if the recovery
-/// quotes also fail, the error is logged and we move on (no recursion).
+/// **Live mode** (`live_mode == true`): [`LiveDispatch::dispatch`] sends them.
 #[allow(clippy::too_many_arguments)]
-async fn dispatch_post_fill_actions<V, S>(
+async fn dispatch_post_fill_actions<V: Venue>(
     actions: Vec<tikr_strategy::Action>,
     venue: &V,
     fill_sim: &mut FillSim,
-    strategy: &mut S,
     symbol: &Symbol,
     ts: Timestamp,
     post_fill_pos: &tikr_core::Position,
     current_book: &tikr_core::Snapshot,
     live_mode: bool,
-    side_fails: &mut HashMap<String, (u32, u32)>,
-    side_fails_last: &mut HashMap<String, Instant>,
+    live: &mut LiveDispatch,
     min_notional: Decimal,
+    min_qty: Decimal,
     max_position: Decimal,
     inventory_boost: Option<InventoryBoostConfig>,
-    rate_limited_until: &mut Option<Instant>,
-) where
-    V: Venue,
-    S: Strategy,
-{
+) {
     // Inventory-aware order-size boost + bot-side worst-case inventory cap:
     // SimpleGap/MMR-style refills flow through this path, so apply the same
     // size boost (reducing side) and order-placement gate as the main loop.
@@ -3270,6 +3001,7 @@ async fn dispatch_post_fill_actions<V, S>(
                     resting_bid,
                     resting_ask,
                     max_position,
+                    live_mode,
                 )
             } else {
                 actions
@@ -3284,305 +3016,15 @@ async fn dispatch_post_fill_actions<V, S>(
         }
         return;
     }
-
-    // Live mode: dispatch to venue. The grid is a FIXED LATTICE, so we do NOT
-    // retry a failed/rejected order — the slot is left empty and the next tick's
-    // deterministic emit refills it if still wanted (dedup against open_quotes).
-    // This is what keeps a rate-limit window from snowballing: the old recovery
-    // path re-placed every rejected intent up to 20× per fill (each round also
-    // re-fetching the book), which turned one 429 into a burst and escalated the
-    // Retry-After. Now a 429 just (a) arms the shared cooldown and (b) drops the
-    // rest of this fill's orders; the book loop + next fill resume once it clears.
-    if rate_limited_until.is_some_and(|u| u > Instant::now()) {
-        return;
-    }
-    // Batch consecutive same-type actions — one request per 5 places
-    // (`POST /fapi/v1/batchOrders`) / 10 cancels (`DELETE …`). Creates run BEFORE
-    // cancels (the strategy emits adds then prune, and the batcher dispatches the
-    // quote runs first), so on a fast move new orders land before stale ones are
-    // pulled — never a one-sided gap.
-    let mut rejected_intents: Vec<(QuoteIntent, String)> = Vec::new();
-    let mut i = 0;
-    while i < actions.len() {
-        if matches!(actions[i], tikr_strategy::Action::Quote(_)) {
-            // Gather a run of Quotes, applying the per-side failure gate +
-            // sub-min-notional drop, then place the survivors as one batch.
-            let mut run_intents: Vec<QuoteIntent> = Vec::new();
-            while i < actions.len() {
-                if let tikr_strategy::Action::Quote(intent) = &actions[i] {
-                    let state = side_fails
-                        .entry(symbol.base.0.to_string())
-                        .or_insert((0, 0));
-                    let skip = match intent.side {
-                        Side::Bid => state.0 >= MAX_FAILS_PER_SIDE,
-                        Side::Ask => state.1 >= MAX_FAILS_PER_SIDE,
-                    };
-                    let below_min = min_notional > Decimal::ZERO
-                        && intent.size.0 * intent.price.0 < min_notional;
-                    if skip {
-                        warn!(
-                            side = ?intent.side, bid_fails = state.0, ask_fails = state.1,
-                            "live: skipping post-fill quote — side exceeded max failures"
-                        );
-                    } else if below_min {
-                        debug!(
-                            side = ?intent.side,
-                            qty = %intent.size.0,
-                            price = %intent.price.0,
-                            notional = %(intent.size.0 * intent.price.0),
-                            min = %min_notional,
-                            "live: dropping sub-min-notional quote (post-fill)"
-                        );
-                    } else {
-                        run_intents.push(intent.clone());
-                    }
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            if run_intents.is_empty() {
-                continue;
-            }
-            let results = venue.batch_quote(run_intents.clone()).await;
-            for (intent, r) in run_intents.into_iter().zip(results) {
-                let state = side_fails
-                    .entry(symbol.base.0.to_string())
-                    .or_insert((0, 0));
-                match r {
-                    Ok(qid) => {
-                        info!(
-                            side = ?intent.side, price = %intent.price.0, size = %intent.size.0,
-                            quote_id = ?qid, "live: order placed (post-fill)"
-                        );
-                        match intent.side {
-                            Side::Bid => state.0 = 0,
-                            Side::Ask => state.1 = 0,
-                        }
-                        fill_sim.enqueue_place_with_id(intent.clone(), ts, qid);
-                    }
-                    Err(e) => {
-                        if let VenueError::RateLimited { retry_after_ms } = e {
-                            *rate_limited_until =
-                                Some(Instant::now() + Duration::from_millis(retry_after_ms));
-                        }
-                        let msg = format!("{e:?}");
-                        let is_transient = msg.contains("-5022")
-                            || msg.contains("Post Only")
-                            || msg.contains("RateLimited")
-                            || msg.contains("-4400")
-                            || msg.contains("Quantitative Rules");
-                        warn!(error = ?e, "live: venue.quote failed (post-fill) — leaving slot empty, refill next tick");
-                        if !is_transient {
-                            let key = symbol.base.0.to_string();
-                            record_side_failure(intent.side, &mut *state, side_fails_last, &key);
-                        }
-                        // No retry: the fixed lattice refills this slot next tick.
-                    }
-                }
-            }
-            continue;
-        }
-        if matches!(actions[i], tikr_strategy::Action::Cancel(_)) {
-            // Gather a run of cancels and fire them as one batch.
-            let mut cancel_ids: Vec<QuoteId> = Vec::new();
-            while i < actions.len() {
-                if let tikr_strategy::Action::Cancel(id) = &actions[i] {
-                    cancel_ids.push(*id);
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            let cancelled = venue.batch_cancel(cancel_ids.clone()).await;
-            for (id, r) in cancel_ids.into_iter().zip(cancelled) {
-                match r {
-                    // Already gone → drop the mirror so we never re-cancel a phantom.
-                    Ok(()) | Err(VenueError::UnknownQuote) => fill_sim.drop_quote(id),
-                    Err(VenueError::RateLimited { retry_after_ms }) => {
-                        *rate_limited_until =
-                            Some(Instant::now() + Duration::from_millis(retry_after_ms));
-                        // Leave the order + its mirror intact; the next tick's
-                        // prune re-issues the cancel once the cooldown clears.
-                    }
-                    Err(e) => warn!(error = ?e, "live: venue.cancel failed (post-fill)"),
-                }
-            }
-            continue;
-        }
-        if matches!(actions[i], tikr_strategy::Action::Requote { .. }) {
-            // Gather a run of consecutive Requotes and batch them.
-            let mut requote_items: Vec<(QuoteId, QuoteIntent)> = Vec::new();
-            while i < actions.len() {
-                if let tikr_strategy::Action::Requote { id, intent } = &actions[i] {
-                    requote_items.push((*id, intent.clone()));
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            let results = venue.batch_requote(requote_items.clone()).await;
-            for ((id, intent), r) in requote_items.into_iter().zip(results) {
-                match r {
-                    Ok(()) => info!(
-                        side = ?intent.side,
-                        price = %intent.price.0,
-                        size = %intent.size.0,
-                        old_id = ?id,
-                        "live: order requoted (post-fill)"
-                    ),
-                    Err(e) => {
-                        if let VenueError::RateLimited { retry_after_ms } = e {
-                            *rate_limited_until =
-                                Some(Instant::now() + Duration::from_millis(retry_after_ms));
-                        }
-                        warn!(error = ?e, "live: venue.requote failed (post-fill)");
-                    }
-                }
-            }
-            continue;
-        }
-        match &actions[i] {
-            tikr_strategy::Action::CancelAll => {
-                side_fails.remove(symbol.base.0.as_ref());
-                match venue.cancel_all(symbol).await {
-                    Ok(()) => fill_sim.drop_quotes_for(symbol),
-                    Err(e) => warn!(error = ?e, "live: venue.cancel_all failed (post-fill)"),
-                }
-            }
-            tikr_strategy::Action::NoOp => {}
-            tikr_strategy::Action::Quote(_)
-            | tikr_strategy::Action::Cancel(_)
-            | tikr_strategy::Action::Requote { .. } => unreachable!(),
-        }
-        i += 1;
-    }
-
-    // Recovery: any Quote actions the venue rejected get bounced back to
-    // the strategy via `on_quote_rejected`. The strategy typically
-    // re-anchors on current book mid and emits a fresh pair. We iterate
-    // until no Quote actions remain rejected or `MAX_RECOVERY_ROUNDS` is
-    // hit (defensive cap against an infinite reject loop in a fast move).
-    // Raised from 5 to 20 — at offset=0 on a 1-tick-spread book, the
-    // post-only race against book moves is the dominant rejection mode
-    // and the bot needs to chase the touch through 10+ price ticks
-    // before giving up. Each round refetches the book.
-    const MAX_RECOVERY_ROUNDS: usize = 20;
-    let mut round = 0;
-    while !rejected_intents.is_empty() && round < MAX_RECOVERY_ROUNDS {
-        round += 1;
-        // Refresh the book BEFORE each recovery round. The cached
-        // `current_book` was last updated whenever the runner saw a
-        // `MarketEvent::BookUpdate` — by the time on_quote_rejected
-        // fires, that snapshot is often hundreds of ms stale (which
-        // is exactly what caused the reject). Pull a fresh top-of-book
-        // from the venue so the strategy's mid is current.
-        let fresh_book = match venue.snapshot(symbol).await {
-            Ok(s) => s,
-            Err(e) => {
-                warn!(error = ?e, round, "live: venue.snapshot failed (recovery) — using stale book");
-                current_book.clone()
-            }
-        };
-        let pending = std::mem::take(&mut rejected_intents);
-        for (rej_intent, rej_reason) in pending {
-            let recovery_quotes = fill_sim.live_quotes_for(symbol);
-            let rec_ctx = StrategyContext {
-                symbol,
-                now: ts,
-                position: post_fill_pos,
-                recent_fills: &[],
-                latest_book: &fresh_book,
-                open_quotes: &recovery_quotes,
-                recent_liqs: &[],
-            };
-            let recovery_actions = strategy.on_quote_rejected(&rec_ctx, &rej_intent, &rej_reason);
-            for action in recovery_actions {
-                match &action {
-                    tikr_strategy::Action::Quote(intent) => {
-                        let state = side_fails
-                            .entry(symbol.base.0.to_string())
-                            .or_insert((0, 0));
-                        let skip = match intent.side {
-                            Side::Bid => state.0 >= MAX_FAILS_PER_SIDE,
-                            Side::Ask => state.1 >= MAX_FAILS_PER_SIDE,
-                        };
-                        if skip {
-                            warn!(
-                                side = ?intent.side, bid_fails = state.0, ask_fails = state.1, round,
-                                "live: skipping recovery quote — side exceeded max failures"
-                            );
-                            continue;
-                        }
-                        if min_notional > Decimal::ZERO
-                            && intent.size.0 * intent.price.0 < min_notional
-                        {
-                            debug!(
-                                side = ?intent.side,
-                                qty = %intent.size.0,
-                                price = %intent.price.0,
-                                notional = %(intent.size.0 * intent.price.0),
-                                min = %min_notional,
-                                round,
-                                "live: dropping sub-min-notional quote (recovery)"
-                            );
-                            continue;
-                        }
-                        match venue.quote(intent.clone()).await {
-                            Ok(qid) => {
-                                info!(
-                                    side = ?intent.side, price = %intent.price.0, size = %intent.size.0,
-                                    quote_id = ?qid, round, "live: order placed (recovery)"
-                                );
-                                match intent.side {
-                                    Side::Bid => state.0 = 0,
-                                    Side::Ask => state.1 = 0,
-                                }
-                                fill_sim.enqueue_place_with_id(intent.clone(), ts, qid);
-                            }
-                            Err(e) => {
-                                let msg = format!("{e:?}");
-                                let is_transient = msg.contains("-5022")
-                                    || msg.contains("Post Only")
-                                    || msg.contains("RateLimited")
-                                    || msg.contains("-4400")
-                                    || msg.contains("Quantitative Rules");
-                                warn!(error = ?e, round, "live: venue.quote failed (recovery)");
-                                if !is_transient {
-                                    match intent.side {
-                                        Side::Bid => state.0 += 1,
-                                        Side::Ask => state.1 += 1,
-                                    }
-                                }
-                                rejected_intents.push((intent.clone(), msg));
-                            }
-                        }
-                    }
-                    tikr_strategy::Action::Cancel(id) => match venue.cancel(*id).await {
-                        Ok(()) => fill_sim.drop_quote(*id),
-                        Err(e) => warn!(error = ?e, round, "live: venue.cancel failed (recovery)"),
-                    },
-                    tikr_strategy::Action::CancelAll => {
-                        side_fails.remove(symbol.base.0.as_ref());
-                        match venue.cancel_all(symbol).await {
-                            Ok(()) => fill_sim.drop_quotes_for(symbol),
-                            Err(e) => {
-                                warn!(error = ?e, round, "live: venue.cancel_all failed (recovery)")
-                            }
-                        }
-                    }
-                    tikr_strategy::Action::Requote { .. } | tikr_strategy::Action::NoOp => {}
-                }
-            }
-        }
-    }
-    if !rejected_intents.is_empty() {
-        warn!(
-            remaining = rejected_intents.len(),
-            rounds = MAX_RECOVERY_ROUNDS,
-            "recovery cap hit — some sides may be empty on the book"
-        );
-    }
+    let market = Market {
+        symbol,
+        position: post_fill_pos.size.0,
+        book: current_book,
+        ts,
+        min_notional,
+        min_qty,
+    };
+    live.dispatch(actions, venue, fill_sim, &market).await;
 }
 
 /// Tracks the peak fills-per-minute via a 60s sliding window over fill
@@ -3927,8 +3369,10 @@ fn make_run_id(symbol: &Symbol) -> String {
 // --- mock Venue + tests below ---
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::dispatch::{MAX_FAILS_PER_SIDE, SIDE_FAILS_RESET_AFTER, record_side_failure};
+    use std::collections::HashMap;
 
     #[test]
     fn trade_dedup_applies_each_id_once() {
@@ -3989,6 +3433,7 @@ mod tests {
             size: Size(Decimal::from(notional) / Decimal::from(100)),
             tif: tikr_core::TimeInForce::PostOnly,
             kind: tikr_core::QuoteKind::Point,
+            reduce_only: false,
         })
     }
 
@@ -4010,6 +3455,7 @@ mod tests {
             Decimal::ZERO,
             Decimal::ZERO,
             Decimal::from(600),
+            false,
         );
         assert_eq!(count_quotes(&out), 6);
     }
@@ -4026,6 +3472,7 @@ mod tests {
             Decimal::from(150),
             Decimal::ZERO,
             Decimal::from(600),
+            false,
         );
         assert_eq!(count_quotes(&out), 1);
         assert!(matches!(
@@ -4043,6 +3490,7 @@ mod tests {
             Decimal::ZERO,
             Decimal::ZERO,
             Decimal::ZERO,
+            false,
         );
         assert_eq!(count_quotes(&out), 10);
     }
@@ -4064,6 +3512,7 @@ mod tests {
             size: Size(Decimal::new(1000, 3)), // 1.000
             tif: tikr_core::TimeInForce::PostOnly,
             kind: tikr_core::QuoteKind::Point,
+            reduce_only: false,
         })
     }
 
@@ -4224,6 +3673,7 @@ mod tests {
             size: Size(Decimal::new(1000, 3)), // 1.000
             tif: tikr_core::TimeInForce::PostOnly,
             kind: tikr_core::QuoteKind::Point,
+            reduce_only: false,
         })
     }
 
@@ -4334,7 +3784,7 @@ mod tests {
 
     /// A write the runner asked of the venue, logged whether or not it failed.
     #[derive(Debug, Clone)]
-    enum Call {
+    pub(crate) enum Call {
         Quote(QuoteIntent),
         Requote(QuoteId),
         Cancel(QuoteId),
@@ -4345,7 +3795,7 @@ mod tests {
 
     /// The venue methods a test can script to fail.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-    enum Op {
+    pub(crate) enum Op {
         Quote,
         Requote,
         Cancel,
@@ -4355,7 +3805,7 @@ mod tests {
         OpenOrders,
     }
 
-    struct MockVenue {
+    pub(crate) struct MockVenue {
         events: Mutex<Option<Vec<MarketEvent>>>,
         infinite: bool,
         // Recording of write-side venue calls (for live-mode tests).
@@ -4365,26 +3815,29 @@ mod tests {
         quote_calls: Arc<Mutex<Vec<QuoteIntent>>>,
         cancel_all_calls: Arc<Mutex<u32>>,
         /// Every write, in the order it arrived.
-        log: Arc<Mutex<Vec<Call>>>,
+        pub(crate) log: Arc<Mutex<Vec<Call>>>,
         /// Errors the next calls of a method answer with, oldest first.
-        errors: Mutex<HashMap<Op, VecDeque<VenueError>>>,
+        errors: Arc<Mutex<HashMap<Op, VecDeque<VenueError>>>>,
+        /// The event stream stays open after its last event.
+        quiet: bool,
         /// Signed position size `position` answers with.
-        position: Mutex<Decimal>,
+        pub(crate) position: Mutex<Decimal>,
         /// What `open_orders` answers with; cancels remove from it.
-        resting: Mutex<Vec<OpenOrder>>,
+        pub(crate) resting: Arc<Mutex<Vec<OpenOrder>>>,
     }
 
     impl MockVenue {
-        fn finite(events: Vec<MarketEvent>) -> Self {
+        pub(crate) fn finite(events: Vec<MarketEvent>) -> Self {
             Self {
                 events: Mutex::new(Some(events)),
                 infinite: false,
                 quote_calls: Arc::new(Mutex::new(Vec::new())),
                 cancel_all_calls: Arc::new(Mutex::new(0)),
                 log: Arc::new(Mutex::new(Vec::new())),
-                errors: Mutex::new(HashMap::new()),
+                errors: Arc::new(Mutex::new(HashMap::new())),
+                quiet: false,
                 position: Mutex::new(Decimal::ZERO),
-                resting: Mutex::new(Vec::new()),
+                resting: Arc::new(Mutex::new(Vec::new())),
             }
         }
         fn infinite_heartbeats() -> Self {
@@ -4394,7 +3847,7 @@ mod tests {
             }
         }
         /// Make the next unscripted call of `op` fail with `error`.
-        fn fail(&self, op: Op, error: VenueError) {
+        pub(crate) fn fail(&self, op: Op, error: VenueError) {
             self.errors
                 .lock()
                 .unwrap()
@@ -4442,7 +3895,11 @@ mod tests {
                 Ok(Box::pin(s))
             } else {
                 let events = self.events.lock().unwrap().take().unwrap_or_default();
-                Ok(Box::pin(stream::iter(events)))
+                if self.quiet {
+                    Ok(Box::pin(stream::iter(events).chain(stream::pending())))
+                } else {
+                    Ok(Box::pin(stream::iter(events)))
+                }
             }
         }
         async fn quote(&self, intent: QuoteIntent) -> Result<QuoteId, VenueError> {
@@ -4521,6 +3978,7 @@ mod tests {
             size: Size(Decimal::ONE),
             tif: tikr_core::TimeInForce::PostOnly,
             kind: tikr_core::QuoteKind::Point,
+            reduce_only: false,
         };
 
         assert!(venue.cancel(id).await.is_err());
@@ -4568,7 +4026,7 @@ mod tests {
         );
     }
 
-    fn make_symbol() -> Symbol {
+    pub(crate) fn make_symbol() -> Symbol {
         Symbol {
             base: Asset::new("BTC"),
             quote: Asset::new("USDC"),
@@ -4588,7 +4046,7 @@ mod tests {
         })
     }
 
-    fn fill_sim() -> FillSim {
+    pub(crate) fn fill_sim() -> FillSim {
         FillSim::new(FillSimConfig {
             submit_latency_ms: 0,
             cancel_latency_ms: 0,
@@ -4627,6 +4085,7 @@ mod tests {
             order_balance_pct: Decimal::ZERO,
             max_position_pct: Decimal::ZERO,
             min_notional: Decimal::ZERO,
+            min_qty: Decimal::ZERO,
             max_expected_open_orders: 2,
             liquidation: None,
             mark_series: None,
@@ -5261,6 +4720,7 @@ mod tests {
             order_balance_pct: Decimal::ZERO,
             max_position_pct: Decimal::ZERO,
             min_notional: Decimal::ZERO,
+            min_qty: Decimal::ZERO,
             max_expected_open_orders: 2,
             liquidation: None,
             mark_series: None,
@@ -5369,6 +4829,7 @@ mod tests {
             order_balance_pct: Decimal::ZERO,
             max_position_pct: Decimal::ZERO,
             min_notional: Decimal::ZERO,
+            min_qty: Decimal::ZERO,
             max_expected_open_orders: 2,
             liquidation: None,
             mark_series: None,
@@ -5396,6 +4857,269 @@ mod tests {
             0,
             "paper mode must not dispatch Quote to venue"
         );
+    }
+
+    #[test]
+    fn a_live_reduce_only_quote_passes_the_bot_inventory_cap() {
+        // Without reduce-only, the worst case of this sell is a short past the
+        // cap.
+        let close = tikr_strategy::Action::Quote(QuoteIntent {
+            symbol: make_symbol(),
+            side: Side::Ask,
+            price: Price(Decimal::from(100)),
+            size: Size(Decimal::from(16)),
+            tif: tikr_core::TimeInForce::PostOnly,
+            kind: tikr_core::QuoteKind::Point,
+            reduce_only: true,
+        });
+        let capped = |live| {
+            apply_bot_inventory_cap(
+                vec![close.clone()],
+                Decimal::from(1_000),
+                Decimal::ZERO,
+                Decimal::ZERO,
+                Decimal::from(500),
+                live,
+            )
+            .len()
+        };
+        assert_eq!(capped(true), 1);
+        assert_eq!(capped(false), 0, "paper behaves as before");
+    }
+
+    /// Cancels everything, closes and opens on every book update.
+    struct Churner;
+
+    impl Strategy for Churner {
+        type Config = ();
+
+        fn new((): ()) -> Self {
+            Self
+        }
+
+        fn name(&self) -> &str {
+            "churner"
+        }
+
+        fn on_event(
+            &mut self,
+            ctx: &StrategyContext<'_>,
+            event: &MarketEvent,
+        ) -> Vec<tikr_strategy::Action> {
+            if !matches!(event, MarketEvent::BookUpdate { .. }) {
+                return Vec::new();
+            }
+            let quote = |side, tif, reduce_only| {
+                tikr_strategy::Action::Quote(QuoteIntent {
+                    symbol: ctx.symbol.clone(),
+                    side,
+                    price: Price(Decimal::from(100)),
+                    size: Size(Decimal::ONE),
+                    tif,
+                    kind: tikr_core::QuoteKind::Point,
+                    reduce_only,
+                })
+            };
+            vec![
+                tikr_strategy::Action::CancelAll,
+                quote(Side::Ask, tikr_core::TimeInForce::IOC, true),
+                quote(Side::Bid, tikr_core::TimeInForce::PostOnly, false),
+            ]
+        }
+    }
+
+    /// Run `venue`'s events through a live runner and return what it was sent.
+    /// A quiet venue is shut down after a minute.
+    async fn run_live(venue: MockVenue) -> Vec<Call> {
+        let temp = TempDir::new().unwrap();
+        let log = venue.log.clone();
+        let quiet = venue.quiet;
+        let (_fill_tx, fill_rx) = mpsc::unbounded_channel::<Fill>();
+        let (tx, rx) = watch::channel(false);
+        let run = run_with_resume(
+            venue,
+            Churner,
+            fill_sim(),
+            make_symbol(),
+            rx,
+            test_config(temp.path().into()),
+            None,
+            None,
+            None,
+            Some(fill_rx),
+            None,
+        );
+        let stop = async {
+            if quiet {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                tx.send(true).unwrap();
+            }
+        };
+        tokio::join!(run, stop);
+        log.lock().unwrap().clone()
+    }
+
+    fn cancel_alls(log: &[Call]) -> usize {
+        log.iter()
+            .filter(|call| matches!(call, Call::CancelAll))
+            .count()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_status_tick_retries_a_failed_cancel_in_a_quiet_market() {
+        let mut venue = MockVenue::finite(vec![book_event(1_000)]);
+        venue.quiet = true;
+        venue.fail(
+            Op::CancelAll,
+            VenueError::Network(std::io::Error::other("down")),
+        );
+        let log = run_live(venue).await;
+        assert_eq!(cancel_alls(&log), 2, "{log:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_orphan_sweep_is_retried() {
+        let mut venue = MockVenue::finite(Vec::new());
+        venue.quiet = true;
+        let (resting, errors) = (venue.resting.clone(), venue.errors.clone());
+        let log = venue.log.clone();
+        // Orphans turn up after the startup reconciliation, before the sweep.
+        let orphans = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            for price in [90, 91, 92] {
+                resting.lock().unwrap().push(OpenOrder {
+                    id: QuoteId::new(),
+                    symbol: make_symbol(),
+                    side: Side::Bid,
+                    price: Price(Decimal::from(price)),
+                    size: Size(Decimal::ONE),
+                });
+            }
+            errors
+                .lock()
+                .unwrap()
+                .entry(Op::CancelAll)
+                .or_default()
+                .push_back(VenueError::Network(std::io::Error::other("down")));
+            // Past one sweep and short of the next, which would cancel too.
+            tokio::time::sleep(Duration::from_secs(35)).await;
+            cancel_alls(&log.lock().unwrap())
+        };
+        let (_, by_then) = tokio::join!(run_live(venue), orphans);
+        assert_eq!(by_then, 2, "the failed sweep and its retry");
+    }
+
+    #[tokio::test]
+    async fn no_new_order_follows_an_unreadable_startup_state() {
+        let venue = MockVenue::finite(vec![book_event(1_000)]);
+        venue.fail(
+            Op::OpenOrders,
+            VenueError::Network(std::io::Error::other("down")),
+        );
+        let log = run_live(venue).await;
+        assert!(
+            log.iter()
+                .all(|call| !matches!(call, Call::Quote(q) if !q.reduce_only)),
+            "{log:?}"
+        );
+    }
+
+    fn book_event(ts: u64) -> MarketEvent {
+        let level = |price: i64| Level {
+            price: Price(Decimal::from(price)),
+            size: Size(Decimal::ONE),
+        };
+        MarketEvent::BookUpdate {
+            snapshot: Snapshot {
+                symbol: make_symbol(),
+                bids: vec![level(100)],
+                asks: vec![level(101)],
+                ts: Timestamp(ts),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_cancel_all_lets_only_the_close_through() {
+        let venue = MockVenue::finite(vec![book_event(1_000)]);
+        venue.fail(
+            Op::CancelAll,
+            VenueError::Network(std::io::Error::other("down")),
+        );
+        let log = run_live(venue).await;
+        assert!(
+            matches!(
+                log.as_slice(),
+                [Call::CancelAll, Call::Quote(close)] if close.reduce_only
+            ),
+            "{log:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_new_order_follows_a_failed_startup_cancel_all() {
+        let venue = MockVenue::finite(vec![book_event(1_000), book_event(2_000)]);
+        venue.resting.lock().unwrap().push(OpenOrder {
+            id: QuoteId::new(),
+            symbol: make_symbol(),
+            side: Side::Bid,
+            price: Price(Decimal::from(90)),
+            size: Size(Decimal::ONE),
+        });
+        venue.fail(
+            Op::CancelAll,
+            VenueError::Network(std::io::Error::other("down")),
+        );
+        let log = run_live(venue).await;
+        assert!(
+            log.iter()
+                .all(|call| !matches!(call, Call::Quote(q) if !q.reduce_only)),
+            "{log:?}"
+        );
+        assert!(matches!(log.first(), Some(Call::CancelAll)), "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn the_post_fill_path_withholds_quotes_after_a_failed_cancel_all() {
+        let venue = MockVenue::finite(Vec::new());
+        venue.fail(
+            Op::CancelAll,
+            VenueError::Network(std::io::Error::other("down")),
+        );
+        let symbol = make_symbol();
+        let flat = Position {
+            symbol: symbol.clone(),
+            size: SignedSize(Decimal::ZERO),
+            avg_entry: Price(Decimal::ZERO),
+            realized_pnl: Notional(Decimal::ZERO),
+        };
+        let entry = tikr_strategy::Action::Quote(QuoteIntent {
+            symbol: symbol.clone(),
+            side: Side::Bid,
+            price: Price(Decimal::from(100)),
+            size: Size(Decimal::ONE),
+            tif: tikr_core::TimeInForce::PostOnly,
+            kind: tikr_core::QuoteKind::Point,
+            reduce_only: false,
+        });
+        dispatch_post_fill_actions(
+            vec![tikr_strategy::Action::CancelAll, entry],
+            &venue,
+            &mut fill_sim(),
+            &symbol,
+            Timestamp(1_000),
+            &flat,
+            &empty_snapshot(&symbol),
+            true,
+            &mut LiveDispatch::new(),
+            Decimal::ZERO,
+            Decimal::ZERO,
+            Decimal::ZERO,
+            None,
+        )
+        .await;
+        let log = venue.log.lock().unwrap();
+        assert!(matches!(log.as_slice(), [Call::CancelAll]), "{log:?}");
     }
 
     #[tokio::test]
@@ -5442,10 +5166,8 @@ mod tests {
             venue: VenueId::new("test"),
             kind: MarketKind::Perp,
         };
-        let mut side_fails: HashMap<String, (u32, u32)> = HashMap::new();
-        let mut side_fails_last: HashMap<String, Instant> = HashMap::new();
+        let mut live = LiveDispatch::new();
         let mut fill_sim = fill_sim();
-        let mut strategy = layered_grid();
 
         // One bid quote — batch_quote returns Rejected (non-transient).
         let actions = vec![tikr_strategy::Action::Quote(QuoteIntent {
@@ -5455,6 +5177,7 @@ mod tests {
             size: Size(Decimal::ONE),
             tif: tikr_core::TimeInForce::PostOnly,
             kind: tikr_core::QuoteKind::Point,
+            reduce_only: false,
         })];
 
         let pos = Position {
@@ -5474,18 +5197,16 @@ mod tests {
             actions,
             &FailQuoteVenue,
             &mut fill_sim,
-            &mut strategy,
             &symbol,
             Timestamp(1000),
             &pos,
             &book,
             true,
-            &mut side_fails,
-            &mut side_fails_last,
+            &mut live,
+            Decimal::ZERO,
             Decimal::ZERO,
             Decimal::ZERO,
             None,
-            &mut None,
         )
         .await;
 
@@ -5493,10 +5214,10 @@ mod tests {
         // so SIDE_FAILS_RESET_AFTER can clear the lockout.
         let key = symbol.base.0.to_string();
         assert!(
-            side_fails_last.contains_key(&key),
+            live.side_fails_last.contains_key(&key),
             "post-fill non-transient error must set side_fails_last"
         );
-        let &(bid_fails, ask_fails) = side_fails.get(&key).unwrap();
+        let &(bid_fails, ask_fails) = live.side_fails.get(&key).unwrap();
         assert_eq!(bid_fails, 1, "bid failure counter must increment");
         assert_eq!(ask_fails, 0, "ask failures must remain 0");
     }

@@ -321,6 +321,7 @@ pub(crate) fn make_post_only_intent(
         size,
         tif: TimeInForce::PostOnly,
         kind: QuoteKind::Point,
+        reduce_only: false,
     }
 }
 
@@ -339,6 +340,7 @@ pub(crate) fn post_only_pair(symbol: &Symbol, bid: Price, ask: Price, size: Size
             size,
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
+            reduce_only: false,
         }));
     }
     actions
@@ -442,6 +444,7 @@ mod tests {
             size: tikr_core::Size(Decimal::new(1, 1)),
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
+            reduce_only: false,
         }
     }
 

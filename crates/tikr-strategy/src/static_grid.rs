@@ -443,6 +443,7 @@ impl StaticGrid {
             size: Size(qty),
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
+            reduce_only: false,
         })
     }
 
@@ -1079,6 +1080,7 @@ mod tests {
                 size: Size(Decimal::ONE),
                 tif: TimeInForce::PostOnly,
                 kind: QuoteKind::Point,
+                reduce_only: false,
             },
         )
     }

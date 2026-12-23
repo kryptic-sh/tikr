@@ -349,6 +349,7 @@ impl RsiMr {
             size: self.quote_size(price),
             tif,
             kind: QuoteKind::Point,
+            reduce_only: false,
         })
     }
 
@@ -364,16 +365,19 @@ impl RsiMr {
         } else {
             pos_abs
         };
-        if qty <= Decimal::ZERO {
-            return self.make_quote(ctx.symbol, Side::Ask, price, tif);
-        }
+        let size = if qty > Decimal::ZERO {
+            Size(qty)
+        } else {
+            self.quote_size(price)
+        };
         Action::Quote(QuoteIntent {
             symbol: ctx.symbol.clone(),
             side: Side::Ask,
             price,
-            size: Size(qty),
+            size,
             tif,
             kind: QuoteKind::Point,
+            reduce_only: true,
         })
     }
 }
@@ -648,6 +652,21 @@ mod tests {
             latest_book: s,
             open_quotes: open,
             recent_liqs: &[],
+        }
+    }
+
+    #[test]
+    fn every_exit_is_reduce_only() {
+        let strategy = RsiMr::new(cfg());
+        let symbol = sym();
+        let book = snap(Decimal::from(100), Decimal::from(101));
+        let mut position = pos_flat();
+        // With a position, and with no position report to size from.
+        for size in [Decimal::ONE, Decimal::ZERO] {
+            position.size = SignedSize(size);
+            let ctx = ctx_for(&symbol, &book, &position, &[], Timestamp(1));
+            let exit = strategy.make_exit_quote(&ctx, Price(Decimal::from(101)), TimeInForce::IOC);
+            assert!(matches!(exit, Action::Quote(q) if q.reduce_only && q.size.0 > Decimal::ZERO));
         }
     }
 

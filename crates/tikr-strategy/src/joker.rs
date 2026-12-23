@@ -105,6 +105,7 @@ impl Joker {
             size: self.quote_size(price),
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
+            reduce_only: false,
         })
     }
 
@@ -364,6 +365,7 @@ mod tests {
                 size: Size(Decimal::ONE),
                 tif: TimeInForce::PostOnly,
                 kind: QuoteKind::Point,
+                reduce_only: false,
             },
         )];
         let c = ctx(&symbol, &snap, &p, &open);
@@ -520,6 +522,7 @@ mod tests {
                     size: Size(Decimal::ONE),
                     tif: TimeInForce::PostOnly,
                     kind: QuoteKind::Point,
+                    reduce_only: false,
                 },
             ),
             (
@@ -531,6 +534,7 @@ mod tests {
                     size: Size(Decimal::ONE),
                     tif: TimeInForce::PostOnly,
                     kind: QuoteKind::Point,
+                    reduce_only: false,
                 },
             ),
         ];

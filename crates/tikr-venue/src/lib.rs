@@ -52,6 +52,12 @@ pub struct QuoteIntent {
     pub tif: TimeInForce,
     /// Shape of the quote (point or range).
     pub kind: QuoteKind,
+    /// The order may only shrink the position: every close and exit sets it.
+    ///
+    /// A live adapter sends it to the venue, which refuses the order with
+    /// [`VenueError::ReduceOnlyRejected`] rather than open or flip a position.
+    /// Paper and backtest fills ignore it.
+    pub reduce_only: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -84,7 +90,8 @@ pub struct OpenOrder {
 /// **Retryable**: [`VenueError::Network`], [`VenueError::RateLimited`].
 ///
 /// **Terminal**: [`VenueError::InsufficientBalance`], [`VenueError::UnknownQuote`],
-/// [`VenueError::Rejected`], [`VenueError::Internal`].
+/// [`VenueError::Rejected`], [`VenueError::ReduceOnlyRejected`],
+/// [`VenueError::Internal`].
 #[derive(thiserror::Error, Debug)]
 pub enum VenueError {
     /// I/O or transport failure. Retryable with backoff.
@@ -110,6 +117,14 @@ pub enum VenueError {
     /// Venue explicitly rejected the request. Terminal.
     #[error("venue rejected: {reason}")]
     Rejected {
+        /// Human-readable rejection reason from the venue.
+        reason: String,
+    },
+    /// The venue refused a reduce-only order: the position is flat or on the
+    /// other side, or the orders resting with it would close more than the
+    /// position. Read the position again before sending it again.
+    #[error("venue rejected reduce-only order: {reason}")]
+    ReduceOnlyRejected {
         /// Human-readable rejection reason from the venue.
         reason: String,
     },
@@ -340,6 +355,7 @@ mod tests {
             size: Size(Decimal::new(1, 1)),
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
+            reduce_only: false,
         };
         let cloned = intent.clone();
         let dbg = format!("{cloned:?}");

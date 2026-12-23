@@ -51,6 +51,7 @@ impl SimpleGap {
             size: Size(self.config.notional_per_order / price.0),
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
+            reduce_only: false,
         })
     }
 }
@@ -249,6 +250,7 @@ mod tests {
             size: Size(Decimal::new(1, 3)),
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
+            reduce_only: false,
         };
 
         let actions = strategy.on_quote_rejected(

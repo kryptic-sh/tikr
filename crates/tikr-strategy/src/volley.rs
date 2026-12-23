@@ -96,6 +96,7 @@ impl Volley {
             size: self.quote_size(price),
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
+            reduce_only: false,
         })
     }
 }

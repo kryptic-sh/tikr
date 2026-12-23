@@ -286,6 +286,7 @@ impl Ratchet {
                     size: Size(size),
                     tif: TimeInForce::PostOnly,
                     kind: QuoteKind::Point,
+                    reduce_only: false,
                 }));
             }
         }
@@ -299,6 +300,7 @@ impl Ratchet {
                     size: Size(size),
                     tif: TimeInForce::PostOnly,
                     kind: QuoteKind::Point,
+                    reduce_only: false,
                 }));
             }
         }
@@ -405,6 +407,7 @@ impl Ratchet {
                 size: Size(close_qty),
                 tif: TimeInForce::PostOnly,
                 kind: QuoteKind::Point,
+                reduce_only: false,
             }));
         }
 
@@ -450,6 +453,7 @@ impl Ratchet {
                         size: Size(chop_size),
                         tif: TimeInForce::PostOnly,
                         kind: QuoteKind::Point,
+                        reduce_only: false,
                     }));
                 }
             }
@@ -481,6 +485,7 @@ impl Ratchet {
                     size: Size(add_size),
                     tif: TimeInForce::PostOnly,
                     kind: QuoteKind::Point,
+                    reduce_only: false,
                 }));
             }
         }
@@ -507,6 +512,7 @@ impl Ratchet {
             size: Size(qty),
             tif: TimeInForce::IOC,
             kind: QuoteKind::Point,
+            reduce_only: false,
         })
     }
 

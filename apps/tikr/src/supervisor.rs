@@ -11,11 +11,11 @@ use std::time::Duration;
 use anyhow::Result;
 use rust_decimal::Decimal;
 use tikr_binance::BinanceClient;
-use tikr_paper::{BotHandle, InventoryBoostConfig};
+use tikr_paper::{BotHandle, InventoryBoostConfig, close_at_market};
 use tikr_venue::Venue;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tracing::{Instrument, info, warn};
+use tracing::{Instrument, error, info, warn};
 
 use crate::build::to_spec;
 use crate::config::BotConfig;
@@ -231,10 +231,11 @@ pub fn spawn_supervisor(
 
                 // Exponential backoff: 2^attempt seconds, capped at 60. If the
                 // spawn was rate limited, honor `retry_after` as a floor (capped
-                // at 10min) so we don't respawn into the same active limit.
+                // at `MAX_RETRY_AFTER`) so we don't respawn into the same
+                // active limit.
                 let backoff = (1u64 << attempt.min(6)).min(60);
                 let delay = match rate_limit_delay_ms {
-                    Some(ms) => backoff.max((ms / 1000).clamp(1, 600)),
+                    Some(ms) => backoff.max((ms / 1000).clamp(1, MAX_RETRY_AFTER.as_secs())),
                     None => backoff,
                 };
                 warn!(delay_secs = delay, "respawning bot in {delay}s");
@@ -488,12 +489,11 @@ pub(crate) async fn reset_symbol_state(venue: &BinanceClient, symbol: &tikr_core
                 && avg_entry_known
                 && notional_approx < min_n
             {
-                // Dust (below minNotional). Do NOT route through the limit
-                // fallback — its `quote()` would bump the size back UP to
-                // minNotional and OVER-close (flip the position). Close it
-                // directly with a reduce-only MARKET order, which is exempt
-                // from the minNotional filter. Leaving it (the old behavior)
-                // orphaned dust on the account when the bot rotated out.
+                // Dust (below minNotional). Not worth a limit order and a
+                // 10 s wait: close it with a reduce-only MARKET order, which
+                // is exempt from the minNotional filter. Leaving it (the old
+                // behavior) orphaned dust on the account when the bot rotated
+                // out.
                 info!(
                     qty = %qty,
                     entry = %pos.avg_entry.0,
@@ -501,11 +501,7 @@ pub(crate) async fn reset_symbol_state(venue: &BinanceClient, symbol: &tikr_core
                     min_notional = %min_n,
                     "flattening dust position below minNotional via reduce-only market"
                 );
-                if let Err(e) = venue.market_close(symbol, close_side, Size(qty)).await {
-                    warn!(error = ?e, qty = %qty, "dust reduce-only market close FAILED — position left open");
-                    return false;
-                }
-                return ok;
+                return close_position(venue, symbol, close_side, Size(qty)).await && ok;
             }
             if !flatten_with_limit_fallback(venue, symbol, close_side, Size(qty)).await {
                 ok = false;
@@ -518,6 +514,43 @@ pub(crate) async fn reset_symbol_state(venue: &BinanceClient, symbol: &tikr_core
         }
     }
     ok
+}
+
+/// The longest a venue's `Retry-After` is waited out.
+const MAX_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Tries of a market close before it is given up.
+const CLOSE_ATTEMPTS: u32 = 3;
+
+/// Wait between those tries, unless the venue asks for longer.
+const CLOSE_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Close with a reduce-only market order, trying a few times. Returns `false`
+/// if the position may still be open.
+async fn close_position(
+    venue: &BinanceClient,
+    symbol: &tikr_core::Symbol,
+    side: tikr_core::Side,
+    qty: tikr_core::Size,
+) -> bool {
+    for attempt in 1..=CLOSE_ATTEMPTS {
+        let (_, result) = close_at_market(venue, symbol, side, qty).await;
+        let Err(e) = result else {
+            return true;
+        };
+        error!(error = ?e, qty = %qty.0, attempt, "market close FAILED — position left open");
+        if attempt < CLOSE_ATTEMPTS {
+            let wait = match e {
+                tikr_venue::VenueError::RateLimited { retry_after_ms } => {
+                    let asked = std::time::Duration::from_millis(retry_after_ms);
+                    CLOSE_RETRY.max(asked.min(MAX_RETRY_AFTER))
+                }
+                _ => CLOSE_RETRY,
+            };
+            tokio::time::sleep(wait).await;
+        }
+    }
+    false
 }
 
 /// Try to close with a limit order at mid; fall back to market after 10s.
@@ -550,14 +583,14 @@ async fn flatten_with_limit_fallback(
                 .unwrap_or(Decimal::ZERO);
             if bid <= Decimal::ZERO || ask <= Decimal::ZERO || ask <= bid {
                 info!("invalid book for limit close, using market order");
-                return venue.market_close(symbol, side, qty).await.is_ok();
+                return close_position(venue, symbol, side, qty).await;
             }
             // Use mid price — aggressive enough to likely fill within 10s
             Price((bid + ask) / Decimal::from(2))
         }
         Err(e) => {
             warn!(error = ?e, "snapshot failed for limit close, using market order");
-            return venue.market_close(symbol, side, qty).await.is_ok();
+            return close_position(venue, symbol, side, qty).await;
         }
     };
 
@@ -576,6 +609,7 @@ async fn flatten_with_limit_fallback(
         size: qty,
         tif: TimeInForce::GTC,
         kind: QuoteKind::Point,
+        reduce_only: true,
     };
 
     match venue.quote(intent).await {
@@ -589,13 +623,12 @@ async fn flatten_with_limit_fallback(
                         remaining = %remaining,
                         "limit close did not fully fill in 10s, using market order for remainder"
                     );
-                    let _ = venue.cancel_all(symbol).await;
-                    if let Err(e) = venue.market_close(symbol, side, Size(remaining)).await {
-                        warn!(error = ?e, remaining = %remaining,
-                            "market close of flatten remainder FAILED — position left open (will be re-adopted next wave_auto cycle)");
-                        return false;
+                    // The close goes out either way: it is reduce-only, and
+                    // cancels the limit itself if the venue refuses it.
+                    if let Err(e) = venue.cancel_all(symbol).await {
+                        warn!(error = ?e, "cancel_all of the limit close failed");
                     }
-                    true
+                    close_position(venue, symbol, side, Size(remaining)).await
                 }
                 Ok(_) => {
                     info!("limit close fully filled");
@@ -609,12 +642,7 @@ async fn flatten_with_limit_fallback(
         }
         Err(e) => {
             warn!(error = ?e, "limit close failed, falling back to market order");
-            if let Err(e) = venue.market_close(symbol, side, qty).await {
-                warn!(error = ?e, qty = %qty.0,
-                    "market close fallback FAILED — position left open (will be re-adopted next wave_auto cycle)");
-                return false;
-            }
-            true
+            close_position(venue, symbol, side, qty).await
         }
     }
 }

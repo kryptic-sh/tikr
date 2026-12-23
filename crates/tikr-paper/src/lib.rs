@@ -36,6 +36,8 @@
 
 pub mod alerts;
 pub mod bagger;
+mod dispatch;
+mod held_exit;
 pub mod live;
 pub mod metrics;
 pub mod multi;
@@ -48,6 +50,7 @@ pub mod state;
 pub use alerts::{
     Alert, AlertError, AlertSink, MultiSink, Severity, StdoutSink, WebhookFormat, WebhookSink,
 };
+pub use held_exit::{Cancelled, close_at_market};
 pub use live::LiveSnapshot;
 pub use metrics::MetricRegistry;
 pub use multi::{MultiPaperReport, MultiSymbolRun, run_multi};

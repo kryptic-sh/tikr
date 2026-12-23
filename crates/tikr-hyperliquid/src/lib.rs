@@ -54,7 +54,9 @@ pub use ws::subscribe_user_events;
 use alloy_signer_local::PrivateKeySigner;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use tikr_core::{Decimal, Fill, MarketEvent, Position, Price, Side, Size, Snapshot, Symbol};
+use tikr_core::{
+    Decimal, Fill, MarketEvent, Position, Price, Side, Size, Snapshot, Symbol, TimeInForce,
+};
 use tikr_venue::{OpenOrder, QuoteId, QuoteIntent, Venue, VenueError};
 use tracing::warn;
 
@@ -230,6 +232,18 @@ impl Hyperliquid {
     }
 }
 
+/// The `tif` Hyperliquid takes for `tif`. It has no fill-or-kill.
+fn wire_tif(tif: TimeInForce) -> Result<&'static str, VenueError> {
+    match tif {
+        TimeInForce::PostOnly => Ok("Alo"),
+        TimeInForce::IOC => Ok("Ioc"),
+        TimeInForce::GTC => Ok("Gtc"),
+        TimeInForce::FOK => Err(VenueError::Rejected {
+            reason: "Hyperliquid has no fill-or-kill orders".into(),
+        }),
+    }
+}
+
 #[async_trait]
 impl Venue for Hyperliquid {
     fn id(&self) -> &str {
@@ -245,12 +259,13 @@ impl Venue for Hyperliquid {
         ws::subscribe_stream(self.config.clone(), symbol.clone()).await
     }
 
-    /// Place a post-only limit order.
+    /// Place a limit order.
     ///
     /// Maps `intent.side` → `is_buy: bool` and delegates to
     /// [`ExchangeClient::place_order`]. The returned `QuoteId` encodes the
     /// venue-assigned `oid` as `Uuid::from_u128(oid as u128)`.
     async fn quote(&self, intent: QuoteIntent) -> Result<QuoteId, VenueError> {
+        let tif = wire_tif(intent.tif)?;
         let exchange = self.require_exchange()?;
         let coin = intent.symbol.base.0.as_ref();
         let is_buy = intent.side == tikr_core::Side::Bid;
@@ -266,8 +281,8 @@ impl Venue for Hyperliquid {
                 intent.size,
                 is_buy,
                 quote_id,
-                false,
-                "Alo",
+                intent.reduce_only,
+                tif,
             )
             .await?;
         Ok(quote_id_from_oid(oid))
@@ -280,6 +295,9 @@ impl Venue for Hyperliquid {
     /// to `Ok`). Ambiguous failures retain the old local order state for
     /// reconciliation.
     async fn requote(&self, id: QuoteId, intent: QuoteIntent) -> Result<(), VenueError> {
+        // Before the cancel: an order that cannot be placed must not cost the
+        // one it replaces.
+        let tif = wire_tif(intent.tif)?;
         let exchange = self.require_exchange()?;
         let coin = intent.symbol.base.0.as_ref();
 
@@ -298,8 +316,8 @@ impl Venue for Hyperliquid {
                 intent.size,
                 is_buy,
                 new_quote_id,
-                false,
-                "Alo",
+                intent.reduce_only,
+                tif,
             )
             .await?;
         Ok(())
@@ -387,5 +405,18 @@ impl Venue for Hyperliquid {
         let client = client::HyperliquidClient::new(self.config.env);
         let coin = symbol.base.0.as_ref();
         client.user_fills_since(user, coin, since_ts).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_ioc_order_goes_out_as_ioc_and_fill_or_kill_is_refused() {
+        assert_eq!(wire_tif(TimeInForce::IOC).unwrap(), "Ioc");
+        assert_eq!(wire_tif(TimeInForce::PostOnly).unwrap(), "Alo");
+        assert_eq!(wire_tif(TimeInForce::GTC).unwrap(), "Gtc");
+        assert!(wire_tif(TimeInForce::FOK).is_err());
     }
 }

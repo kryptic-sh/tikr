@@ -275,6 +275,7 @@ impl LiqFade {
             size: self.quote_size_at(price),
             tif,
             kind: QuoteKind::Point,
+            reduce_only: false,
         })
     }
 
@@ -297,6 +298,7 @@ impl LiqFade {
             size: Size(qty),
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
+            reduce_only: true,
         })
     }
 
@@ -975,6 +977,7 @@ mod tests {
             panic!("expected TP Quote");
         };
         assert_eq!(intent.side, Side::Ask);
+        assert!(intent.reduce_only);
         // TP sized from the fill (position report is flat in this fixture).
         assert_eq!(intent.size.0, Decimal::from_str_exact("0.001").unwrap());
         // TP price = pre_liq_mid (100_005) × (1 - 10bps/10000) = 99_905.005
@@ -1084,5 +1087,6 @@ mod tests {
         };
         assert_eq!(intent.side, Side::Ask);
         assert_eq!(intent.tif, TimeInForce::IOC);
+        assert!(intent.reduce_only);
     }
 }

@@ -167,6 +167,7 @@ impl Strategy for AggressiveTestStrategy {
                         size: self.size,
                         tif: TimeInForce::PostOnly,
                         kind: QuoteKind::Point,
+                        reduce_only: false,
                     }));
                 }
                 actions
@@ -383,6 +384,7 @@ async fn risk_resume_alerting_capstone() {
         order_balance_pct: Decimal::ZERO,
         max_position_pct: Decimal::ZERO,
         min_notional: Decimal::ZERO,
+        min_qty: Decimal::ZERO,
         max_expected_open_orders: 2,
         liquidation: None,
         mark_series: None,

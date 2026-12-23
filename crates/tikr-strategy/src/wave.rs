@@ -326,6 +326,7 @@ impl Wave {
             size: self.size_for_notional(price, notional),
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
+            reduce_only: false,
         })
     }
 
@@ -2115,6 +2116,7 @@ mod tests {
             size: Size(Decimal::ONE),
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
+            reduce_only: false,
         };
         open.push((QuoteId::new(), far_ask(Decimal::from(101))));
         open.push((QuoteId::new(), far_ask(Decimal::from(102))));

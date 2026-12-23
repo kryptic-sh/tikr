@@ -115,6 +115,7 @@ impl LadderReentry {
             size: Size(self.config.notional_per_order / price.0),
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
+            reduce_only: false,
         })
     }
 
@@ -149,6 +150,7 @@ impl LadderReentry {
             size: Size(size),
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
+            reduce_only: true,
         })]
     }
 }
@@ -403,6 +405,7 @@ mod tests {
                     size: Size(Decimal::ONE),
                     tif: TimeInForce::PostOnly,
                     kind: QuoteKind::Point,
+                    reduce_only: false,
                 },
             ),
             (
@@ -414,6 +417,7 @@ mod tests {
                     size: Size(Decimal::ONE),
                     tif: TimeInForce::PostOnly,
                     kind: QuoteKind::Point,
+                    reduce_only: false,
                 },
             ),
             (
@@ -425,6 +429,7 @@ mod tests {
                     size: Size(Decimal::ONE),
                     tif: TimeInForce::PostOnly,
                     kind: QuoteKind::Point,
+                    reduce_only: false,
                 },
             ),
         ];
@@ -473,6 +478,7 @@ mod tests {
                     size: Size(Decimal::ONE),
                     tif: TimeInForce::PostOnly,
                     kind: QuoteKind::Point,
+                    reduce_only: false,
                 },
             ),
             (
@@ -484,6 +490,7 @@ mod tests {
                     size: Size(Decimal::ONE),
                     tif: TimeInForce::PostOnly,
                     kind: QuoteKind::Point,
+                    reduce_only: false,
                 },
             ),
             (
@@ -495,6 +502,7 @@ mod tests {
                     size: Size(Decimal::ONE),
                     tif: TimeInForce::PostOnly,
                     kind: QuoteKind::Point,
+                    reduce_only: false,
                 },
             ),
         ];
@@ -537,6 +545,7 @@ mod tests {
             size: Size(Decimal::new(1, 3)),
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
+            reduce_only: false,
         };
 
         let actions = strategy.on_quote_rejected(
@@ -550,6 +559,7 @@ mod tests {
                 assert_eq!(q.side, Side::Ask);
                 assert_eq!(q.price.0, Decimal::from(101_000));
                 assert!(q.size.0 <= position.size.0);
+                assert!(q.reduce_only);
             }
             _ => panic!("expected rebalance quote"),
         }
@@ -568,6 +578,7 @@ mod tests {
             size: Size(Decimal::new(1, 3)),
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
+            reduce_only: false,
         };
 
         let actions = strategy.on_quote_rejected(
@@ -581,6 +592,7 @@ mod tests {
                 assert_eq!(q.side, Side::Bid);
                 assert_eq!(q.price.0, Decimal::from(99_000));
                 assert!(q.size.0 <= position.size.0.abs());
+                assert!(q.reduce_only);
             }
             _ => panic!("expected rebalance quote"),
         }

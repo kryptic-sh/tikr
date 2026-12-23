@@ -278,6 +278,7 @@ mod tests {
             size: Size(Decimal::from(size)),
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
+            reduce_only: false,
         })
     }
 

@@ -88,6 +88,7 @@ impl MicroMeanReversion {
             size: Size(notional / price.0),
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
+            reduce_only: false,
         })
     }
 
@@ -148,13 +149,25 @@ impl MicroMeanReversion {
         self.make_quote(ctx.symbol, side, Price(price))
     }
 
-    fn exit_quote(&self, symbol: &Symbol, fill_price: Price, fill_side: Side) -> Action {
+    /// The resting exit for a signed `position`: on the side that reduces it,
+    /// for all of it, `exit_bps` past `anchor`. The side of the fill that led
+    /// here says nothing about it, since that may have been an exit.
+    fn exit_quote(&self, symbol: &Symbol, anchor: Price, position: Decimal) -> Action {
         let gap = Decimal::from(self.config.exit_bps) / Decimal::from(10_000);
-        let (side, price) = match fill_side {
-            Side::Bid => (Side::Ask, Price(fill_price.0 * (Decimal::ONE + gap))),
-            Side::Ask => (Side::Bid, Price(fill_price.0 * (Decimal::ONE - gap))),
+        let (side, price) = if position > Decimal::ZERO {
+            (Side::Ask, Price(anchor.0 * (Decimal::ONE + gap)))
+        } else {
+            (Side::Bid, Price(anchor.0 * (Decimal::ONE - gap)))
         };
-        self.make_quote(symbol, side, price)
+        Action::Quote(QuoteIntent {
+            symbol: symbol.clone(),
+            side,
+            price,
+            size: Size(position.abs()),
+            tif: TimeInForce::PostOnly,
+            kind: QuoteKind::Point,
+            reduce_only: true,
+        })
     }
 
     fn open_entries(&self, ctx: &StrategyContext<'_>, side: Side) -> u32 {
@@ -319,6 +332,7 @@ impl Strategy for MicroMeanReversion {
                     size: qty,
                     tif: TimeInForce::PostOnly,
                     kind: QuoteKind::Point,
+                    reduce_only: true,
                 });
                 return vec![Action::CancelAll, exit];
             }
@@ -410,7 +424,7 @@ impl Strategy for MicroMeanReversion {
                 } else {
                     fill.price
                 };
-                let exit = self.exit_quote(ctx.symbol, anchor, fill.side);
+                let exit = self.exit_quote(ctx.symbol, anchor, ctx.position.size.0);
                 vec![Action::CancelAll, exit]
             }
             MarketEvent::BookUpdate { .. }
@@ -454,7 +468,7 @@ impl Strategy for MicroMeanReversion {
             } else {
                 intent.price
             };
-            return vec![self.exit_quote(ctx.symbol, anchor, pos_side)];
+            return vec![self.exit_quote(ctx.symbol, anchor, ctx.position.size.0)];
         }
         // Re-quote entries as entries.
         vec![self.entry_quote(ctx, mid, intent.side)]
@@ -564,7 +578,10 @@ mod tests {
         );
         assert_eq!(actions.len(), 1);
         match &actions[0] {
-            Action::Quote(q) => assert_eq!(q.side, Side::Ask),
+            Action::Quote(q) => {
+                assert_eq!(q.side, Side::Ask);
+                assert!(!q.reduce_only, "an entry may open a position");
+            }
             _ => panic!("expected quote"),
         }
     }
@@ -618,6 +635,7 @@ mod tests {
         };
         assert_eq!(exit.side, Side::Ask, "long exit is Ask side");
         assert_eq!(exit.tif, TimeInForce::PostOnly);
+        assert!(exit.reduce_only);
         // Fixed target = 100_440 * 1.0003.
         let expected = Decimal::from(100_440) * (Decimal::ONE + Decimal::new(3, 4));
         assert_eq!(exit.price.0, expected, "fixed target = avg_entry+floor_bps");
@@ -670,8 +688,40 @@ mod tests {
             "first action must be CancelAll"
         );
         match &actions[1] {
-            Action::Quote(q) => assert_eq!(q.side, Side::Ask),
+            Action::Quote(q) => {
+                assert_eq!(q.side, Side::Ask);
+                assert!(q.reduce_only);
+            }
             _ => panic!("expected quote"),
         }
+    }
+
+    #[test]
+    fn a_partly_filled_exit_is_replaced_on_its_own_side_for_what_is_left() {
+        let symbol = sym();
+        let snapshot = book(&symbol);
+        // Long 2, and the resting sell has just filled 1.
+        let position = long_position(&symbol, Decimal::from(100_000), Decimal::ONE);
+        let actions = strategy().on_event(
+            &ctx(&symbol, &snapshot, &position, &[]),
+            &MarketEvent::Fill(tikr_core::Fill {
+                quote_id: QuoteId::new(),
+                price: Price(Decimal::from(100_100)),
+                size: Size(Decimal::ONE),
+                fee_asset: Asset::new("USDT"),
+                fee_amount: Decimal::ZERO,
+                fee_quote: Notional(Decimal::ZERO),
+                side: Side::Ask,
+                ts: Timestamp(2),
+                is_full: true,
+                trade_id: None,
+            }),
+        );
+        let Some(Action::Quote(exit)) = actions.last() else {
+            panic!("expected an exit, got {actions:?}");
+        };
+        assert_eq!(exit.side, Side::Ask);
+        assert_eq!(exit.size.0, Decimal::ONE);
+        assert!(exit.reduce_only);
     }
 }

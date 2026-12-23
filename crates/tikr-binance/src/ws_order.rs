@@ -148,6 +148,10 @@ impl WsOrderClient {
     ///
     /// `price` and `quantity` are pre-rounded wire strings, e.g. `"29500.00"`.
     /// Returns the venue-assigned `QuoteId`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per order field, as in futs::place_order"
+    )]
     pub async fn place(
         &self,
         symbol: &str,
@@ -156,8 +160,17 @@ impl WsOrderClient {
         quantity: &str,
         client_order_id: &str,
         tif: TimeInForce,
+        reduce_only: bool,
     ) -> Result<QuoteId, VenueError> {
-        let params = build_place_params(symbol, side, price, quantity, client_order_id, tif);
+        let params = build_place_params(
+            symbol,
+            side,
+            price,
+            quantity,
+            client_order_id,
+            tif,
+            reduce_only,
+        );
         let result = self.request("order.place", params).await?;
         let order_id = result
             .get("orderId")
@@ -543,10 +556,11 @@ pub(crate) fn build_place_params(
     quantity: &str,
     client_order_id: &str,
     tif: TimeInForce,
+    reduce_only: bool,
 ) -> serde_json::Value {
     let side_str = side_to_str(side);
     let tif_str = tif_to_str(tif);
-    serde_json::json!({
+    let mut params = serde_json::json!({
         "symbol": symbol,
         "side": side_str,
         "type": "LIMIT",
@@ -556,7 +570,11 @@ pub(crate) fn build_place_params(
         "newClientOrderId": client_order_id,
         "timestamp": timestamp_ms(),
         "recvWindow": 5000,
-    })
+    });
+    if reduce_only {
+        params["reduceOnly"] = "true".into();
+    }
+    params
 }
 
 /// Build `order.modify` params. Extracted for unit-testability.
@@ -631,7 +649,9 @@ mod tests {
             "0.001",
             "tikr_order_001",
             TimeInForce::PostOnly,
+            false,
         );
+        assert!(params.get("reduceOnly").is_none());
 
         assert_eq!(params["symbol"], "BTCUSDT");
         assert_eq!(params["side"], "BUY");
@@ -677,7 +697,8 @@ mod tests {
             (TimeInForce::GTC, "GTC"),
         ];
         for (tif, expected) in cases {
-            let params = build_place_params("ETHUSDT", Side::Ask, "2000.00", "0.1", "cid", tif);
+            let params =
+                build_place_params("ETHUSDT", Side::Ask, "2000.00", "0.1", "cid", tif, false);
             assert_eq!(
                 params["timeInForce"], expected,
                 "TIF {:?} must map to {}",
@@ -695,8 +716,10 @@ mod tests {
             "10.0",
             "cid",
             TimeInForce::GTC,
+            true,
         );
         assert_eq!(params["side"], "SELL");
+        assert_eq!(params["reduceOnly"], "true");
     }
 
     // -----------------------------------------------------------------------

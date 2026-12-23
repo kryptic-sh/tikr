@@ -562,6 +562,7 @@ impl FillSim {
                         size: q.size_remaining,
                         tif: TimeInForce::PostOnly,
                         kind: tikr_core::QuoteKind::Point,
+                        reduce_only: false,
                     },
                 )
             })
@@ -591,6 +592,7 @@ impl FillSim {
                     // have to special-case.
                     tif: TimeInForce::PostOnly,
                     kind: tikr_core::QuoteKind::Point,
+                    reduce_only: false,
                 },
             ));
         }
@@ -1876,6 +1878,7 @@ mod tests {
             size: Size(Decimal::from(size)),
             tif,
             kind: QuoteKind::Point,
+            reduce_only: false,
         }
     }
 

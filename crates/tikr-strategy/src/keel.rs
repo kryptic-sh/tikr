@@ -202,6 +202,7 @@ impl Keel {
             size: Size(size),
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
+            reduce_only: false,
         }
     }
 
@@ -239,6 +240,7 @@ impl Keel {
             size: Size(size),
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
+            reduce_only: false,
         })
     }
 

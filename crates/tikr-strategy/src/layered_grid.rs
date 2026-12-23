@@ -275,6 +275,7 @@ impl LayeredGrid {
             size: qty,
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
+            reduce_only: false,
         })
     }
 

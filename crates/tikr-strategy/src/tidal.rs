@@ -136,6 +136,7 @@ impl Tidal {
             size: self.quote_size(price),
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
+            reduce_only: false,
         })
     }
 
@@ -154,6 +155,7 @@ impl Tidal {
             size,
             tif,
             kind: QuoteKind::Point,
+            reduce_only: false,
         })
     }
 

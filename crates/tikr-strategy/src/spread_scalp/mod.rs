@@ -260,6 +260,7 @@ impl SpreadScalp {
             size: Size(size),
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
+            reduce_only: false,
         })
     }
 
@@ -284,12 +285,14 @@ impl SpreadScalp {
         side: Side,
         price: Price,
         size_multiplier: Decimal,
+        reduce_only: bool,
     ) -> Vec<Action> {
         let action = self.make_quote(ctx, side, price, size_multiplier);
-        let Action::Quote(intent) = action else {
+        let Action::Quote(mut intent) = action else {
             // make_quote always returns Action::Quote.
             unreachable!()
         };
+        intent.reduce_only = reduce_only;
         let decision = policy_diff(
             self.resting.current_for(side),
             intent.price,
@@ -332,6 +335,7 @@ impl SpreadScalp {
             size: Size(qty),
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
+            reduce_only: true,
         };
         let decision = policy_diff(
             self.resting.current_for(side),
@@ -479,7 +483,7 @@ impl SpreadScalp {
             if close_side == Some(Side::Bid) && close_qty > Decimal::ZERO {
                 actions.extend(self.diff_emit_close(ctx, Side::Bid, bid, close_qty));
             } else {
-                actions.extend(self.diff_emit(ctx, Side::Bid, bid, size_mult.0));
+                actions.extend(self.diff_emit(ctx, Side::Bid, bid, size_mult.0, false));
             }
         } else {
             // Side not wanted — drop the resting quote on it.
@@ -489,7 +493,7 @@ impl SpreadScalp {
             if close_side == Some(Side::Ask) && close_qty > Decimal::ZERO {
                 actions.extend(self.diff_emit_close(ctx, Side::Ask, ask, close_qty));
             } else {
-                actions.extend(self.diff_emit(ctx, Side::Ask, ask, size_mult.1));
+                actions.extend(self.diff_emit(ctx, Side::Ask, ask, size_mult.1, false));
             }
         } else {
             actions.extend(self.drop_tracked_side(Side::Ask));
@@ -740,7 +744,7 @@ impl SpreadScalp {
             Side::Ask => self.last_ask = None,
         }
         // Place / refresh the close-side quote.
-        let close_actions = self.diff_emit(ctx, close_side, price, Decimal::ONE);
+        let close_actions = self.diff_emit(ctx, close_side, price, Decimal::ONE, true);
         actions.extend(close_actions);
         // Stamp state: we still have at least the close side live.
         // Reset last_requote_ts so the next spread-widening event can
@@ -896,6 +900,7 @@ impl Strategy for SpreadScalp {
                                 size: Size(stop_qty),
                                 tif: TimeInForce::IOC,
                                 kind: QuoteKind::Point,
+                                reduce_only: true,
                             }));
                             return actions;
                         }
@@ -1284,6 +1289,8 @@ mod tests {
         match (&actions[0], &actions[1]) {
             (Action::Quote(bid), Action::Quote(ask)) => {
                 assert_eq!(ask.size.0, pos_size.abs(), "ask pinned to position size");
+                assert!(ask.reduce_only, "the close side is reduce-only");
+                assert!(!bid.reduce_only, "the entry side is not");
                 // Bid (entry side) still notional-derived. Default
                 // strategy() has quote_offset_ticks=-1 → bid price =
                 // best_bid + 1 tick = 51, size = floor(100/51) = 1.
@@ -1365,6 +1372,7 @@ mod tests {
                 size: Size(Decimal::ZERO),
                 tif: TimeInForce::PostOnly,
                 kind: QuoteKind::Point,
+                reduce_only: false,
             },
         );
         let mut fill_ctx = ctx(&symbol, &snapshot, &position);

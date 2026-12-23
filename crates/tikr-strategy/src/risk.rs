@@ -139,6 +139,7 @@ pub fn build_close(
         size: qty,
         tif: TimeInForce::IOC,
         kind: QuoteKind::Point,
+        reduce_only: true,
     })
 }
 
@@ -274,5 +275,6 @@ mod tests {
         // Reducing-long via Ask → cross into the bid at 100.
         assert_eq!(intent.price.0, Decimal::from(100));
         assert_eq!(intent.tif, TimeInForce::IOC);
+        assert!(intent.reduce_only);
     }
 }

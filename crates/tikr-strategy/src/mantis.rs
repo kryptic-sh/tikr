@@ -104,6 +104,7 @@ impl Mantis {
         &self,
         ctx: &StrategyContext<'_>,
         desired: &[(Side, Price, Size)],
+        reduce_only: bool,
         actions: &mut Vec<Action>,
     ) {
         let mut matched = vec![false; desired.len()];
@@ -129,9 +130,9 @@ impl Mantis {
                 continue;
             }
             if size.0 > Decimal::ZERO {
-                actions.push(Action::Quote(make_post_only_intent(
-                    ctx.symbol, *side, *price, *size,
-                )));
+                let mut intent = make_post_only_intent(ctx.symbol, *side, *price, *size);
+                intent.reduce_only = reduce_only;
+                actions.push(Action::Quote(intent));
             }
         }
     }
@@ -204,11 +205,16 @@ impl Strategy for Mantis {
             // position it's meant to flatten.
             let close_size = Size(self.floor_to_step(pos.abs()));
             if close_size.0 > Decimal::ZERO {
-                self.reconcile(ctx, &[(close_side, close_price, close_size)], &mut actions);
+                self.reconcile(
+                    ctx,
+                    &[(close_side, close_price, close_size)],
+                    true,
+                    &mut actions,
+                );
             } else {
                 // Dust below one lot step — nothing sane to close; cancel
                 // any stragglers instead of posting a zero/garbage size.
-                self.reconcile(ctx, &[], &mut actions);
+                self.reconcile(ctx, &[], false, &mut actions);
             }
             return actions;
         }
@@ -218,7 +224,7 @@ impl Strategy for Mantis {
         if let Some(anchor) = self.cooldown_anchor {
             let dist = Decimal::from(self.config.reopen_distance_ticks) * tick;
             if (mid - anchor.0).abs() < dist {
-                self.reconcile(ctx, &[], &mut actions); // cancel stragglers, wait
+                self.reconcile(ctx, &[], false, &mut actions); // cancel stragglers, wait
                 return actions;
             }
             self.cooldown_anchor = None; // moved away → clear to reopen
@@ -233,7 +239,7 @@ impl Strategy for Mantis {
             && ask_target.0 > best_bid.0
             && bid_target.0 < ask_target.0;
         if !gate_ok || !placement_ok {
-            self.reconcile(ctx, &[], &mut actions);
+            self.reconcile(ctx, &[], false, &mut actions);
             return actions;
         }
 
@@ -244,6 +250,7 @@ impl Strategy for Mantis {
                 (Side::Bid, bid_target, self.quote_size(bid_target)),
                 (Side::Ask, ask_target, self.quote_size(ask_target)),
             ],
+            false,
             &mut actions,
         );
         actions
@@ -336,6 +343,7 @@ mod tests {
             size: Size(Decimal::from_str("0.1").unwrap()),
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
+            reduce_only: false,
         }
     }
 
@@ -397,6 +405,10 @@ mod tests {
             fills: vec![],
         };
         let acts = m.on_event(&c.ctx(), &hb());
+        assert!(
+            acts.iter()
+                .all(|a| !matches!(a, Action::Quote(q) if q.reduce_only))
+        );
         assert_eq!(
             quoted(&acts, Side::Bid).unwrap().0,
             Decimal::from_str("100.00").unwrap()
@@ -459,6 +471,11 @@ mod tests {
             ask.0,
             Decimal::from_str("100.10").unwrap(),
             "TP stays at original price"
+        );
+        assert!(
+            acts.iter()
+                .all(|a| !matches!(a, Action::Quote(q) if !q.reduce_only)),
+            "the close leg is reduce-only"
         );
         assert!(
             quoted(&acts, Side::Bid).is_none(),

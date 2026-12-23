@@ -83,6 +83,29 @@ pub struct FuturesBookTicker {
 // Futures endpoints
 // ---------------------------------------------------------------------------
 
+/// Query string of a LIMIT order, before signing.
+fn limit_order_params(
+    symbol: &str,
+    side: Side,
+    price: &str,
+    quantity: &str,
+    client_order_id: &str,
+    tif: TimeInForce,
+    reduce_only: bool,
+) -> String {
+    let side = match side {
+        Side::Bid => "BUY",
+        Side::Ask => "SELL",
+    };
+    let tif = tif_str(tif);
+    let reduce_only = if reduce_only { "&reduceOnly=true" } else { "" };
+    format!(
+        "symbol={symbol}&side={side}&type=LIMIT&timeInForce={tif}\
+         &quantity={quantity}&price={price}{reduce_only}\
+         &newClientOrderId={client_order_id}"
+    )
+}
+
 /// Place a post-only limit order on USD-M Futures.
 ///
 /// Endpoint: `POST /fapi/v1/order`
@@ -101,23 +124,21 @@ pub async fn place_order(
     quantity: &str,
     client_order_id: &str,
     tif: TimeInForce,
+    reduce_only: bool,
 ) -> Result<QuoteId, VenueError> {
     let side_str = match side {
         Side::Bid => "BUY",
         Side::Ask => "SELL",
     };
-    // Binance Futures TIF strings: GTC, IOC, FOK, GTX (post-only).
-    let tif_str = match tif {
-        TimeInForce::PostOnly => "GTX",
-        TimeInForce::IOC => "IOC",
-        TimeInForce::FOK => "FOK",
-        TimeInForce::GTC => "GTC",
-    };
 
-    let params = format!(
-        "symbol={symbol}&side={side_str}&type=LIMIT&timeInForce={tif_str}\
-         &quantity={quantity}&price={price}\
-         &newClientOrderId={client_order_id}"
+    let params = limit_order_params(
+        symbol,
+        side,
+        price,
+        quantity,
+        client_order_id,
+        tif,
+        reduce_only,
     );
     let signed = append_auth_dispatch(&params, key_material);
 
@@ -172,10 +193,14 @@ pub async fn place_reduce_only_limit(
         Side::Bid => "BUY",
         Side::Ask => "SELL",
     };
-    let params = format!(
-        "symbol={symbol}&side={side_str}&type=LIMIT&timeInForce=GTX\
-         &quantity={quantity}&price={price}&reduceOnly=true\
-         &newClientOrderId={client_order_id}"
+    let params = limit_order_params(
+        symbol,
+        side,
+        price,
+        quantity,
+        client_order_id,
+        TimeInForce::PostOnly,
+        true,
     );
     let signed = append_auth_dispatch(&params, key_material);
     info!(
@@ -279,6 +304,8 @@ pub struct BatchOrderReq<'a> {
     pub client_order_id: &'a str,
     /// Time-in-force (`PostOnly` → `GTX`).
     pub tif: TimeInForce,
+    /// Send `reduceOnly=true`.
+    pub reduce_only: bool,
 }
 
 /// Binance Futures TIF wire string.
@@ -297,7 +324,7 @@ fn build_batch_orders_json(symbol: &str, orders: &[BatchOrderReq<'_>]) -> String
     let arr: Vec<Value> = orders
         .iter()
         .map(|o| {
-            serde_json::json!({
+            let mut order = serde_json::json!({
                 "symbol": symbol,
                 "side": match o.side { Side::Bid => "BUY", Side::Ask => "SELL" },
                 "type": "LIMIT",
@@ -305,7 +332,11 @@ fn build_batch_orders_json(symbol: &str, orders: &[BatchOrderReq<'_>]) -> String
                 "quantity": o.quantity,
                 "price": o.price,
                 "newClientOrderId": o.client_order_id,
-            })
+            });
+            if o.reduce_only {
+                order["reduceOnly"] = "true".into();
+            }
+            order
         })
         .collect();
     Value::Array(arr).to_string()
@@ -2195,6 +2226,7 @@ mod batch_tests {
                 quantity: "150",
                 client_order_id: "abc",
                 tif: TimeInForce::PostOnly,
+                reduce_only: false,
             },
             BatchOrderReq {
                 side: Side::Ask,
@@ -2202,6 +2234,7 @@ mod batch_tests {
                 quantity: "146",
                 client_order_id: "def",
                 tif: TimeInForce::PostOnly,
+                reduce_only: true,
             },
         ];
         let json = build_batch_orders_json("PORTALUSDT", &orders);
@@ -2216,6 +2249,25 @@ mod batch_tests {
         assert_eq!(arr[0]["quantity"], "150");
         assert_eq!(arr[0]["newClientOrderId"], "abc");
         assert_eq!(arr[1]["side"], "SELL");
+        assert!(arr[0].get("reduceOnly").is_none());
+        assert_eq!(arr[1]["reduceOnly"], "true");
+    }
+
+    #[test]
+    fn a_limit_order_sends_reduce_only_only_when_asked() {
+        let params = |reduce_only| {
+            limit_order_params(
+                "BTCUSDT",
+                Side::Ask,
+                "100",
+                "1",
+                "cid",
+                TimeInForce::IOC,
+                reduce_only,
+            )
+        };
+        assert!(params(true).contains("&reduceOnly=true&"));
+        assert!(!params(false).contains("reduceOnly"));
     }
 
     #[test]

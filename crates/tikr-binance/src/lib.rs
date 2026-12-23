@@ -64,8 +64,7 @@ pub use sign::BinanceKeyMaterial;
 use async_trait::async_trait;
 use depth_stream::binance_symbol;
 use exchange_info::{
-    ExchangeInfoCache, bump_size_for_min_notional, parse_exchange_info, round_price_for_side,
-    round_size, validate_qty,
+    ExchangeInfoCache, order_amounts, parse_exchange_info, round_price_for_side, round_size,
 };
 use futures::stream::BoxStream;
 use reqwest::Client as HttpClient;
@@ -504,6 +503,12 @@ impl BinanceClient {
         self.exchange_info_cache.get(&sym_str).map(|f| f.step_size)
     }
 
+    /// Look up the smallest order quantity cached from `exchangeInfo`.
+    pub fn min_qty(&self, symbol: &Symbol) -> Option<tikr_core::Decimal> {
+        let sym_str = binance_symbol(symbol);
+        self.exchange_info_cache.get(&sym_str).map(|f| f.min_qty)
+    }
+
     /// Look up the maker fee (bps) cached from `/fapi/v1/commissionRate` at
     /// build time. `None` if not fetched (non-futures / read-only / fetch
     /// failed) — callers should fall back to a conservative default.
@@ -606,6 +611,7 @@ impl BinanceClient {
                             quantity: &p.size,
                             client_order_id: &p.coid,
                             tif: p.tif,
+                            reduce_only: p.reduce_only,
                         }
                     })
                     .collect();
@@ -669,6 +675,9 @@ fn clone_batch_err(e: &VenueError, reason: &str) -> VenueError {
             retry_after_ms: *retry_after_ms,
         },
         VenueError::UnknownQuote => VenueError::UnknownQuote,
+        VenueError::ReduceOnlyRejected { .. } => VenueError::ReduceOnlyRejected {
+            reason: reason.to_string(),
+        },
         _ => VenueError::Rejected {
             reason: reason.to_string(),
         },
@@ -685,6 +694,7 @@ struct PreppedOrder {
     coid: String,
     side: Side,
     tif: tikr_core::TimeInForce,
+    reduce_only: bool,
     /// Rounded price, kept for the best→worst sort within a side.
     sort_price: tikr_core::Decimal,
 }
@@ -792,20 +802,7 @@ impl Venue for BinanceClient {
         self.check_mainnet_gate()?;
 
         let sym_str = binance_symbol(&intent.symbol);
-        let price = round_price_for_side(
-            &self.exchange_info_cache,
-            &sym_str,
-            intent.price,
-            intent.side,
-        )?;
-        let rounded = round_size(&self.exchange_info_cache, &sym_str, intent.size)?;
-        // Min-notional safety net: rounding price/size to tick/step (and any
-        // strategy-side off-by-one-lot) can leave the order a hair under
-        // minNotional (e.g. 4.992 < 5). A reject just drops the quote and leaves
-        // a hole in the grid; instead bump the size up by whole lots until the
-        // notional clears the floor, so the order actually rests at min size.
-        let size = bump_size_for_min_notional(&self.exchange_info_cache, &sym_str, rounded, price);
-        validate_qty(&self.exchange_info_cache, &sym_str, size, price)?;
+        let (price, size) = order_amounts(&self.exchange_info_cache, &sym_str, &intent)?;
 
         // The `clientOrderId` we send at place-time is derived from a random
         // QuoteId. We don't return THIS one to the runner — we return the
@@ -827,6 +824,7 @@ impl Venue for BinanceClient {
                 &size_str,
                 &coid,
                 intent.tif,
+                intent.reduce_only,
             )
             .await?
         } else if self.env.is_futures() {
@@ -841,9 +839,11 @@ impl Venue for BinanceClient {
                 &size_str,
                 &coid,
                 intent.tif,
+                intent.reduce_only,
             )
             .await?
         } else {
+            // Spot holds no position to flip, so it takes no `reduce_only`.
             crate::spot::place_order(
                 &self.http,
                 base_url,
@@ -965,16 +965,7 @@ impl Venue for BinanceClient {
                 return self.quote(intent).await.map(|_| ());
             }
 
-            let price = round_price_for_side(
-                &self.exchange_info_cache,
-                &sym_str,
-                intent.price,
-                intent.side,
-            )?;
-            let rounded = round_size(&self.exchange_info_cache, &sym_str, intent.size)?;
-            let size =
-                bump_size_for_min_notional(&self.exchange_info_cache, &sym_str, rounded, price);
-            validate_qty(&self.exchange_info_cache, &sym_str, size, price)?;
+            let (price, size) = order_amounts(&self.exchange_info_cache, &sym_str, &intent)?;
 
             let price_str = Self::format_decimal(price.0);
             let size_str = Self::format_decimal(size.0);
@@ -1147,33 +1138,13 @@ impl Venue for BinanceClient {
         let mut prepped: Vec<(usize, PreppedOrder)> = Vec::new();
         for (idx, intent) in intents.iter().enumerate() {
             let sym_str = binance_symbol(&intent.symbol);
-            let price = match round_price_for_side(
-                &self.exchange_info_cache,
-                &sym_str,
-                intent.price,
-                intent.side,
-            ) {
-                Ok(p) => p,
+            let (price, size) = match order_amounts(&self.exchange_info_cache, &sym_str, intent) {
+                Ok(amounts) => amounts,
                 Err(e) => {
                     results[idx] = Some(Err(e));
                     continue;
                 }
             };
-            let rounded = match round_size(&self.exchange_info_cache, &sym_str, intent.size) {
-                Ok(s) => s,
-                Err(e) => {
-                    results[idx] = Some(Err(e));
-                    continue;
-                }
-            };
-            // Same min-notional safety net as the single-order `quote` path;
-            // without it the batch path rejects orders a hair under the floor.
-            let size =
-                bump_size_for_min_notional(&self.exchange_info_cache, &sym_str, rounded, price);
-            if let Err(e) = validate_qty(&self.exchange_info_cache, &sym_str, size, price) {
-                results[idx] = Some(Err(e));
-                continue;
-            }
             prepped.push((
                 idx,
                 PreppedOrder {
@@ -1183,6 +1154,7 @@ impl Venue for BinanceClient {
                     coid: Self::client_order_id(QuoteId::new()),
                     side: intent.side,
                     tif: intent.tif,
+                    reduce_only: intent.reduce_only,
                     sort_price: price.0,
                 },
             ));
@@ -1338,31 +1310,13 @@ impl Venue for BinanceClient {
         let mut prepped: Vec<PrepItem> = Vec::with_capacity(n);
         for (idx, (id, intent)) in items.iter().enumerate() {
             let sym_str = binance_symbol(&intent.symbol);
-            let price = match round_price_for_side(
-                &self.exchange_info_cache,
-                &sym_str,
-                intent.price,
-                intent.side,
-            ) {
-                Ok(p) => p,
+            let (price, size) = match order_amounts(&self.exchange_info_cache, &sym_str, intent) {
+                Ok(amounts) => amounts,
                 Err(e) => {
                     results[idx] = Some(Err(e));
                     continue;
                 }
             };
-            let rounded = match round_size(&self.exchange_info_cache, &sym_str, intent.size) {
-                Ok(s) => s,
-                Err(e) => {
-                    results[idx] = Some(Err(e));
-                    continue;
-                }
-            };
-            let size =
-                bump_size_for_min_notional(&self.exchange_info_cache, &sym_str, rounded, price);
-            if let Err(e) = validate_qty(&self.exchange_info_cache, &sym_str, size, price) {
-                results[idx] = Some(Err(e));
-                continue;
-            }
             let order_id = id.0.as_u128() as u64;
             // A zero/placeholder orderId can't be modified (Binance -1102), and
             // one bad element rejects the WHOLE batch — so place it fresh out of

@@ -139,6 +139,8 @@ pub fn to_spec(
         // above. Runner uses it as a defense-in-depth guard against
         // dust emits (close-side pinned to residual qty, etc.).
         min_notional: venue.min_notional(&symbol).unwrap_or(Decimal::ZERO),
+        // A position under this can't be closed by any order.
+        min_qty: venue.min_qty(&symbol).unwrap_or(Decimal::ZERO),
         // Per-strategy expected max open order count. SS / SG / etc.
         // emit at most 2 (one per side); Tide emits up to
         // 2 × grid_levels. The runner's 30s orphan sweep uses this

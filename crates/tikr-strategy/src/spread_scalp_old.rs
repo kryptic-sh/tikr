@@ -107,6 +107,7 @@ impl SpreadScalpOld {
             size: Size(size),
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
+            reduce_only: false,
         })
     }
 
@@ -407,6 +408,7 @@ impl Strategy for SpreadScalpOld {
                                 size: Size(extra),
                                 tif: TimeInForce::PostOnly,
                                 kind: QuoteKind::Point,
+                                reduce_only: false,
                             }));
                         }
                     }

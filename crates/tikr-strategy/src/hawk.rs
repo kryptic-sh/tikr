@@ -231,6 +231,7 @@ impl Hawk {
             size: self.quote_size_at(price),
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
+            reduce_only: false,
         })
     }
 

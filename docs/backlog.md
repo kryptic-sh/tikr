@@ -28,17 +28,23 @@ code, not by running it. The live bot (`apps/tikr`) accepts only
 `futures-testnet` and `futures-mainnet` (`venue::parse_env`), so its bots reach
 no Binance spot path. `bagboy` trades MEXC spot.
 
-- **New orders follow a failed cancel.** Both live dispatch paths in `runner`
-  warn on a `cancel_all` or `cancel` error and go on to the quotes behind it
-  (`spread-scalp` sends `[Cancel, Quote]`). `quote` never sends `reduceOnly`,
-  also for the closes of `risk::build_close`, `rsi-mr`, `hydra` and
-  `spread-scalp`, so an old and a new exit can both fill and flip the position.
-  `reduce_only_limit` is post-only. `rsi-mr` and `liq-fade` clear their state
-  when they emit a close. `micro-mean-reversion` (`config/mmr.usdc.toml`) and
-  `avellaneda-stoikov` (`config.as.usdc.toml`), both mainnet, send `CancelAll`
-  and then quotes. `flatten_with_limit_fallback` also ignores a failed
-  `cancel_all` before its market close, while its limit close, not reduce-only,
-  may still rest.
+- **No live run happens before the testnet checklist passes** (the owner's to
+  run; nothing below has been run). The reduce-only and failed-cancel handling
+  was written against the Binance documentation and unit tests with a mock
+  venue. Check, on `futures-testnet`:
+  - A reduce-only stop, then a market close, each beside a resting reduce-only
+    exit and each beside a plain order: which of them Binance accepts, and which
+    answer `-2022`.
+  - `reduceOnly` on the REST, batch and WebSocket order paths, with an order
+    below the minimum notional.
+  - Cancels blocked while a position is open: the close still goes out, the
+    resting exit waits, and no order that adds exposure follows.
+  - A stop larger than the size at the touch.
+  - The position closed by hand while the user stream is cut for 30 s: count
+    orders per second.
+  - A partly filled exit through each of `rsi-mr`, `liq-fade`, `hydra`,
+    `mantis`, `spread-scalp` and `micro-mean-reversion`.
+
 - **The 30 s sweep and restarts leave a position with no exit.**
   `max_open_orders_for` in `build.rs` gives 2 to every strategy it does not
   list. `ladder-reentry` seeds `levels` orders a side, and `simple-gap` gains an
@@ -56,34 +62,27 @@ no Binance spot path. `bagboy` trades MEXC spot.
   error from the limit close goes straight to `market_close`; a limit order that
   did rest can fill later and open a new position.
 - **A rejected or skipped exit is lost.** Live mode never calls
-  `Strategy::on_quote_rejected`: the recovery loop in
-  `dispatch_post_fill_actions` reads `rejected_intents`, which only that loop
-  fills, and the main dispatch has none. `simple-gap`, `ladder-reentry` and
-  `micro-mean-reversion` post an exit on a fill, and `rsi-mr`, `liq-fade` and
-  `hydra` record it as sent when they emit it, so a rejected one can stay
-  missing. During a rate-limit cooldown both paths drop the whole batch, exits
-  included. `reject_cooldown_ms` of `spread-scalp` does nothing live. Paper mode
-  calls the hook, and the comments say live does too. A close is also dropped by
-  the side lockout (`MAX_FAILS_PER_SIDE`) and the runner's minimum-notional
-  filter, and the adapter enlarges or refuses a small one
-  (`bump_size_for_min_notional`, `validate_qty`).
+  `Strategy::on_quote_rejected`. The runner sends a refused close or exit again,
+  but drops a resting exit emitted during a rate-limit cooldown while nothing is
+  owed. `simple-gap`, `ladder-reentry` and `micro-mean-reversion` post an exit
+  on a fill, and `rsi-mr`, `liq-fade` and `hydra` record it as sent when they
+  emit it, so a dropped one stays missing. `reject_cooldown_ms` of
+  `spread-scalp` does nothing live. Paper mode calls the hook, and the comments
+  say live does too. The adapter refuses an exit under `minQty`.
 - **The replace path ignores rate limits and can add exposure.** After
   `RateLimited`, `batch_requote` still sends later chunks, and it retries each
   order of a failed chunk singly whatever the error. `place_side_batches`,
-  `batch_cancel` and both dispatch loops also go on, and the bagger and
-  take-profit orders ignore the cooldown. A replace that finds the order gone
-  places a fresh one, though gone usually means filled. `Venue::requote` returns
-  `()`, so the new `QuoteId` is dropped; a later `cancel` of the old one returns
-  `Ok` for an unknown id, and the mirror forgets an order that still rests. The
-  spot path also places the new order when the cancel failed (not reachable from
-  the live bot).
+  `batch_cancel` also go on, and the bagger and take-profit orders ignore the
+  cooldown. A replace that finds the order gone places a fresh one, though gone
+  usually means filled. `Venue::requote` returns `()`, so the new `QuoteId` is
+  dropped; a later `cancel` of the old one returns `Ok` for an unknown id, and
+  the mirror forgets an order that still rests. The spot path also places the
+  new order when the cancel failed (not reachable from the live bot).
 - **The live order mirror disagrees with the venue.** In live mode
   `FillSim::place_or_reject` still applies the paper gates, so an accepted order
-  can be left out, and the rejections are never drained. The main dispatch
-  mirrors a requote the venue refused; `dispatch_post_fill_actions` never
-  mirrors one that succeeded. `reconcile_quotes_for` compares ids only, and a
-  partial fill does not shrink the entry. The strategy can then place a
-  duplicate, or count an order that is not there.
+  can be left out, and the rejections are never drained. `reconcile_quotes_for`
+  compares ids only, and a partial fill does not shrink the entry. The strategy
+  can then place a duplicate, or count an order that is not there.
 - **A cancel-all also cancels the take-profit.** `drop_quotes_for` keeps manager
   orders in the mirror, but the venue cancels them. The next reconcile removes
   the id, and the take-profit block reads its absence as a fill and sets
@@ -136,9 +135,10 @@ no Binance spot path. `bagboy` trades MEXC spot.
 
 ## Small defects
 
-- **-2022 is read as a duplicate client order id.** (2026-12-23.) It is
-  Binance's `REDUCE_ONLY_REJECT`; `parse_binance_error_code` names it wrongly.
-  Plan [02](plan/02-refactor.md) F1 gives it its own result.
+- **Dust stops some strategies.** (2026-12-23.) With a position under `minQty`,
+  `mantis` and `hydra` stand still by their own logic, and so do `static-grid`
+  and `spread-scalp` while TP/SL is breached. The runner drops the close and
+  lets entries through, but these emit none.
 - **README.md shows `[[bots]]`.** (2026-12-23.) The code reads `[[bot]]`
   (`DashboardConfig`).
 - **`.env.example` is out of step with the code.** (2026-12-23.) It lacks

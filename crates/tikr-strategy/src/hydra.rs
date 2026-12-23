@@ -219,6 +219,7 @@ impl Hydra {
                     size: Size(size),
                     tif: TimeInForce::PostOnly,
                     kind: QuoteKind::Point,
+                    reduce_only: false,
                 }));
             }
         }
@@ -232,6 +233,7 @@ impl Hydra {
                     size: Size(size),
                     tif: TimeInForce::PostOnly,
                     kind: QuoteKind::Point,
+                    reduce_only: false,
                 }));
             }
         }
@@ -239,7 +241,7 @@ impl Hydra {
     }
 
     /// IOC at the opposing touch — used for adds (taker fill at known
-    /// price) and TP/SL flattens.
+    /// price) and TP/SL flattens, which pass `reduce_only`.
     fn ioc_at_touch(
         &self,
         symbol: &Symbol,
@@ -247,6 +249,7 @@ impl Hydra {
         qty: Decimal,
         best_bid: Price,
         best_ask: Price,
+        reduce_only: bool,
     ) -> Action {
         let price = match side {
             Side::Bid => best_ask,
@@ -259,6 +262,7 @@ impl Hydra {
             size: Size(qty),
             tif: TimeInForce::IOC,
             kind: QuoteKind::Point,
+            reduce_only,
         })
     }
 }
@@ -478,7 +482,7 @@ impl Strategy for Hydra {
                     self.last_sl_close_ts_ns = ctx.now.0;
                     return vec![
                         Action::CancelAll,
-                        self.ioc_at_touch(ctx.symbol, close_side, qty, best_bid, best_ask),
+                        self.ioc_at_touch(ctx.symbol, close_side, qty, best_bid, best_ask, true),
                     ];
                 }
 
@@ -672,7 +676,7 @@ impl Hydra {
             }
         }
         let side = if side_long { Side::Bid } else { Side::Ask };
-        Some(self.ioc_at_touch(ctx.symbol, side, add_size, best_bid, best_ask))
+        Some(self.ioc_at_touch(ctx.symbol, side, add_size, best_bid, best_ask, false))
     }
 
     /// TP target price = `avg_entry × (1 ± tp_bps_from_avg / 10_000)`,
@@ -716,7 +720,7 @@ impl Hydra {
             Side::Bid => tp_price.0 >= best_ask.0,
         };
         if crosses {
-            let action = self.ioc_at_touch(symbol, close_side, qty, best_bid, best_ask);
+            let action = self.ioc_at_touch(symbol, close_side, qty, best_bid, best_ask, true);
             let exec_price = match close_side {
                 Side::Ask => best_bid,
                 Side::Bid => best_ask,
@@ -730,6 +734,7 @@ impl Hydra {
             size: Size(qty),
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
+            reduce_only: true,
         });
         Some((intent, tp_price))
     }
@@ -1016,6 +1021,7 @@ mod tests {
         assert_eq!(quotes.len(), 1);
         assert_eq!(quotes[0].side, Side::Bid);
         assert_eq!(quotes[0].tif, TimeInForce::IOC);
+        assert!(!quotes[0].reduce_only, "an add grows the position");
     }
 
     #[test]
@@ -1073,6 +1079,7 @@ mod tests {
         assert_eq!(quotes.len(), 1, "expected one IOC flatten");
         assert_eq!(quotes[0].side, Side::Ask);
         assert_eq!(quotes[0].tif, TimeInForce::IOC);
+        assert!(quotes[0].reduce_only);
     }
 
     #[test]
@@ -1111,6 +1118,7 @@ mod tests {
         assert_eq!(quotes.len(), 1, "expected one PostOnly TP limit");
         assert_eq!(quotes[0].side, Side::Ask);
         assert_eq!(quotes[0].tif, TimeInForce::PostOnly);
+        assert!(quotes[0].reduce_only);
         // TP price = 100_000 × 1.003 = 100_300.
         assert_eq!(quotes[0].price.0, Decimal::from(100_300));
     }

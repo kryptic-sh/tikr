@@ -23,7 +23,7 @@ use std::str::FromStr;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use tikr_core::{Price, Side, Size};
-use tikr_venue::VenueError;
+use tikr_venue::{QuoteIntent, VenueError};
 
 // ---------------------------------------------------------------------------
 // Wire types
@@ -244,13 +244,8 @@ pub fn validate_qty(
     size: Size,
     price: Price,
 ) -> Result<(), VenueError> {
+    validate_min_qty(cache, symbol, size)?;
     let filters = get_filters(cache, symbol)?;
-
-    if size.0 < filters.min_qty {
-        return Err(VenueError::Rejected {
-            reason: format!("{}: size {} < minQty {}", symbol, size.0, filters.min_qty),
-        });
-    }
     let notional = price.0 * size.0;
     if notional < filters.min_notional && filters.min_notional > Decimal::ZERO {
         return Err(VenueError::Rejected {
@@ -261,6 +256,39 @@ pub fn validate_qty(
         });
     }
     Ok(())
+}
+
+fn validate_min_qty(cache: &ExchangeInfoCache, symbol: &str, size: Size) -> Result<(), VenueError> {
+    let filters = get_filters(cache, symbol)?;
+    if size.0 < filters.min_qty {
+        return Err(VenueError::Rejected {
+            reason: format!("{}: size {} < minQty {}", symbol, size.0, filters.min_qty),
+        });
+    }
+    Ok(())
+}
+
+/// The price and size to send for `intent`: rounded to the symbol's tick and
+/// step, and held to its size floors.
+///
+/// A reduce-only order is held to `minQty` only. The venue exempts it from
+/// minNotional, and bumping its size would close more than was asked.
+pub(crate) fn order_amounts(
+    cache: &ExchangeInfoCache,
+    symbol: &str,
+    intent: &QuoteIntent,
+) -> Result<(Price, Size), VenueError> {
+    let price = round_price_for_side(cache, symbol, intent.price, intent.side)?;
+    let size = round_size(cache, symbol, intent.size)?;
+    if intent.reduce_only {
+        validate_min_qty(cache, symbol, size)?;
+        return Ok((price, size));
+    }
+    // Rounding can leave an order a hair under minNotional; a reject would
+    // leave a hole in the grid, so rest the smallest size that clears it.
+    let size = bump_size_for_min_notional(cache, symbol, size, price);
+    validate_qty(cache, symbol, size, price)?;
+    Ok((price, size))
 }
 
 /// Bump `size` up by whole lot steps until `price × size` reaches the symbol's
@@ -433,6 +461,39 @@ mod tests {
         let p = Price(Decimal::from_str("50.0").unwrap());
         let err = validate_qty(&cache, "BTCUSDT", s, p).unwrap_err();
         assert!(matches!(err, VenueError::Rejected { .. }));
+    }
+
+    #[test]
+    fn a_reduce_only_order_skips_the_notional_floor_but_not_min_qty() {
+        let cache = make_cache();
+        // 0.19998 at 50 is a notional of 9.999, two steps under the floor of 10.
+        let mut intent = QuoteIntent {
+            symbol: tikr_core::Symbol {
+                base: tikr_core::Asset::new("BTC"),
+                quote: tikr_core::Asset::new("USDT"),
+                venue: tikr_core::VenueId::new("test"),
+                kind: tikr_core::MarketKind::Perp,
+            },
+            side: Side::Ask,
+            price: Price(Decimal::from(50)),
+            size: Size(Decimal::from_str("0.19998").unwrap()),
+            tif: tikr_core::TimeInForce::IOC,
+            kind: tikr_core::QuoteKind::Point,
+            reduce_only: true,
+        };
+        let (_, size) = order_amounts(&cache, "BTCUSDT", &intent).unwrap();
+        assert_eq!(size.0, intent.size.0, "a close must not be enlarged");
+
+        intent.reduce_only = false;
+        let (_, size) = order_amounts(&cache, "BTCUSDT", &intent).unwrap();
+        assert!(
+            size.0 > intent.size.0,
+            "other orders are bumped to the floor"
+        );
+
+        intent.reduce_only = true;
+        intent.size = Size(Decimal::from_str("0.000005").unwrap());
+        assert!(order_amounts(&cache, "BTCUSDT", &intent).is_err());
     }
 
     #[test]

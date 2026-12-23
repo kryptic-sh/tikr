@@ -60,9 +60,10 @@ pub fn parse_binance_error_code(code: i32, msg: &str) -> VenueError {
             reason: format!("filter / symbol error (code {code}): {msg}"),
         },
 
-        // Duplicate clientOrderId.
-        -2022 => VenueError::Rejected {
-            reason: format!("duplicate clientOrderId (code {code}): {msg}"),
+        // REDUCE_ONLY_REJECT: nothing left to reduce, or the orders resting
+        // with this one would close more than the position.
+        -2022 => VenueError::ReduceOnlyRejected {
+            reason: format!("(code {code}): {msg}"),
         },
 
         // Generic / unknown codes.
@@ -128,6 +129,12 @@ mod tests {
                 "Order does not exist.",
                 "UnknownQuote (cancel idempotent)",
                 check(|e| matches!(e, VenueError::UnknownQuote)),
+            ),
+            (
+                -2022,
+                "ReduceOnly Order is rejected.",
+                "ReduceOnlyRejected",
+                check(|e| matches!(e, VenueError::ReduceOnlyRejected { .. })),
             ),
             (
                 -1013,

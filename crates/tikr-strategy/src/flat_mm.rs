@@ -277,6 +277,7 @@ impl FlatMm {
             size: Size(size),
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
+            reduce_only: false,
         }
     }
 
@@ -1353,6 +1354,7 @@ mod tests {
                     size: Size(Decimal::from(1)),
                     tif: TimeInForce::PostOnly,
                     kind: QuoteKind::Point,
+                    reduce_only: false,
                 };
                 (QuoteId::new(), qi)
             })

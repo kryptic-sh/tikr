@@ -163,6 +163,7 @@ impl Rebalance {
             size: Size(size),
             tif: TimeInForce::PostOnly,
             kind: QuoteKind::Point,
+            reduce_only: false,
         }
     }
 
@@ -329,6 +330,7 @@ impl Strategy for Rebalance {
                         size: Size(to_open),
                         tif: TimeInForce::IOC,
                         kind: QuoteKind::Point,
+                        reduce_only: false,
                     })];
                 }
                 self.ladder_placed = true;

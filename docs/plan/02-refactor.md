@@ -327,8 +327,7 @@ with F6.
 - Cost: a position with no exit.
 - Fix (D3): apply F1's held-exit rule to rejected exits and to batches skipped
   for a cooldown. `simple-gap` and `ladder-reentry` set no flag: their exit is
-  known by its side, the one that reduces the position. Delete the dead recovery
-  loop.
+  known by its side, the one that reduces the position.
 - Test: C with a scripted reject and rate limit, and the movable clock: the exit
   is tried again at the bounded rate, and not once one rests.
 
@@ -361,6 +360,12 @@ with F6.
 - Trigger: a sweep or a strategy `CancelAll` with `take_profit_pct` above zero.
 - Cost: the mirror reads the missing order as a fill, and the bag gets no new
   take-profit.
+- The bagger does the same: when Binance refuses its market close,
+  `close_at_market` cancels every order on the closing side, the take-profit
+  among them, and the mirror drops the ids it cancelled.
+- The other way round too: `FillSim::drop_quotes_for` keeps a manager order, so
+  after a cancel-all the mirror still shows the cancelled take-profit until the
+  30 s sweep drops it.
 - Fix: a cancel-all forgets the manager order without setting `tp_taken`. A fill
   is known from the fill stream, not from absence. `parse_user_trades` sets
   `is_full` on every fill, so judge a full fill by the cumulative filled size.
