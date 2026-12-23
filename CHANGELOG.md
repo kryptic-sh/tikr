@@ -42,6 +42,9 @@ All notable changes to this project will be documented in this file. Follows
   individual fills partial until open-order reconciliation confirms completion,
   aborts requotes on ambiguous cancellation failures, and closes positions with
   reduce-only IOC orders.
+- `FillSim::live_quotes_for`, `live_quotes_into`, `all_live_quotes_for` and
+  `open_quotes` return the `reduce_only` flag of a resting order; they returned
+  `false` for every one. Matching does not read it.
 - `Venue::market_close` now reports unsupported adapters instead of submitting a
   zero-priced quote.
 - Bagboy persists cumulative base and quote acquisition totals under its session
@@ -84,6 +87,22 @@ All notable changes to this project will be documented in this file. Follows
   cancelled and the resting exit is sent again. MEXC and Bybit behave as before.
   Hyperliquid needs `user_address` for the lookup; nothing else needs setting.
   Check the open orders of a bot stopped just after such a failure.
+- Live trading no longer drops an exit that did not get to the venue's book.
+  `simple-gap` and `ladder-reentry` send their exits without the reduce-only
+  flag, so one the venue rejected (often a post-only cross), or one kept back by
+  a rate limit, a locked-out side, an unconfirmed cancel or an unanswered order,
+  was lost and the position had no exit. Other strategies could lose a resting
+  exit sent or requoted during a rate limit, or one whose requote the venue
+  refused. Such an exit is now held and tried again with backoff, reduce-only
+  and cut to the position. It is given up if any order rests on its side at the
+  first try, even one smaller than the position, such as a take-profit for half
+  of it, and is not tried again when that order goes: check the position's
+  cover. An order without the flag does not replace a held exit that has it, but
+  that exit too is given up once such an order is found resting. This covers
+  every strategy's order without the flag on the side that reduces the position,
+  so a grid can now show a reduce-only order the runner placed. Of several lost
+  at once only the one nearest the market is held. Nothing needs setting; paper
+  and backtest runs are unchanged.
 - A take-profit whose cancel failed is no longer forgotten: the cancel is
   retried, and no new one is placed until it is confirmed.
 - Hyperliquid requests that write now time out, instead of holding the runner

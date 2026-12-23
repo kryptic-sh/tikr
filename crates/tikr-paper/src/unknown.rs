@@ -2,9 +2,10 @@
 //!
 //! Such an order may rest, may have filled or may still be on its way. It is
 //! looked up by its client id until that is known, and counts as exposure until
-//! then: nothing that adds exposure goes out. An exit of the strategy is joined
-//! by no other of its exits; the take-profit and the bagger wait only for their
-//! own, and a taker flatten for none.
+//! then: nothing that adds exposure goes out. An order of the strategy, with the
+//! reduce-only flag or without, is joined by no exit of its side; the
+//! take-profit and the bagger wait only for their own, and a taker flatten for
+//! none.
 //!
 //! - Resting: taken into the mirror, or cancelled if a cancel-all was meant for
 //!   it.
@@ -149,14 +150,13 @@ impl UnknownOrders {
         !matches!(self.reread, Reread::Done)
     }
 
-    /// An exit of the strategy on `side` may rest, unseen. The take-profit and
-    /// the bagger trim part of a bag, and do not stand for its exit.
+    /// An order of the strategy on `side` may rest, unseen: on the side that
+    /// reduces the position it stands for the exit, with the flag or without.
+    /// The take-profit and the bagger trim part of a bag, and do not.
     pub(crate) fn exit_open(&self, side: Side) -> bool {
-        self.open.iter().any(|order| {
-            order.origin == Origin::Strategy
-                && order.intent.reduce_only
-                && order.intent.side == side
-        })
+        self.open
+            .iter()
+            .any(|order| order.origin == Origin::Strategy && order.intent.side == side)
     }
 
     /// An order of `origin` is still to be settled.
@@ -359,8 +359,8 @@ impl LiveDispatch {
                     Origin::TakeProfit => fill_sim.mark_manager(id),
                     // The held exit rests after all.
                     Origin::Strategy
-                        if order.intent.reduce_only
-                            && reducing_side(market.position) == Some(order.intent.side) =>
+                        if reducing_side(market.position) == Some(order.intent.side)
+                            && !self.exits.maker.outranks(&order.intent) =>
                     {
                         // A cancel-all still owed will remove it, so keep the
                         // copy.
@@ -386,22 +386,30 @@ impl LiveDispatch {
     /// Nothing will say what became of the order: cancel all, so that it
     /// cannot rest unknown, and read the position again. An exit that was
     /// accepted is in no slot and may not be emitted again: the slot takes it
-    /// from the mirror, to send it after the cancel.
+    /// from the mirror, to send it after the cancel. A flagged order there is
+    /// that exit, and displaces a held order without the flag. With none, an
+    /// empty slot takes any order on the reducing side.
     fn give_up(&mut self, index: usize, fill_sim: &FillSim, market: &Market<'_>) {
         let order = self.unknown.open.remove(index);
         error!(
             side = ?order.intent.side, price = %order.intent.price.0, size = %order.intent.size.0,
             "live: cannot learn what became of an order — cancelling all"
         );
-        if self.exits.maker.live(market.position).is_none()
+        if !self.exits.maker.holds_flagged()
             && let Some(side) = reducing_side(market.position)
-            && let Some((_, mut exit)) = fill_sim
-                .live_quotes_for(market.symbol)
-                .into_iter()
-                .find(|(_, quote)| quote.side == side)
         {
-            exit.reduce_only = true;
-            self.exits.maker.put(exit);
+            let resting = fill_sim.live_quotes_for(market.symbol);
+            // The first flagged order, else the first one.
+            let found = resting
+                .iter()
+                .map(|(_, quote)| quote)
+                .filter(|quote| quote.side == side)
+                .min_by_key(|quote| !quote.reduce_only);
+            if let Some(exit) = found
+                && (exit.reduce_only || self.exits.maker.live(market.position).is_none())
+            {
+                self.exits.maker.put(exit.clone());
+            }
         }
         self.owe_cancel_all();
         self.unknown.ask_reread();

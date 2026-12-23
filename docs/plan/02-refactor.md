@@ -2,9 +2,10 @@
 
 Status: **in progress**. The owner asked for the plan and approved fixing F1 to
 F13 now (2026-12-23). F0 and F1 are in progress on `fix/live-orders`, F3 on
-`fix/unknown-outcome`; nothing else is done. The rules are in
-[AGENTS.md](../../AGENTS.md): "File size", "Finding a seam", "Splitting is a
-move", "Rust" and "Naming". All figures were measured at `0dc8a03`.
+`fix/unknown-outcome`, F4 on `fix/rejected-exit`; nothing else is done. The
+rules are in [AGENTS.md](../../AGENTS.md): "File size", "Finding a seam",
+"Splitting is a move", "Rust" and "Naming". All figures were measured at
+`0dc8a03`.
 
 This code places live orders, so the order of work is fixed:
 
@@ -161,8 +162,7 @@ are **not** renamed: old files on disk would load with data missing.
   `tui.rs`. The argument lists (`finalize`, `apply_fill`) become structs.
 - **Dead code.** `futs::get_position_amount`, `futs::list_perp_wave_info` and
   `ExecutionReport` have no caller (`git grep -nw`). `FillDiag` is marked
-  temporary. The live recovery loop in `dispatch_post_fill_actions` can never
-  run; F4 deletes it.
+  temporary.
 - **Strategy ids as strings.** `to_spec`, `strategy_notional`,
   `strategy_max_position` and `max_open_orders_for` in `build.rs` each repeat
   the list, and `compare` has another. Becomes `enum StrategyKind` with
@@ -228,9 +228,9 @@ on a planted change before it counts.
 ## Fixes first
 
 This is the gate before slice 1. The numbers rank the risk, worst first;
-[the backlog](../backlog.md) describes each bug. Build order: F0, F1, F4, F2,
-F5, F6, then F7 to F12; F13 at any time. The `UnknownQuote` part of F5 lands
-with F6.
+[the backlog](../backlog.md) describes each bug. Build order: F0, F1, F2, F5,
+F6, then F7 to F12; F13 at any time. The `UnknownQuote` part of F5 lands with
+F6.
 
 **F0. Test seams.** No behaviour change; the existing tests pass unchanged.
 
@@ -301,19 +301,6 @@ with F6.
   emits one when it holds a position and nothing rests on the reducing side.
 - Test: C: a seeded ladder survives a sweep; after a forced sweep, and after a
   start with a position, an exit rests.
-
-**F4. A rejected or skipped exit is lost.**
-
-- Trigger: a rejected exit (often a post-only cross), or a fill during a
-  rate-limit cooldown. `simple-gap`, `ladder-reentry` and `micro-mean-reversion`
-  post an exit on a fill; `rsi-mr`, `liq-fade` and `hydra` record it as sent
-  when they emit it.
-- Cost: a position with no exit.
-- Fix (D3): apply F1's held-exit rule to rejected exits and to batches skipped
-  for a cooldown. `simple-gap` and `ladder-reentry` set no flag: their exit is
-  known by its side, the one that reduces the position.
-- Test: C with a scripted reject and rate limit, and the movable clock: the exit
-  is tried again at the bounded rate, and not once one rests.
 
 **F5. The replace path ignores rate limits and adds exposure.**
 
@@ -592,7 +579,7 @@ Plan [01](01-shared-ci-actions.md) changes repository settings only. There were
 no open pull requests on 2026-12-23. The backlog's `ed25519-dalek` 3 move
 touches `sign.rs`, which no slice moves; a polars update touches `replay.rs` and
 can go before or after slice 7. F0 and F1 are in progress on `fix/live-orders`,
-F3 on `fix/unknown-outcome`.
+F3 on `fix/unknown-outcome`, F4 on `fix/rejected-exit`.
 
 ## Left alone
 
@@ -616,12 +603,10 @@ F3 on `fix/unknown-outcome`.
 - **D2. `--clear` on mainnet without the flag.** Settled for the fix, the owner
   may change it: refuse the whole run. Or let cancels through and refuse closes,
   as today.
-- **D3. Lost exits in live mode.** Settled for the fix, the owner may change it:
-  delete the dead recovery loop and keep exits with the held-exit rule (F1, F4).
-  Or call `on_quote_rejected` live, which makes strategies place orders they do
-  not place today; or only delete, and `simple-gap`, `ladder-reentry`,
-  `micro-mean-reversion`, `rsi-mr`, `liq-fade` and `hydra` can still lose an
-  exit.
+- **D3. Lost exits in live mode.** Settled, the owner may change it: the runner
+  holds a lost exit itself (`held_exit.rs`) and never calls `on_quote_rejected`
+  live. Or call it live, which makes strategies place orders they do not place
+  today.
 - **D4. Money suffix.** Many `_usdt` keys are used on USDC accounts. Rename to
   `_quote` (recommended), or keep `_usdt` as "quote units" and rename only
   `min_bot_capital_usdc`.

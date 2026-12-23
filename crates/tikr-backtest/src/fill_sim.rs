@@ -137,6 +137,9 @@ struct LiveQuote {
     side: Side,
     price: Price,
     size_remaining: Size,
+    /// [`QuoteIntent::reduce_only`] of the order. Matching ignores it; `false`
+    /// for an order imported from the venue, whose list carries none.
+    reduce_only: bool,
     /// Aggregate size resting at our price level when we were placed.
     /// Trades at our price level consume this BEFORE consuming our size
     /// (FIFO/price-time priority approximation; cancels are not modeled).
@@ -562,7 +565,7 @@ impl FillSim {
                         size: q.size_remaining,
                         tif: TimeInForce::PostOnly,
                         kind: tikr_core::QuoteKind::Point,
-                        reduce_only: false,
+                        reduce_only: q.reduce_only,
                     },
                 )
             })
@@ -592,7 +595,7 @@ impl FillSim {
                     // have to special-case.
                     tif: TimeInForce::PostOnly,
                     kind: tikr_core::QuoteKind::Point,
-                    reduce_only: false,
+                    reduce_only: q.reduce_only,
                 },
             ));
         }
@@ -667,12 +670,12 @@ impl FillSim {
 
     /// 128-bit fingerprint of exactly the state [`Self::live_quotes_into`]
     /// reads to produce its output for `symbol`: the resting `live_quotes`
-    /// (id, side, price, remaining size) plus in-flight `Place` ops carrying a
-    /// venue id. Cheap (integer folds, no allocation, no `Symbol` clone) so it
-    /// can run every event to gate the expensive rebuild. `price`/`side` never
-    /// mutate in place — only `size_remaining` does, and entries are
-    /// added/removed wholesale — so this captures every change that can alter
-    /// the output. Order is stable (both loops iterate `Vec`s in place), so
+    /// (id, side, price, remaining size, reduce-only) plus in-flight `Place`
+    /// ops carrying a venue id. Cheap (integer folds, no allocation, no
+    /// `Symbol` clone) so it can run every event to gate the expensive rebuild.
+    /// `price`/`side` never mutate in place — only `size_remaining` does, and
+    /// entries are added/removed wholesale — so this captures every change that
+    /// can alter the output. Order is stable (both loops iterate `Vec`s in place), so
     /// the fold is deterministic.
     fn open_quotes_signature(&self, symbol: &Symbol) -> u128 {
         // Two independent FNV-1a-style accumulators → 128-bit combined width,
@@ -698,6 +701,7 @@ impl FillSim {
             mix(&mut h2, (q.price.0.scale() as u64) << 1 | side);
             mix(&mut h1, q.size_remaining.0.mantissa() as u64);
             mix(&mut h2, q.size_remaining.0.scale() as u64);
+            mix(&mut h1, u64::from(q.reduce_only));
         }
         for p in &self.pending {
             // Mirror live_quotes_into: fold every in-flight Place AND Replace
@@ -727,6 +731,7 @@ impl FillSim {
                 mix(&mut h2, (intent.price.0.scale() as u64) << 1 | side_bit);
                 mix(&mut h1, intent.size.0.mantissa() as u64);
                 mix(&mut h2, intent.size.0.scale() as u64);
+                mix(&mut h1, u64::from(intent.reduce_only));
             }
         }
         mix(&mut h1, count);
@@ -1315,6 +1320,7 @@ impl FillSim {
             side: intent.side,
             price: intent.price,
             size_remaining: intent.size,
+            reduce_only: intent.reduce_only,
             queue_ahead,
             ts_submitted: ts,
         });
@@ -1467,6 +1473,7 @@ impl FillSim {
                 side: order.side,
                 price: order.price,
                 size_remaining: order.size,
+                reduce_only: false,
                 // We do not know queue position for imported live orders.
                 // `0` is conservative for local open-count accuracy; these
                 // imports are only used in live-mode bookkeeping/UI and cancel
@@ -2662,5 +2669,31 @@ mod tests {
         );
         assert!(fills.is_empty());
         assert_eq!(sim.live_quotes.len(), 0);
+    }
+
+    #[test]
+    fn a_resting_order_keeps_its_reduce_only_flag() {
+        let sym = make_symbol();
+        let mut sim = FillSim::new(default_cfg());
+        let id = QuoteId::new();
+        let intent = make_intent(&sym, Side::Ask, 102, 1, TimeInForce::PostOnly);
+        let tick = |sim: &mut FillSim, ns: u64| {
+            let event = MarketEvent::Heartbeat { ts: Timestamp(ns) };
+            let _ = sim.on_market_event(&event, Timestamp(ns));
+        };
+        sim.enqueue_place_with_id(intent.clone(), Timestamp(0), id);
+        tick(&mut sim, 20_000_000);
+        assert!(!sim.open_quotes(&sym)[0].1.reduce_only);
+
+        // Only the flag differs, which the cache of `open_quotes` has to see.
+        let intent = QuoteIntent {
+            reduce_only: true,
+            ..intent
+        };
+        sim.on_action(Action::Requote { id, intent }, Timestamp(20_000_000));
+        tick(&mut sim, 40_000_000);
+        assert!(sim.live_quotes_for(&sym)[0].1.reduce_only);
+        assert!(sim.all_live_quotes_for(&sym)[0].1.reduce_only);
+        assert!(sim.open_quotes(&sym)[0].1.reduce_only);
     }
 }

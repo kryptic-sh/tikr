@@ -9,6 +9,8 @@
 //!   exposure goes out.
 //! - A reduce-only close (IOC or FOK) goes out anyway.
 //! - A reduce-only resting exit waits for the cancel.
+//! - A resting exit that the venue does not take, or that is kept back, is held
+//!   and tried again, with the reduce-only flag or without.
 //!
 //! Exits that have to be tried again are in [`crate::held_exit`], placements the
 //! venue did not answer for in [`crate::unknown`].
@@ -23,7 +25,7 @@ use tikr_venue::{QuoteId, QuoteIntent, Venue, VenueError};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
-use crate::held_exit::{HeldExits, Standing, is_close, reducing_side};
+use crate::held_exit::{HeldExits, Standing, is_close, keep_nearest, reducing_side, rests_against};
 use crate::unknown::{Origin, UnknownOrders};
 
 /// Max consecutive venue rejections per side before switching to single-sided quoting.
@@ -34,7 +36,8 @@ use crate::unknown::{Origin, UnknownOrders};
 /// reset triggers don't fire when the position is capped + the close-side
 /// itself is what's blocked — without it, a brief burst of `-5022` cross
 /// rejections during a fast move can strand the position for hours.
-/// Reduce-only orders are never skipped.
+/// Reduce-only orders are never skipped, and the exit of one skipped without the
+/// flag is held (see [`crate::held_exit`]).
 pub(crate) const MAX_FAILS_PER_SIDE: u32 = 3;
 
 /// Time after which a side-lockout auto-recovers even without a fill or
@@ -403,10 +406,14 @@ impl LiveDispatch {
         market: &Market<'_>,
     ) {
         if self.cooling() {
+            self.hold_skipped(run.into_iter().map(|(_, intent)| intent), market);
             return;
         }
         if self.exposure_withheld(market).is_some() {
-            run.retain(|(_, intent)| intent.reduce_only);
+            let (exits, skipped): (Vec<_>, Vec<_>) =
+                run.into_iter().partition(|(_, intent)| intent.reduce_only);
+            self.hold_skipped(skipped.into_iter().map(|(_, intent)| intent), market);
+            run = exits;
         }
         if run.is_empty() {
             return;
@@ -417,6 +424,7 @@ impl LiveDispatch {
             .collect();
         self.sent_since_cancel_all = true;
         let results = venue.batch_requote(sent).await;
+        let mut refused = None;
         for ((id, intent), result) in run.into_iter().zip(results) {
             match result {
                 Ok(()) => {
@@ -427,6 +435,14 @@ impl LiveDispatch {
                         old_id = ?id,
                         "live: order requoted"
                     );
+                    // This exit supersedes a held one, unless a cancel-all
+                    // still owed will remove it.
+                    if !self.owes_cancel_all()
+                        && rests_against(&intent, market.position)
+                        && !self.exits.maker.outranks(&intent)
+                    {
+                        self.exits.maker.clear();
+                    }
                     // FillSim's delayed replace path.
                     fill_sim.on_action(Action::Requote { id, intent }, market.ts);
                 }
@@ -448,12 +464,27 @@ impl LiveDispatch {
                                 self.unknown.replace_unanswered();
                             }
                         }
-                        if intent.reduce_only && !is_close(&intent) {
+                    }
+                    // Whatever the error, the exit asked for may not be on the
+                    // book.
+                    if !intent.reduce_only {
+                        if let Some(exit) = self.unflagged_exit(&intent, market) {
+                            keep_nearest(&mut refused, exit, e);
+                        }
+                    } else if rests_against(&intent, market.position) {
+                        // An unanswered one is looked up or cancelled first,
+                        // and the retry waits for that.
+                        if matches!(e, VenueError::Unknown { .. }) {
                             self.exits.maker.put(intent);
+                        } else {
+                            self.hold_rejected(intent, &e);
                         }
                     }
                 }
             }
+        }
+        if let Some((exit, error)) = refused {
+            self.hold_rejected(exit, &error);
         }
     }
 
@@ -466,6 +497,9 @@ impl LiveDispatch {
     ) {
         let key = market.symbol.base.0.to_string();
         let mut send = Vec::new();
+        // What a cooldown or a withheld state keeps back: an exit among them is
+        // held.
+        let mut skipped = Vec::new();
         for intent in run {
             if intent.reduce_only {
                 let reduces = reducing_side(market.position) == Some(intent.side);
@@ -491,12 +525,11 @@ impl LiveDispatch {
                 } else if self.owes_cancel() {
                     self.exits.maker.hold(intent);
                     continue;
-                } else if self.exits.maker.standing() != Standing::Clear
+                } else if self.cooling()
+                    || self.exits.maker.standing() != Standing::Clear
                     || self.unknown.exit_open(intent.side)
                 {
                     self.exits.maker.put(intent);
-                    continue;
-                } else if self.cooling() {
                     continue;
                 }
                 send.push(intent);
@@ -504,10 +537,12 @@ impl LiveDispatch {
             }
             if self.cooling() {
                 debug!("live: venue rate-limited — dropping quote");
+                skipped.push(intent);
                 continue;
             }
             if let Some(reason) = self.exposure_withheld(market) {
                 debug!(side = ?intent.side, reason, "live: withholding quote");
+                skipped.push(intent);
                 continue;
             }
             let (bid_fails, ask_fails) = self.side_fails.get(&key).copied().unwrap_or_default();
@@ -531,10 +566,12 @@ impl LiveDispatch {
                     side = ?intent.side, bid_fails, ask_fails,
                     "live: skipping quote — side exceeded max failures"
                 );
+                skipped.push(intent);
             } else {
                 send.push(intent);
             }
         }
+        self.hold_skipped(skipped, market);
         if send.is_empty() {
             return;
         }
@@ -546,6 +583,7 @@ impl LiveDispatch {
         self.sent_since_cancel_all = true;
         let results = venue.batch_quote(sized).await;
         let mut refused_close = false;
+        let mut refused = None;
         for (intent, result) in send.into_iter().zip(results) {
             let close = intent.reduce_only && is_close(&intent);
             // An exit with nothing to reduce is in no slot: only its rate is
@@ -585,6 +623,13 @@ impl LiveDispatch {
                             Side::Bid => state.0 = 0,
                             Side::Ask => state.1 = 0,
                         }
+                        // An exit without the flag supersedes a held one
+                        // without it.
+                        if rests_against(&intent, market.position)
+                            && !self.exits.maker.outranks(&intent)
+                        {
+                            self.exits.maker.clear();
+                        }
                     }
                     fill_sim.enqueue_place_with_id(intent, market.ts, id);
                 }
@@ -606,24 +651,36 @@ impl LiveDispatch {
                         self.exits.maker.restart_clock();
                         continue;
                     }
-                    if unanswered {
-                        continue;
+                    if !unanswered {
+                        let msg = format!("{e:?}");
+                        // Post-only races and throttling are market jitter, not
+                        // a strategy or config bug: they spend no failure
+                        // budget.
+                        let transient = msg.contains("-5022")
+                            || msg.contains("Post Only")
+                            || msg.contains("RateLimited")
+                            || msg.contains("-4400")
+                            || msg.contains("Quantitative Rules");
+                        if !transient {
+                            let state = self.side_fails.entry(key.clone()).or_insert((0, 0));
+                            record_side_failure(
+                                intent.side,
+                                state,
+                                &mut self.side_fails_last,
+                                &key,
+                            );
+                        }
                     }
-                    let msg = format!("{e:?}");
-                    // Post-only races and throttling are market jitter, not a
-                    // strategy or config bug: they spend no failure budget.
-                    let transient = msg.contains("-5022")
-                        || msg.contains("Post Only")
-                        || msg.contains("RateLimited")
-                        || msg.contains("-4400")
-                        || msg.contains("Quantitative Rules");
-                    if !transient {
-                        let state = self.side_fails.entry(key.clone()).or_insert((0, 0));
-                        record_side_failure(intent.side, state, &mut self.side_fails_last, &key);
+                    // Nothing that adds exposure is tried again: the
+                    // strategy's next emit does that. An exit is.
+                    if let Some(exit) = self.unflagged_exit(&intent, market) {
+                        keep_nearest(&mut refused, exit, e);
                     }
-                    // No retry: the strategy's next emit refills the slot.
                 }
             }
+        }
+        if let Some((exit, error)) = refused {
+            self.hold_rejected(exit, &error);
         }
         if refused_close {
             self.clear_way_and_close(venue, fill_sim, market).await;
@@ -659,7 +716,11 @@ pub(crate) mod tests {
     use super::*;
     use crate::held_exit::{Cancelled, close_at_market};
     use crate::runner::tests::{Call, MockVenue, Op, fill_sim, make_symbol};
-    use tikr_core::{Level, Price, QuoteKind, TimeInForce};
+    use tikr_core::{
+        Asset, Fill, Level, MarketEvent, Notional, Position, Price, QuoteKind, SignedSize,
+        TimeInForce,
+    };
+    use tikr_strategy::{Strategy, StrategyContext};
     use tikr_venue::OpenOrder;
 
     /// A runner's live side: one unit long, unless a test says otherwise.
@@ -765,10 +826,56 @@ pub(crate) mod tests {
             Action::Quote(self.intent(Side::Bid, 99, TimeInForce::PostOnly, false))
         }
 
+        /// What `strategy` does with a fill on `side`, or with the book if there
+        /// is none.
+        pub(crate) fn react(
+            &self,
+            strategy: &mut impl Strategy,
+            side: Option<Side>,
+        ) -> Vec<Action> {
+            let position = Position {
+                symbol: self.symbol.clone(),
+                size: SignedSize(self.position),
+                avg_entry: Price(Decimal::from(100)),
+                realized_pnl: Notional(Decimal::ZERO),
+            };
+            let ctx = StrategyContext {
+                symbol: &self.symbol,
+                now: Timestamp(0),
+                position: &position,
+                recent_fills: &[],
+                latest_book: &self.book,
+                open_quotes: &[],
+                recent_liqs: &[],
+            };
+            let event = match side {
+                Some(side) => MarketEvent::Fill(Fill {
+                    quote_id: QuoteId::new(),
+                    price: Price(Decimal::from(100)),
+                    size: Size(Decimal::ONE),
+                    fee_asset: Asset::new("USDC"),
+                    fee_amount: Decimal::ZERO,
+                    fee_quote: Notional(Decimal::ZERO),
+                    side,
+                    ts: Timestamp(0),
+                    is_full: true,
+                    trade_id: None,
+                }),
+                None => MarketEvent::BookUpdate {
+                    snapshot: self.book.clone(),
+                },
+            };
+            strategy.on_event(&ctx, &event)
+        }
+
         /// An ask resting on the venue, and in the mirror.
         pub(crate) fn rest_exit(&mut self) -> QuoteId {
+            self.rest(self.intent(Side::Ask, 101, TimeInForce::PostOnly, true))
+        }
+
+        /// `intent` resting on the venue, and in the mirror.
+        pub(crate) fn rest(&mut self, intent: QuoteIntent) -> QuoteId {
             let id = QuoteId::new();
-            let intent = self.intent(Side::Ask, 101, TimeInForce::PostOnly, true);
             self.venue.resting.lock().unwrap().push(OpenOrder {
                 id,
                 symbol: self.symbol.clone(),
@@ -778,6 +885,15 @@ pub(crate) mod tests {
             });
             self.sim.enqueue_place_with_id(intent, Timestamp(0), id);
             id
+        }
+
+        /// A book update reaches the mirror, which takes in the orders sent to
+        /// it, as it does live.
+        pub(crate) fn update_mirror(&mut self) {
+            let event = MarketEvent::BookUpdate {
+                snapshot: self.book.clone(),
+            };
+            let _ = self.sim.on_market_event(&event, Timestamp(1));
         }
 
         pub(crate) async fn run(&mut self, actions: Vec<Action>) {

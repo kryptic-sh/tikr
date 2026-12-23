@@ -15,25 +15,31 @@
 //! What each event leaves behind. Where the two differ, a cell reads
 //! close / resting exit. A "try" is the runner's own send, when due.
 //!
-//! | Event                           | `Empty`           | `Clear`           | `Failed`           | `Refused`          | `Flat`            |
-//! | ------------------------------- | ----------------- | ----------------- | ------------------ | ------------------ | ----------------- |
-//! | emitted, reducing the position  | `Clear` / `Empty` | `Clear` / `Empty` | `Failed`           | `Refused`          | `Flat`            |
-//! | a try is taken                  | -                 | `Clear` / `Empty` | `Clear` / `Empty`  | `Clear` / `Empty`  | `Clear` / `Empty` |
-//! | a try fails                     | -                 | `Failed`          | `Failed`           | `Failed`           | `Failed`          |
-//! | a try is refused reduce-only    | -                 | `Refused`         | `Refused`          | `Refused`          | `Refused`         |
-//! | a try gets no answer            | -                 | `Failed`          | `Failed`           | `Failed`           | `Failed`          |
-//! | resting: looked up and rests    | `Empty`           | `Empty`           | `Empty`            | `Empty`            | `Empty`           |
-//! | resting: rests, cancel-all owed | `Empty`           | `Clear`           | `Clear`            | `Clear`            | `Clear`           |
-//! | resting: looked up, gone        | `Empty`           | `Failed`          | `Failed`           | `Failed`           | `Failed`          |
-//! | resting: looked up and absent   | `Empty`           | `Failed`          | `Failed`           | `Failed`           | `Failed`          |
-//! | resting: lookup given up        | `Empty`           | `Failed`          | `Failed`           | `Failed`           | `Failed`          |
-//! | the venue is flat, and says so  | -                 | `Flat` / `Refused`| `Flat` / `Refused` | `Flat`             | `Flat`            |
-//! | the tracker moves, same side    | `Empty`           | `Clear`           | `Failed`           | `Refused`          | `Clear` / `Empty` |
-//! | the tracker is flat or flips    | `Empty`           | `Empty`           | `Empty`            | `Empty`            | `Empty`           |
-//! | the strategy's `CancelAll`      | `Empty`           | `Clear` / `Empty` | `Failed` / `Empty` | `Refused` / `Empty`| `Flat` / `Empty`  |
-//! | close only: a resting exit      | `Empty`           | `Empty`           | `Empty`            | `Empty`            | `Empty`           |
-//! | close only: under `minQty`      | `Empty`           | `Empty`           | `Empty`            | `Empty`            | `Empty`           |
-//! | resting: side taken, none owed  | `Empty`           | `Empty`           | `Empty`            | `Empty`            | `Empty`           |
+//! | Event                            | `Empty`            | `Clear`            | `Failed`           | `Refused`           | `Flat`            |
+//! | -------------------------------- | ------------------ | ------------------ | ------------------ | ------------------- | ----------------- |
+//! | emitted, reducing the position   | `Clear` / `Empty`  | `Clear` / `Empty`  | `Failed`           | `Refused`           | `Flat`            |
+//! | emitted in a rate-limit cooldown | `Clear`            | `Clear`            | `Failed`           | `Refused`           | `Flat`            |
+//! | emitted, and rejected            | `Failed`           | `Failed`           | `Failed`           | `Refused`           | `Flat`            |
+//! | a try is taken                   | -                  | `Clear` / `Empty`  | `Clear` / `Empty`  | `Clear` / `Empty`   | `Clear` / `Empty` |
+//! | a try fails                      | -                  | `Failed`           | `Failed`           | `Failed`            | `Failed`          |
+//! | a try is refused reduce-only     | -                  | `Refused`          | `Refused`          | `Refused`           | `Refused`         |
+//! | a try gets no answer             | -                  | `Failed`           | `Failed`           | `Failed`            | `Failed`          |
+//! | resting: looked up and rests     | `Empty`            | `Empty`            | `Empty`            | `Empty`             | `Empty`           |
+//! | resting: rests, cancel-all owed  | `Empty`            | `Clear`            | `Clear`            | `Clear`             | `Clear`           |
+//! | resting: looked up, gone         | `Empty`            | `Failed`           | `Failed`           | `Failed`            | `Failed`          |
+//! | resting: looked up and absent    | `Empty`            | `Failed`           | `Failed`           | `Failed`            | `Failed`          |
+//! | resting: lookup given up         | `Empty`            | `Failed`           | `Failed`           | `Failed`            | `Failed`          |
+//! | the venue is flat, and says so   | -                  | `Flat` / `Refused` | `Flat` / `Refused` | `Flat`              | `Flat`            |
+//! | the tracker moves, same side     | `Empty`            | `Clear`            | `Failed`           | `Refused`           | `Clear` / `Empty` |
+//! | the tracker is flat or flips     | `Empty`            | `Empty`            | `Empty`            | `Empty`             | `Empty`           |
+//! | the strategy's `CancelAll`       | `Empty`            | `Clear` / `Empty`  | `Failed` / `Empty` | `Refused` / `Empty` | `Flat` / `Empty`  |
+//! | close only: a resting exit       | `Empty`            | `Empty`            | `Empty`            | `Empty`             | `Empty`           |
+//! | close only: under `minQty`       | `Empty`            | `Empty`            | `Empty`            | `Empty`             | `Empty`           |
+//! | resting: side taken, none owed   | `Empty`            | `Empty`            | `Empty`            | `Empty`             | `Empty`           |
+//! | no flag: taken                   | `Empty`            | `Clear` / `Empty`  | `Failed` / `Empty` | `Refused` / `Empty` | `Flat` / `Empty`  |
+//! | no flag: rejected                | `Empty` / `Failed` | `Clear` / `Failed` | `Failed`           | `Refused`           | `Flat`            |
+//! | no flag: kept back               | `Empty` / `Clear`  | `Clear`            | `Failed`           | `Refused`           | `Flat`            |
+//! | no flag, over a flagged exit     | -                  | `Clear`            | `Failed`           | `Refused`           | `Flat`            |
 //!
 //! The wait doubles from `RETRY_FIRST` to `RETRY_MAX` on each try the venue
 //! does not take. It starts again when the venue takes one, and after a
@@ -52,11 +58,23 @@
 //!   tried until that is settled, nor until the position has been read again if
 //!   the order is gone: filled or closed. The rows about a lookup follow such a
 //!   try, whatever the state before it; from `Empty` there is nothing to try.
-//!   Giving up cancels all, and an empty slot then takes the mirror's order on
-//!   the reducing side, so that it is sent again. A close is not looked up: it
-//!   never rests, and a second reduce-only close cannot flip the position, so
-//!   waiting would be the worse mistake. It is sent again like after any failed
-//!   try.
+//!   Giving up cancels all, and the slot then takes the mirror's order on the
+//!   reducing side, so that it is sent again: a flagged one unless the slot
+//!   holds one already, else any if the slot is empty. A close is not looked
+//!   up: it never rests, and a second reduce-only close cannot flip the
+//!   position, so waiting would be the worse mistake. It is sent again like
+//!   after any failed try.
+//! - An order without the reduce-only flag that would rest on the reducing side
+//!   is an exit too ("no flag"). It goes out under the rules for new orders.
+//!   When it is rejected or kept back (a cooldown, its side locked out, a cancel
+//!   owed, an order unanswered) it is held reduce-only, and tries cut it to the
+//!   position. Of several in one batch the one nearest the market is held, and
+//!   no other. None is held while a close is, or for dust.
+//! - A flagged held exit is for the position, an order without the flag may be
+//!   one entry of it: that order does not replace it in the slot, whether
+//!   rejected, kept back or taken. The exit is still given up once such an order
+//!   is found resting on its side, as for any order there. The other "no flag"
+//!   rows are about an exit held without the flag, or none.
 //! - An exit that would not reduce the position is not held. It is sent, once
 //!   per `RETRY_FIRST` at most, and the venue decides.
 //!
@@ -89,7 +107,11 @@ pub(crate) enum Standing {
 /// One held exit and its retry state.
 #[derive(Default)]
 pub(crate) struct Slot {
+    /// Held reduce-only, whoever flagged it.
     intent: Option<QuoteIntent>,
+    /// `intent` came flagged: from the strategy, or from the mirror as an order
+    /// that rests reduce-only.
+    flagged: bool,
     /// The strategy cancelled everything after emitting `intent` and has not
     /// emitted it again. The retry state stays.
     withdrawn: bool,
@@ -107,8 +129,24 @@ impl Slot {
 
     /// Take `intent` as the strategy's newest version of this exit.
     pub(crate) fn put(&mut self, intent: QuoteIntent) {
-        self.intent = Some(intent);
+        self.flagged = intent.reduce_only;
+        self.intent = Some(QuoteIntent {
+            reduce_only: true,
+            ..intent
+        });
         self.withdrawn = false;
+    }
+
+    /// Whether the exit wanted here came flagged.
+    pub(crate) fn holds_flagged(&self) -> bool {
+        self.flagged && self.wanted().is_some()
+    }
+
+    /// Whether the exit wanted here outranks `intent`, which then does not
+    /// replace it: the one is flagged and the other not. A flagged exit is for
+    /// the position, an order without the flag may be one entry of it.
+    pub(crate) fn outranks(&self, intent: &QuoteIntent) -> bool {
+        !intent.reduce_only && self.holds_flagged()
     }
 
     /// Put an exit that has to wait: the first try comes after one delay.
@@ -291,6 +329,22 @@ pub(crate) fn is_close(intent: &QuoteIntent) -> bool {
     matches!(intent.tif, TimeInForce::IOC | TimeInForce::FOK)
 }
 
+/// Whether `intent` would rest on the side that reduces `position`.
+pub(crate) fn rests_against(intent: &QuoteIntent, position: Decimal) -> bool {
+    !is_close(intent) && reducing_side(position) == Some(intent.side)
+}
+
+/// Keep in `nearest` the one of two exits on a side that is nearer the market.
+pub(crate) fn keep_nearest<T>(nearest: &mut Option<(QuoteIntent, T)>, exit: QuoteIntent, with: T) {
+    let nearer = nearest.as_ref().is_none_or(|(held, _)| match exit.side {
+        Side::Ask => exit.price.0 < held.price.0,
+        Side::Bid => exit.price.0 > held.price.0,
+    });
+    if nearer {
+        *nearest = Some((exit, with));
+    }
+}
+
 /// The side that shrinks a signed `position`, if there is one to shrink.
 pub(crate) fn reducing_side(position: Decimal) -> Option<Side> {
     if position > Decimal::ZERO {
@@ -436,6 +490,69 @@ async fn close_clearing_the_way<V: Venue>(
 }
 
 impl LiveDispatch {
+    /// The exit to hold for an order without the flag that did not go out: that
+    /// order, if it would rest on the side that reduces the position. The slot
+    /// makes it reduce-only, and each try cuts it to the position. None while a
+    /// close or a flagged exit is held, which it does not replace, or for dust.
+    pub(crate) fn unflagged_exit(
+        &self,
+        intent: &QuoteIntent,
+        market: &Market<'_>,
+    ) -> Option<QuoteIntent> {
+        let wanted = !intent.reduce_only
+            && rests_against(intent, market.position)
+            && !self.exits.dust()
+            && self.exits.close.live(market.position).is_none()
+            && !self.exits.maker.outranks(intent);
+        wanted.then(|| intent.clone())
+    }
+
+    /// Hold the exit among orders that a cooldown or a withheld state keeps from
+    /// going out.
+    pub(crate) fn hold_skipped(
+        &mut self,
+        intents: impl IntoIterator<Item = QuoteIntent>,
+        market: &Market<'_>,
+    ) {
+        let mut nearest = None;
+        for intent in intents {
+            if intent.reduce_only {
+                if rests_against(&intent, market.position) {
+                    self.exits.maker.put(intent);
+                }
+            } else if let Some(exit) = self.unflagged_exit(&intent, market) {
+                keep_nearest(&mut nearest, exit, ());
+            }
+        }
+        // A flagged exit may have been held since this one was picked.
+        if let Some((exit, ())) = nearest
+            && !self.exits.maker.outranks(&exit)
+        {
+            // A cooldown only delays the first try.
+            if self.cooling() {
+                self.exits.maker.put(exit);
+            } else {
+                self.exits.maker.hold(exit);
+            }
+        }
+    }
+
+    /// Hold an exit the venue did not take, unless a flagged one outranks it.
+    pub(crate) fn hold_rejected(&mut self, exit: QuoteIntent, error: &VenueError) {
+        let slot = &mut self.exits.maker;
+        if slot.outranks(&exit) {
+            return;
+        }
+        slot.put(exit);
+        // Only the first rejection starts a wait: a strategy that repeats the
+        // order must not push the try back for ever.
+        if slot.standing == Standing::Clear {
+            warn!(error = ?error, "live: exit not accepted — holding it to try again");
+            slot.failed(error);
+            slot.restart_clock();
+        }
+    }
+
     /// Send the held close if its turn has come.
     pub(crate) async fn retry_close<V: Venue>(
         &mut self,
@@ -634,10 +751,13 @@ impl LiveDispatch {
                 }
             }
             Err(e) => {
-                warn!(error = ?e, side = ?side, "live: held exit not accepted");
                 self.note_rate_limit(&e);
                 self.unknown.track_if_unknown(&e, &intent, Origin::Strategy);
-                self.exits.maker.failed(&e);
+                if self.exits.maker.failed(&e) {
+                    warn!(error = ?e, side = ?side, "live: held exit not accepted");
+                } else {
+                    debug!(error = ?e, "live: held exit rejected again");
+                }
             }
         }
     }
@@ -646,10 +766,16 @@ impl LiveDispatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dispatch::MAX_FAILS_PER_SIDE;
     use crate::dispatch::tests::{Bench, network, refused};
-    use crate::runner::tests::Op;
+    use crate::runner::tests::{Call, Op};
     use crate::unknown::tests::unanswered;
     use crate::unknown::{LANDING_WINDOW, LOOKUP_TRIES};
+    use std::time::Duration;
+    use tikr_strategy::{
+        LadderReentry, LadderReentryConfig, MicroMeanReversion, MicroMeanReversionConfig,
+        SimpleGap, SimpleGapConfig, Strategy,
+    };
     use tikr_venue::OrderState;
 
     /// `None` is `Empty`: nothing the runner would send.
@@ -664,6 +790,8 @@ mod tests {
     #[derive(Debug, Clone, Copy)]
     enum Event {
         Emitted,
+        EmittedCooling,
+        EmittedRejected,
         Taken,
         Fails,
         Refuses,
@@ -681,6 +809,12 @@ mod tests {
         LookedUpGone,
         GivenUp,
         LookedUpAbsent,
+        UnflaggedTaken,
+        UnflaggedRejected,
+        UnflaggedKeptBack,
+        OverFlaggedTaken,
+        OverFlaggedRejected,
+        OverFlaggedKeptBack,
     }
 
     /// The state after an event, for each state before it, in this order.
@@ -689,6 +823,20 @@ mod tests {
 
     const CLOSE: &[Row] = &[
         (Event::Emitted, [CLEAR, CLEAR, FAILED, REFUSED, FLAT]),
+        (Event::EmittedCooling, [CLEAR, CLEAR, FAILED, REFUSED, FLAT]),
+        (
+            Event::EmittedRejected,
+            [FAILED, FAILED, FAILED, REFUSED, FLAT],
+        ),
+        (Event::UnflaggedTaken, [EMPTY, CLEAR, FAILED, REFUSED, FLAT]),
+        (
+            Event::UnflaggedRejected,
+            [EMPTY, CLEAR, FAILED, REFUSED, FLAT],
+        ),
+        (
+            Event::UnflaggedKeptBack,
+            [EMPTY, CLEAR, FAILED, REFUSED, FLAT],
+        ),
         (Event::Taken, [EMPTY, CLEAR, CLEAR, CLEAR, CLEAR]),
         (Event::Fails, [EMPTY, FAILED, FAILED, FAILED, FAILED]),
         (Event::Refuses, [EMPTY, REFUSED, REFUSED, REFUSED, REFUSED]),
@@ -704,6 +852,32 @@ mod tests {
 
     const RESTING: &[Row] = &[
         (Event::Emitted, [EMPTY, EMPTY, FAILED, REFUSED, FLAT]),
+        (Event::EmittedCooling, [CLEAR, CLEAR, FAILED, REFUSED, FLAT]),
+        (
+            Event::EmittedRejected,
+            [FAILED, FAILED, FAILED, REFUSED, FLAT],
+        ),
+        (Event::UnflaggedTaken, [EMPTY; 5]),
+        (
+            Event::UnflaggedRejected,
+            [FAILED, FAILED, FAILED, REFUSED, FLAT],
+        ),
+        (
+            Event::UnflaggedKeptBack,
+            [CLEAR, CLEAR, FAILED, REFUSED, FLAT],
+        ),
+        (
+            Event::OverFlaggedTaken,
+            [EMPTY, CLEAR, FAILED, REFUSED, FLAT],
+        ),
+        (
+            Event::OverFlaggedRejected,
+            [FAILED, CLEAR, FAILED, REFUSED, FLAT],
+        ),
+        (
+            Event::OverFlaggedKeptBack,
+            [CLEAR, CLEAR, FAILED, REFUSED, FLAT],
+        ),
         (Event::Taken, [EMPTY; 5]),
         (Event::Fails, [EMPTY, FAILED, FAILED, FAILED, FAILED]),
         (Event::Refuses, [EMPTY, REFUSED, REFUSED, REFUSED, REFUSED]),
@@ -732,14 +906,15 @@ mod tests {
         }
     }
 
-    /// Put the bench's slot in `state`, its next try not yet due.
-    async fn holding(close: bool, state: State) -> Bench {
+    /// Put the bench's slot in `state`, its next try not yet due. A resting
+    /// exit is held as the strategy sent it: flagged, or not.
+    async fn holding(close: bool, state: State, flagged: bool) -> Bench {
         let mut bench = Bench::long();
         bench.run(Vec::new()).await;
         let intent = if close {
             bench.intent(Side::Ask, 100, TimeInForce::IOC, true)
         } else {
-            bench.intent(Side::Ask, 101, TimeInForce::PostOnly, true)
+            bench.intent(Side::Ask, 101, TimeInForce::PostOnly, flagged)
         };
         if let Some(standing) = state {
             let slot = slot(&mut bench.live.exits, close);
@@ -766,9 +941,34 @@ mod tests {
     }
 
     async fn apply(event: Event, close: bool, bench: &mut Bench) {
+        let emitted = |bench: &Bench| if close { bench.stop() } else { bench.exit(101) };
         match event {
             Event::Emitted => {
-                let action = if close { bench.stop() } else { bench.exit(101) };
+                let action = emitted(bench);
+                bench.run(vec![action]).await;
+            }
+            Event::EmittedCooling => {
+                bench.live.note_rate_limit(&limited());
+                let action = emitted(bench);
+                bench.run(vec![action]).await;
+            }
+            Event::EmittedRejected => {
+                bench.venue.fail(Op::Quote, rejected());
+                let action = emitted(bench);
+                bench.run(vec![action]).await;
+            }
+            Event::UnflaggedTaken | Event::OverFlaggedTaken => {
+                let action = unflagged(bench, 101);
+                bench.run(vec![action]).await;
+            }
+            Event::UnflaggedRejected | Event::OverFlaggedRejected => {
+                bench.venue.fail(Op::Quote, rejected());
+                let action = unflagged(bench, 101);
+                bench.run(vec![action]).await;
+            }
+            Event::UnflaggedKeptBack | Event::OverFlaggedKeptBack => {
+                bench.live.note_rate_limit(&limited());
+                let action = unflagged(bench, 101);
                 bench.run(vec![action]).await;
             }
             Event::Taken => when_due(bench).await,
@@ -871,7 +1071,11 @@ mod tests {
         for (close, table) in [(true, CLOSE), (false, RESTING)] {
             for &(event, after) in table {
                 for (before, expected) in FROM.into_iter().zip(after) {
-                    let mut bench = holding(close, before).await;
+                    let without_flag = matches!(
+                        event,
+                        Event::UnflaggedTaken | Event::UnflaggedRejected | Event::UnflaggedKeptBack
+                    );
+                    let mut bench = holding(close, before, !without_flag).await;
                     bench.sent();
                     apply(event, close, &mut bench).await;
                     let slot = slot(&mut bench.live.exits, close);
@@ -887,6 +1091,416 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    fn rejected() -> VenueError {
+        VenueError::Rejected {
+            reason: "binance error (code -2019): Margin is insufficient.".into(),
+        }
+    }
+
+    fn limited() -> VenueError {
+        VenueError::RateLimited {
+            retry_after_ms: 5_000,
+        }
+    }
+
+    /// A resting ask without the reduce-only flag.
+    fn unflagged(bench: &Bench, price: i64) -> Action {
+        Action::Quote(bench.intent(Side::Ask, price, TimeInForce::PostOnly, false))
+    }
+
+    /// A resting order: reduce-only, price and size.
+    type Ask = (bool, Decimal, Decimal);
+
+    /// The asks sent since the last look.
+    fn asks(bench: &Bench) -> Vec<Ask> {
+        bench
+            .venue
+            .log
+            .lock()
+            .unwrap()
+            .drain(..)
+            .filter_map(|call| match call {
+                Call::Quote(q) if q.side == Side::Ask => Some((q.reduce_only, q.price.0, q.size.0)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn asks_after(bench: &mut Bench, seconds: u64) -> Vec<Ask> {
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        bench.run(Vec::new()).await;
+        asks(bench)
+    }
+
+    fn simple_gap() -> SimpleGap {
+        SimpleGap::new(SimpleGapConfig {
+            notional_per_order: Decimal::from(50),
+            gap_bps: 100,
+        })
+    }
+
+    fn micro_mean_reversion() -> MicroMeanReversion {
+        MicroMeanReversion::new(MicroMeanReversionConfig {
+            notional_per_order: Decimal::from(50),
+            trigger_bps: 10,
+            entry_bps: 10,
+            exit_bps: 100,
+            max_open_entries: 1,
+            confirm_touch: false,
+            tp_relax_trigger_bps: 0,
+            tp_relax_floor_bps: 0,
+            add_block_bps: 0,
+            entry_cooldown_ms: 0,
+            entry_from_touch: false,
+        })
+    }
+
+    /// What a strategy that posts an exit on a fill does with one, and the price
+    /// and size of the ask in it: with the flag, or without.
+    fn on_a_fill(bench: &Bench, flagged: bool) -> (Vec<Action>, Decimal, Decimal) {
+        let actions = if flagged {
+            bench.react(&mut micro_mean_reversion(), Some(Side::Bid))
+        } else {
+            bench.react(&mut simple_gap(), Some(Side::Bid))
+        };
+        let (price, size) = actions
+            .iter()
+            .find_map(|action| match action {
+                Action::Quote(q) if q.side == Side::Ask => {
+                    assert_eq!(q.reduce_only, flagged);
+                    Some((q.price.0, q.size.0))
+                }
+                _ => None,
+            })
+            .expect("an ask on a fill");
+        (actions, price, size)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rejected_exit_is_tried_again_at_the_bounded_rate() {
+        for flagged in [true, false] {
+            let mut bench = Bench::long();
+            let (actions, price, size) = on_a_fill(&bench, flagged);
+            // Every order of the fill: the exit, and the entry beside it if any.
+            for action in &actions {
+                if matches!(action, Action::Quote(_)) {
+                    bench.venue.fail(Op::Quote, rejected());
+                }
+            }
+            bench.run(actions).await;
+            assert_eq!(asks(&bench), [(flagged, price, size)]);
+            bench.run(Vec::new()).await;
+            assert!(asks(&bench).is_empty(), "not before its turn: {flagged}");
+
+            let exit = [(true, price, size)];
+            bench.venue.fail(Op::Quote, network());
+            assert_eq!(asks_after(&mut bench, 1).await, exit, "{flagged}");
+            assert!(
+                asks_after(&mut bench, 1).await.is_empty(),
+                "the wait doubles"
+            );
+            assert_eq!(asks_after(&mut bench, 1).await, exit, "{flagged}");
+            assert!(asks_after(&mut bench, 60).await.is_empty(), "{flagged}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rejected_exit_is_not_tried_while_one_rests() {
+        for flagged in [true, false] {
+            let mut bench = Bench::long();
+            let (actions, ..) = on_a_fill(&bench, flagged);
+            for action in &actions {
+                if matches!(action, Action::Quote(_)) {
+                    bench.venue.fail(Op::Quote, rejected());
+                }
+            }
+            bench.run(actions).await;
+            asks(&bench);
+            let standing = bench.live.exits.maker.standing();
+            assert_eq!(standing, Standing::Failed, "held: {flagged}");
+            bench.rest_exit();
+            assert!(asks_after(&mut bench, 60).await.is_empty(), "{flagged}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_exit_emitted_during_a_rate_limit_goes_out_when_it_passes() {
+        for flagged in [true, false] {
+            let mut bench = Bench::long();
+            // The reply to an entry starts the cooldown.
+            bench.venue.fail(Op::Quote, limited());
+            bench.run(vec![bench.entry()]).await;
+            bench.sent();
+            // A flagged exit with no cancel before it, which would hold it.
+            let (actions, price, size) = if flagged {
+                (vec![bench.exit(101)], Decimal::from(101), Decimal::ONE)
+            } else {
+                on_a_fill(&bench, false)
+            };
+            bench.run(actions).await;
+            assert!(asks(&bench).is_empty(), "{flagged}");
+            assert!(asks_after(&mut bench, 4).await.is_empty(), "{flagged}");
+            assert_eq!(asks_after(&mut bench, 1).await, [(true, price, size)]);
+            assert!(asks_after(&mut bench, 60).await.is_empty(), "{flagged}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_exit_answered_with_a_rate_limit_waits_it_out() {
+        for flagged in [true, false] {
+            let mut bench = Bench::long();
+            let (actions, price, size) = on_a_fill(&bench, flagged);
+            for action in &actions {
+                if matches!(action, Action::Quote(_)) {
+                    bench.venue.fail(Op::Quote, limited());
+                }
+            }
+            bench.run(actions).await;
+            asks(&bench);
+            assert!(asks_after(&mut bench, 4).await.is_empty(), "{flagged}");
+            assert_eq!(asks_after(&mut bench, 1).await, [(true, price, size)]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_exit_without_the_flag_is_not_locked_out_with_its_side() {
+        let mut bench = Bench::long();
+        bench
+            .live
+            .side_fails
+            .insert("BTC".into(), (0, MAX_FAILS_PER_SIDE));
+        let (actions, price, size) = on_a_fill(&bench, false);
+        bench.run(actions).await;
+        assert!(asks(&bench).is_empty(), "locked as a new order");
+        assert_eq!(asks_after(&mut bench, 1).await, [(true, price, size)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_exit_part_of_a_larger_order_is_tried_again() {
+        let mut bench = Bench::long();
+        let position = Decimal::new(2, 1);
+        bench.position = position;
+        *bench.venue.position.lock().unwrap() = position;
+        let (actions, price, size) = on_a_fill(&bench, false);
+        assert!(size > position);
+        bench.venue.fail(Op::Quote, rejected());
+        bench.venue.fail(Op::Quote, rejected());
+        bench.run(actions).await;
+        assert_eq!(asks(&bench), [(false, price, size)]);
+        assert_eq!(asks_after(&mut bench, 1).await, [(true, price, position)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn of_a_ladder_of_exits_the_one_nearest_the_market_is_held() {
+        let mut bench = Bench::long();
+        let mut ladder = LadderReentry::new(LadderReentryConfig {
+            notional_per_order: Decimal::from(50),
+            levels_per_side: 2,
+            inner_bps: 100,
+            step_bps: 100,
+            reentry_bps: 100,
+            continuation_bps: 100,
+        });
+        let actions = bench.react(&mut ladder, None);
+        for _ in &actions {
+            bench.venue.fail(Op::Quote, rejected());
+        }
+        bench.run(actions).await;
+        let sent = asks(&bench);
+        let [(_, near, size), (_, far, _)] = sent[..] else {
+            panic!("expected two asks, got {sent:?}");
+        };
+        assert!(near < far);
+        assert_eq!(asks_after(&mut bench, 1).await, [(true, near, size)]);
+        assert!(asks_after(&mut bench, 60).await.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_held_exit_follows_the_newest_one() {
+        let one = Decimal::ONE;
+        let mut bench = Bench::long();
+        for price in [103, 102] {
+            bench.venue.fail(Op::Quote, rejected());
+            let action = unflagged(&bench, price);
+            bench.run(vec![action]).await;
+        }
+        asks(&bench);
+        assert_eq!(
+            asks_after(&mut bench, 1).await,
+            [(true, Decimal::from(102), one)]
+        );
+
+        // A newer one the venue takes leaves nothing to try, by placement or by
+        // requote.
+        for (requote, flagged) in [(false, false), (true, false), (true, true)] {
+            let mut bench = Bench::long();
+            bench.venue.fail(Op::Quote, rejected());
+            let older = bench.intent(Side::Ask, 103, TimeInForce::PostOnly, flagged);
+            bench.run(vec![Action::Quote(older)]).await;
+            let newer = bench.intent(Side::Ask, 102, TimeInForce::PostOnly, flagged);
+            let action = if requote {
+                Action::Requote {
+                    id: QuoteId::new(),
+                    intent: newer,
+                }
+            } else {
+                Action::Quote(newer)
+            };
+            bench.run(vec![action]).await;
+            asks(&bench);
+            let left = asks_after(&mut bench, 60).await;
+            assert!(left.is_empty(), "{requote}, {flagged}: {left:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rejection_no_try_cures_is_repeated_at_the_bounded_rate() {
+        let mut bench = Bench::long();
+        for _ in 0..20 {
+            bench.venue.fail(Op::Quote, rejected());
+        }
+        let action = unflagged(&bench, 101);
+        bench.run(vec![action]).await;
+        asks(&bench);
+        let mut tries = Vec::new();
+        for second in 1..=91 {
+            if !asks_after(&mut bench, 1).await.is_empty() {
+                tries.push(second);
+            }
+        }
+        assert_eq!(tries, [1, 3, 7, 15, 31, 61, 91]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_exit_kept_back_for_an_unanswered_order_goes_out() {
+        let mut bench = Bench::long();
+        bench.venue.fail(Op::Quote, unanswered());
+        bench.run(vec![bench.entry()]).await;
+        bench.sent();
+        let action = unflagged(&bench, 101);
+        bench.run(vec![action]).await;
+        assert!(bench.sent().is_empty(), "withheld as a new order");
+        assert_eq!(bench.after(1).await, ["exit Ask 1@101 PostOnly", "lookup"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_exit_without_the_flag_is_not_joined() {
+        for arrived in [true, false] {
+            let mut bench = Bench::long();
+            bench.venue.fail(Op::Quote, unanswered());
+            let action = unflagged(&bench, 101);
+            bench.run(vec![action]).await;
+            assert_eq!(bench.sent(), ["entry Ask 1@101 PostOnly"]);
+            if arrived {
+                *bench.venue.status.lock().unwrap() = OrderState::Resting(QuoteId::new());
+            }
+            tokio::time::advance(LANDING_WINDOW).await;
+            bench.run(Vec::new()).await;
+            assert_eq!(bench.sent(), ["lookup"], "{arrived}");
+            let then = bench.after(1).await;
+            if arrived {
+                assert!(then.is_empty(), "{then:?}");
+            } else {
+                assert_eq!(then, ["exit Ask 1@101 PostOnly"]);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_requote_kept_back_by_a_rate_limit_is_held() {
+        for flagged in [true, false] {
+            let mut bench = Bench::long();
+            bench.live.note_rate_limit(&limited());
+            let intent = bench.intent(Side::Ask, 102, TimeInForce::PostOnly, flagged);
+            let id = QuoteId::new();
+            bench.run(vec![Action::Requote { id, intent }]).await;
+            assert!(bench.sent().is_empty(), "{flagged}");
+            assert_eq!(bench.after(5).await, ["exit Ask 1@102 PostOnly"]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rejected_requote_is_tried_again_after_a_wait() {
+        for (flagged, error, wait) in [
+            (true, rejected(), 1),
+            (false, rejected(), 1),
+            (true, refused(), 1),
+            (true, limited(), 5),
+        ] {
+            let mut bench = Bench::long();
+            bench.venue.fail(Op::Requote, error);
+            let intent = bench.intent(Side::Ask, 102, TimeInForce::PostOnly, flagged);
+            let id = QuoteId::new();
+            bench.run(vec![Action::Requote { id, intent }]).await;
+            assert_eq!(bench.sent(), ["requote"], "{flagged}, {wait}");
+            assert_eq!(bench.after(wait).await, ["exit Ask 1@102 PostOnly"]);
+        }
+    }
+
+    /// What becomes of an order without the flag, on the side of a held exit.
+    #[derive(Debug, Clone, Copy)]
+    enum Other {
+        Rejected,
+        RejectedBeside,
+        KeptBack,
+        Taken,
+        Requoted,
+        FoundResting,
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_order_without_the_flag_does_not_replace_a_flagged_exit() {
+        for other in [
+            Other::Rejected,
+            Other::RejectedBeside,
+            Other::KeptBack,
+            Other::Taken,
+            Other::Requoted,
+            Other::FoundResting,
+        ] {
+            let mut bench = Bench::long();
+            let exit = bench.exit(101);
+            let order = unflagged(&bench, 102);
+            bench.venue.fail(Op::Quote, rejected());
+            if matches!(other, Other::RejectedBeside) {
+                // Ahead of the exit in one batch.
+                bench.venue.fail(Op::Quote, rejected());
+                bench.run(vec![order, exit]).await;
+            } else {
+                bench.run(vec![exit]).await;
+                match other {
+                    Other::Rejected => {
+                        bench.venue.fail(Op::Quote, rejected());
+                        bench.run(vec![order]).await;
+                    }
+                    Other::KeptBack => {
+                        bench.live.note_rate_limit(&limited());
+                        bench.run(vec![order]).await;
+                    }
+                    Other::Requoted => {
+                        let intent = bench.intent(Side::Ask, 102, TimeInForce::PostOnly, false);
+                        let id = QuoteId::new();
+                        bench.run(vec![Action::Requote { id, intent }]).await;
+                    }
+                    Other::FoundResting => {
+                        bench.venue.fail(Op::Quote, unanswered());
+                        bench.run(vec![order]).await;
+                        *bench.venue.status.lock().unwrap() = OrderState::Resting(QuoteId::new());
+                    }
+                    Other::Taken | Other::RejectedBeside => bench.run(vec![order]).await,
+                }
+            }
+            asks(&bench);
+            // The mock venue lists none of them, as if each were gone again.
+            let mut tried = Vec::new();
+            for _ in 0..8 {
+                tried.extend(asks_after(&mut bench, 1).await);
+            }
+            let held = [(true, Decimal::from(101), Decimal::ONE)];
+            assert_eq!(tried, held, "{other:?}");
         }
     }
 }

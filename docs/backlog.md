@@ -44,6 +44,9 @@ no Binance spot path. `bagboy` trades MEXC spot.
     orders per second.
   - A partly filled exit through each of `rsi-mr`, `liq-fade`, `hydra`,
     `mantis`, `spread-scalp` and `micro-mean-reversion`.
+  - An exit refused as post-only, and one emitted during a rate limit, from
+    `simple-gap`, `ladder-reentry` and `mantis`: with no other order resting on
+    that side, one reduce-only order follows, and no second one.
   - A reply to a placement cut off, over REST and over the WebSocket: the lookup
     by `origClientOrderId` finds the order and adopts it, and nothing is placed
     beside it. How soon `GET /fapi/v1/order` knows a new order, and whether it
@@ -61,10 +64,23 @@ no Binance spot path. `bagboy` trades MEXC spot.
   Hyperliquid adapter puts no expiry on its actions, so one may land after
   `LANDING_WINDOW`, the window taken from Binance's `recvWindow`. Unanswered
   orders are kept in memory only, and a stopping bot does not wait for them.
-  While one is open, an exit without the reduce-only flag (`simple-gap`,
-  `ladder-reentry`) is withheld like an entry and not sent again (F4). Giving up
-  on a lookup cancels all and sends one exit of the mirror again, so of a ladder
-  of exits one is kept, and the rest of the position has no exit (F2).
+  Giving up on a lookup cancels all and sends one exit of the mirror again, so
+  of a ladder of exits one is kept, and the rest of the position has no exit
+  (F2). Where no order on that side has the reduce-only flag in the mirror (a
+  strategy that does not set it, or an order the reconciliation imported, as
+  `OpenOrder` carries none), the first one is kept, which can be an entry.
+- **Held exits: what is not covered.** (2026-12-23.) One resting exit is held,
+  so of a ladder of exits lost together only the one nearest the market is sent
+  again, and the rest of the position has no exit. A held exit is given up when
+  anything rests on its side at the first try (`retry_maker_exit` clears the
+  slot), and is not tried again when that order goes: a take-profit for half the
+  position does not cover it. The owner may have the slot cleared only when the
+  listed sizes cover the position, and the difference tried otherwise. A
+  `Cancel` by id does not withdraw a held exit, and a new order without the flag
+  is still sent while one is held. One without the flag under the minimum
+  notional is dropped when it could otherwise go out; in a cooldown or a
+  withheld state `place` holds it before that check. Read in `held_exit.rs` and
+  `dispatch.rs`; not run on a venue.
 
 - **The 30 s sweep and restarts leave a position with no exit.**
   `max_open_orders_for` in `build.rs` gives 2 to every strategy it does not
@@ -75,14 +91,6 @@ no Binance spot path. `bagboy` trades MEXC spot.
   cancels resting exits (`run_once`, and the runner's start), and
   `micro-mean-reversion`, `rsi-mr` and `liq-fade` build none for an inherited
   position.
-- **A rejected or skipped exit is lost.** Live mode never calls
-  `Strategy::on_quote_rejected`. The runner sends a refused close or exit again,
-  but drops a resting exit emitted during a rate-limit cooldown while nothing is
-  owed. `simple-gap`, `ladder-reentry` and `micro-mean-reversion` post an exit
-  on a fill, and `rsi-mr`, `liq-fade` and `hydra` record it as sent when they
-  emit it, so a dropped one stays missing. `reject_cooldown_ms` of
-  `spread-scalp` does nothing live. Paper mode calls the hook, and the comments
-  say live does too. The adapter refuses an exit under `minQty`.
 - **The replace path ignores rate limits and can add exposure.** After
   `RateLimited`, `batch_requote` still sends later chunks, and it retries each
   order of a failed chunk singly whatever the error. `place_side_batches`,
@@ -153,6 +161,9 @@ no Binance spot path. `bagboy` trades MEXC spot.
   `mantis` and `hydra` stand still by their own logic, and so do `static-grid`
   and `spread-scalp` while TP/SL is breached. The runner drops the close and
   lets entries through, but these emit none.
+- **`reject_cooldown_ms` of `spread-scalp` does nothing live.** (2026-12-23.)
+  The cooldown is set in `on_quote_rejected`, which only paper and backtest runs
+  call. Tracked mainnet configs set the key.
 - **README.md shows `[[bots]]`.** (2026-12-23.) The code reads `[[bot]]`
   (`DashboardConfig`).
 - **`.env.example` is out of step with the code.** (2026-12-23.) It lacks

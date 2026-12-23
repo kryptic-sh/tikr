@@ -447,8 +447,8 @@ impl Strategy for MicroMeanReversion {
         // per-side cooldown so repeated crosses during a fast move retry at
         // most once per cooldown instead of storming the rate limit. Without a
         // cooldown configured there is nothing to throttle an immediate
-        // re-cross, so drop. FillSim emits the same -5022 string, so backtest
-        // and live share this behaviour.
+        // re-cross, so drop. FillSim emits the same -5022 string. Only paper
+        // and backtest runs call this hook.
         if reason.contains("-5022") || reason.contains("could not be executed as maker") {
             if self.config.entry_cooldown_ms == 0 || self.entry_throttled(ctx.now.0, intent.side) {
                 return Vec::new();

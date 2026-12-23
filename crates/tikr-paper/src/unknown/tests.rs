@@ -2,7 +2,7 @@ use super::*;
 use crate::dispatch::tests::{Bench, network};
 use crate::dispatch::{RETRY_FIRST, RETRY_MAX};
 use crate::runner::tests::{Call, Op};
-use tikr_core::TimeInForce;
+use tikr_core::{Decimal, Size, TimeInForce};
 use tikr_strategy::Action;
 use tikr_venue::QuoteId;
 
@@ -142,6 +142,51 @@ async fn giving_up_keeps_the_exit_its_cancel_all_removes() {
     assert!(bench.venue.resting.lock().unwrap().is_empty());
     bench.live.unknown.reread_done();
     assert_eq!(bench.after(1).await, [EXIT]);
+}
+
+/// An order without the flag on the exit's side, for half the position.
+fn half_entry(bench: &Bench) -> QuoteIntent {
+    QuoteIntent {
+        size: Size(Decimal::new(5, 1)),
+        ..bench.intent(Side::Ask, 102, TimeInForce::PostOnly, false)
+    }
+}
+
+/// Answer every lookup with an error until the runner gives up, and return what
+/// it then sends.
+async fn after_giving_up(bench: &mut Bench) -> Vec<String> {
+    for _ in 0..LOOKUP_TRIES {
+        bench.venue.fail(Op::Status, refusal());
+    }
+    for _ in 0..90 {
+        bench.after(1).await;
+    }
+    assert!(bench.venue.resting.lock().unwrap().is_empty());
+    bench.live.unknown.reread_done();
+    bench.after(1).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn giving_up_takes_the_flagged_exit_over_a_held_entry() {
+    let mut bench = Bench::long();
+    bench.rest_exit();
+    bench.update_mirror();
+    bench.venue.fail(Op::Quote, unanswered());
+    let entry = half_entry(&bench);
+    bench.run(vec![Action::Quote(entry)]).await;
+    assert_eq!(after_giving_up(&mut bench).await, [EXIT]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn giving_up_takes_the_flagged_exit_over_an_entry_ahead_of_it() {
+    let mut bench = Bench::long();
+    let entry = half_entry(&bench);
+    bench.rest(entry);
+    bench.rest_exit();
+    bench.update_mirror();
+    bench.venue.fail(Op::Quote, unanswered());
+    bench.run(vec![bench.entry()]).await;
+    assert_eq!(after_giving_up(&mut bench).await, [EXIT]);
 }
 
 /// Seconds without an answer: a blip, a short outage and a long one.

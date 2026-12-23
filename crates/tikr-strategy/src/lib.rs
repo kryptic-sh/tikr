@@ -202,6 +202,9 @@ pub trait Strategy: Send {
     /// risk limit, etc). Lets the strategy recover — typically by
     /// re-anchoring on current book mid and emitting fresh actions.
     ///
+    /// Only paper and backtest runs call it. Live, the runner holds a rejected
+    /// exit and tries it again itself.
+    ///
     /// Default: no-op. Strategies that want fallback behavior should
     /// override.
     fn on_quote_rejected(
