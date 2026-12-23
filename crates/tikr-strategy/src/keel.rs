@@ -590,6 +590,12 @@ impl Strategy for Keel {
         "keel"
     }
 
+    /// The next event reconciles, moved or not.
+    fn on_position_changed(&mut self, _ctx: &StrategyContext<'_>) -> Vec<Action> {
+        self.last_reconcile_mid = None;
+        Vec::new()
+    }
+
     fn on_event(&mut self, ctx: &StrategyContext<'_>, _event: &MarketEvent) -> Vec<Action> {
         let Some(mid) = compute_mid_strict(ctx.latest_book) else {
             return vec![Action::NoOp];
@@ -727,5 +733,67 @@ mod tests {
             )
             .expect("min_notional=0 always clears");
         assert_eq!(reduced.size.0, Decimal::from_str_exact("2.3").unwrap());
+    }
+
+    #[test]
+    fn after_a_sale_by_the_runner_the_next_book_is_reconciled() {
+        let mut k = keel_with("0.01", "0.001", 0);
+        let symbol = sym();
+        let level = |price: &str| tikr_core::Level {
+            price: Price(Decimal::from_str_exact(price).unwrap()),
+            size: Size(Decimal::ONE),
+        };
+        let book = tikr_core::Snapshot {
+            symbol: symbol.clone(),
+            bids: vec![level("99.99")],
+            asks: vec![level("100.01")],
+            ts: tikr_core::Timestamp(1),
+        };
+        let update = MarketEvent::BookUpdate {
+            snapshot: book.clone(),
+        };
+        let long = |size: i64| tikr_core::Position {
+            symbol: symbol.clone(),
+            size: tikr_core::SignedSize(Decimal::from(size)),
+            avg_entry: Price(Decimal::from(100)),
+            realized_pnl: tikr_core::Notional(Decimal::ZERO),
+        };
+        let (two, one) = (long(2), long(1));
+        fn ctx<'a>(
+            book: &'a tikr_core::Snapshot,
+            position: &'a tikr_core::Position,
+            open_quotes: &'a [(tikr_venue::QuoteId, QuoteIntent)],
+        ) -> StrategyContext<'a> {
+            StrategyContext {
+                symbol: &book.symbol,
+                now: tikr_core::Timestamp(1),
+                position,
+                recent_fills: &[],
+                latest_book: book,
+                open_quotes,
+                recent_liqs: &[],
+            }
+        }
+        let resting: Vec<_> = k
+            .on_event(&ctx(&book, &two, &[]), &update)
+            .into_iter()
+            .filter_map(|action| match action {
+                Action::Quote(q) => Some((tikr_venue::QuoteId::new(), q)),
+                _ => None,
+            })
+            .collect();
+        // The mid has not moved: nothing is looked at.
+        let idle = k.on_event(&ctx(&book, &one, &resting), &update);
+        assert!(matches!(idle.as_slice(), [Action::NoOp]), "{idle:?}");
+        assert!(
+            k.on_position_changed(&ctx(&book, &one, &resting))
+                .is_empty()
+        );
+        let actions = k.on_event(&ctx(&book, &one, &resting), &update);
+        assert!(
+            actions.iter().any(|action| matches!(action,
+                Action::Requote { intent, .. } if intent.size.0 == Decimal::ONE)),
+            "the reduce order is sized to what is left: {actions:?}"
+        );
     }
 }

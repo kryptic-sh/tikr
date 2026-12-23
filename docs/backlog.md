@@ -261,13 +261,33 @@ no Binance spot path. `bagboy` trades MEXC spot.
     cancel-all: two reduce-only orders above the position, as after a start.
     Whether Binance takes both is not verified; one refused as reduce-only is
     sent again with a growing wait.
-- **A take-profit's fill reads as the strategy's own exit.** (2026-12-24.) Plan
-  [02](plan/02-refactor.md), F15. The runner passes every full fill to
-  `Strategy::on_event`, its own orders' included.
+- **Fills of the runner's own orders: what is not covered.** (2026-12-24.) Read,
+  with unit tests; not run on a venue. The runner knows its orders by id
+  (`FillSim::is_manager`) and tells a strategy `on_position_changed` for their
+  fills.
+  - Still passed to `on_event` as the strategy's own: a market close that got no
+    answer; a fill that arrives before the lookup of its unanswered order; a
+    take-profit of an earlier run (the ids are kept in memory only); and an
+    order made by hand, which a listing also takes into the mirror as the
+    strategy's. `rsi-mr` clears its position on such a sale only once less than
+    a step is left.
+  - A fill the position alone shows (the reconciliation sets the position from
+    the venue) is told to no strategy, so `rsi-mr` keeps a position that is gone
+    until its stop or timeout.
+  - A market close that fills in parts has `rsi-mr` and `micro-mean-reversion`
+    replace their exit once for each.
+  - `liq-fade` and `hydra` leave their exit at the old size after a partial
+    sale.
+  - The exit placed again beside a partly filled take-profit puts two
+    reduce-only orders above the position. Whether Binance takes it is not
+    verified; refused, it is held and the take-profit gives way.
+  - A bagger maker order is now hidden from the strategy, which no longer
+    cancels it with its own. A held exit that finds it on its side has it
+    cancelled, and the bagger counts that trim as made.
 - **Bagger orders pile up.** Each bagger trigger places a new reduce-only limit
-  in maker mode without cancelling the last, drops its id, does not mark it as a
-  manager order, and commits its state on placement, not on fill. A live full
-  flatten leaves the grid resting.
+  in maker mode without cancelling the last, marks its id and drops it, and
+  commits its state on placement, not on fill. A live full flatten leaves the
+  grid resting.
 - **Bots leave orders resting on shutdown.** README.md says they cancel them.
   The runner passes `on_shutdown` actions only to the mirror, and neither the
   supervisor nor rampage cancels (a comment in rampage says so on purpose).

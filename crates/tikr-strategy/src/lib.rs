@@ -202,6 +202,16 @@ pub trait Strategy: Send {
         None
     }
 
+    /// A fill of one of the runner's own orders (take-profit, bagger) changed
+    /// the position: `ctx.position` is what is left of it. Such a fill is never
+    /// passed to [`Self::on_event`], as it fills none of the strategy's orders;
+    /// a strategy that keeps state or orders sized to the position brings them
+    /// up to date here. Partial fills are told too. Only the live runner calls
+    /// it: paper and backtest runs have no such orders.
+    ///
+    /// No default: every strategy has to say what this means to it.
+    fn on_position_changed(&mut self, ctx: &StrategyContext<'_>) -> Vec<Action>;
+
     /// Called once when the executor is shutting down.
     ///
     /// Default: NOTHING. Killing/turning off a bot must leave its resting orders
@@ -295,6 +305,24 @@ pub(crate) fn compute_mid_strict(snapshot: &Snapshot) -> Option<Price> {
     let best_bid = snapshot.bids.first()?.price;
     let best_ask = snapshot.asks.first()?.price;
     Some(Price((best_bid.0 + best_ask.0) / Decimal::from(2)))
+}
+
+/// Cancels for the strategy's resting exits: its reduce-only quotes, and any on
+/// the side that reduces the position. The runner's orders are not in
+/// `ctx.open_quotes`.
+pub(crate) fn cancel_exits(ctx: &StrategyContext<'_>) -> Vec<Action> {
+    let position = ctx.position.size.0;
+    ctx.open_quotes
+        .iter()
+        .filter(|(_, quote)| {
+            quote.reduce_only
+                || match quote.side {
+                    Side::Ask => position > Decimal::ZERO,
+                    Side::Bid => position < Decimal::ZERO,
+                }
+        })
+        .map(|(id, _)| Action::Cancel(*id))
+        .collect()
 }
 
 /// What an exit for the position in `ctx` is priced from: its entry price, or

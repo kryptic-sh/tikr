@@ -148,6 +148,10 @@ impl Strategy for AggressiveTestStrategy {
     fn name(&self) -> &str {
         "aggressive-test"
     }
+
+    fn on_position_changed(&mut self, _: &StrategyContext<'_>) -> Vec<Action> {
+        Vec::new()
+    }
     fn on_event(&mut self, ctx: &StrategyContext<'_>, event: &MarketEvent) -> Vec<Action> {
         match event {
             MarketEvent::BookUpdate { snapshot } => {

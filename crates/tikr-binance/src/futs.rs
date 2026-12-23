@@ -1400,6 +1400,16 @@ pub async fn get_1m_avg_candle_pct(
     Ok(sum / tikr_core::Decimal::from(n))
 }
 
+/// One row of [`get_open_orders`]: `(order_id, side, price, remaining_qty,
+/// client_order_id)`, the last empty if the venue gave none.
+pub type OpenOrderRow = (
+    u64,
+    tikr_core::Side,
+    tikr_core::Decimal,
+    tikr_core::Decimal,
+    String,
+);
+
 /// Fetch the current position size for `symbol` (USD-M Perp).
 ///
 /// Endpoint: `GET /fapi/v2/positionRisk?symbol=...`
@@ -1412,7 +1422,7 @@ pub async fn get_1m_avg_candle_pct(
 ///
 /// Endpoint: `GET /fapi/v1/openOrders?symbol=...`
 ///
-/// Returns `(order_id, side, price, remaining_qty)` tuples. The runner
+/// Returns one [`OpenOrderRow`] per order. The runner
 /// uses this for periodic reconciliation against `FillSim`'s in-memory
 /// `live_quotes` — Binance can silently cancel/expire post-only orders
 /// (e.g. across `listenKey` reconnects) and the WS pump only emits
@@ -1424,7 +1434,7 @@ pub async fn get_open_orders(
     api_key: &str,
     key_material: &BinanceKeyMaterial,
     symbol: &str,
-) -> Result<Vec<(u64, tikr_core::Side, tikr_core::Decimal, tikr_core::Decimal)>, VenueError> {
+) -> Result<Vec<OpenOrderRow>, VenueError> {
     let params = format!("symbol={symbol}");
     let signed = append_auth_dispatch(&params, key_material);
     let url = format!("{base_url}/fapi/v1/openOrders?{signed}");
@@ -1473,7 +1483,11 @@ pub async fn get_open_orders(
         } else {
             tikr_core::Side::Ask
         };
-        out.push((id, side, price, remaining));
+        let client_order_id = ord
+            .get("clientOrderId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        out.push((id, side, price, remaining, client_order_id.to_string()));
     }
     Ok(out)
 }

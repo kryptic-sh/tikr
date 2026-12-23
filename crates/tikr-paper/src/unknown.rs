@@ -347,13 +347,16 @@ impl LiveDispatch {
         market: &Market<'_>,
     ) {
         info!(state = ?state, side = ?order.intent.side, "live: unanswered order settled");
+        // One of the runner's own is marked as soon as its id is known: before
+        // a cancel, as a listing may still have it afterwards and it must not
+        // pass for an exit, and before its fills are replayed.
+        if order.origin != Origin::Strategy
+            && let OrderState::Resting(id) | OrderState::Filled(id) | OrderState::Closed(id) = state
+        {
+            fill_sim.mark_manager(id);
+        }
         let state = match state {
             OrderState::Resting(id) if order.unwanted => {
-                // Marked before it is cancelled: a listing may still have it
-                // afterwards, and it must not pass for an exit.
-                if order.origin == Origin::TakeProfit {
-                    fill_sim.mark_manager(id);
-                }
                 self.owe_cancel(id);
                 OrderState::Closed(id)
             }
@@ -367,7 +370,6 @@ impl LiveDispatch {
                     fill_sim.forget_filled(id);
                 }
                 match order.origin {
-                    Origin::TakeProfit => fill_sim.mark_manager(id),
                     // The held exit rests after all.
                     Origin::Strategy
                         if reducing_side(market.position) == Some(order.intent.side)
@@ -381,7 +383,7 @@ impl LiveDispatch {
                             self.exits.maker.clear();
                         }
                     }
-                    Origin::Strategy | Origin::Bagger => {}
+                    Origin::Strategy | Origin::TakeProfit | Origin::Bagger => {}
                 }
             }
             OrderState::Filled(_) | OrderState::Closed(_) => self.unknown.ask_reread(),

@@ -19,7 +19,10 @@
 use tikr_core::{Decimal, MarketEvent, Price, QuoteKind, Side, Size, Symbol, TimeInForce};
 use tikr_venue::QuoteIntent;
 
-use crate::{Action, Strategy, StrategyContext, compute_mid_strict, exit_past, exit_past_entry};
+use crate::{
+    Action, Strategy, StrategyContext, cancel_exits, compute_mid_strict, exit_anchor, exit_past,
+    exit_past_entry,
+};
 
 /// Configuration for [`MicroMeanReversion`].
 #[derive(Debug, Clone)]
@@ -283,6 +286,17 @@ impl Strategy for MicroMeanReversion {
 
     fn name(&self) -> &str {
         "micro-mean-reversion"
+    }
+
+    fn on_position_changed(&mut self, ctx: &StrategyContext<'_>) -> Vec<Action> {
+        let mut actions = cancel_exits(ctx);
+        let size = ctx.position.size.0;
+        if !size.is_zero()
+            && let Some(anchor) = exit_anchor(ctx)
+        {
+            actions.push(self.exit_quote(ctx.symbol, anchor, size));
+        }
+        actions
     }
 
     fn on_event(&mut self, ctx: &StrategyContext<'_>, event: &MarketEvent) -> Vec<Action> {
@@ -713,5 +727,40 @@ mod tests {
         assert_eq!(exit.side, Side::Ask);
         assert_eq!(exit.size.0, Decimal::ONE);
         assert!(exit.reduce_only);
+    }
+
+    #[test]
+    fn what_the_runner_leaves_gets_an_exit_of_its_size() {
+        let symbol = sym();
+        let snapshot = book(&symbol);
+        let resting = QuoteId::new();
+        let open = [(
+            resting,
+            QuoteIntent {
+                symbol: symbol.clone(),
+                side: Side::Ask,
+                price: Price(Decimal::from(100_060)),
+                size: Size(Decimal::from(2)),
+                tif: TimeInForce::PostOnly,
+                kind: QuoteKind::Point,
+                reduce_only: true,
+            },
+        )];
+        let position = long_position(&symbol, Decimal::from(100_000), Decimal::ONE);
+        let actions = strategy().on_position_changed(&ctx(&symbol, &snapshot, &position, &open));
+        let [Action::Cancel(cancelled), Action::Quote(exit)] = actions.as_slice() else {
+            panic!("expected the exit replaced, got {actions:?}");
+        };
+        assert_eq!(*cancelled, resting);
+        assert_eq!((exit.side, exit.size.0), (Side::Ask, Decimal::ONE));
+        assert!(exit.reduce_only);
+
+        // Nothing left: no exit goes back out.
+        let flat = pos(&symbol);
+        let actions = strategy().on_position_changed(&ctx(&symbol, &snapshot, &flat, &open));
+        assert!(
+            matches!(actions.as_slice(), [Action::Cancel(id)] if *id == resting),
+            "{actions:?}"
+        );
     }
 }

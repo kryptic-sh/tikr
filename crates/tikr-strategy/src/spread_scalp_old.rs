@@ -314,6 +314,10 @@ impl Strategy for SpreadScalpOld {
         "spread-scalp-old"
     }
 
+    fn on_position_changed(&mut self, _ctx: &StrategyContext<'_>) -> Vec<Action> {
+        Vec::new()
+    }
+
     fn on_event(&mut self, ctx: &StrategyContext<'_>, event: &MarketEvent) -> Vec<Action> {
         let (snapshot, ts) = match event {
             MarketEvent::BookUpdate { snapshot } => (snapshot, snapshot.ts),

@@ -1,5 +1,6 @@
 //! A live runner with a long of two, and a take-profit for half of it, while
-//! the order is cancelled, filled or lost.
+//! the order is cancelled, filled or lost. Also what the strategy is told of a
+//! fill of that order, or of a bagger's.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -7,7 +8,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tikr_core::{
     Asset, Decimal, Fill, MarketEvent, Notional, Price, Side, Size, TimeInForce, Timestamp,
 };
-use tikr_strategy::{Action, Strategy, StrategyContext};
+use tikr_strategy::{
+    Action, LadderReentry, LadderReentryConfig, LayeredGrid, LayeredGridConfig, RsiMr, RsiMrConfig,
+    SimpleGap, SimpleGapConfig, StaticGrid, StaticGridConfig, Strategy, StrategyContext,
+};
 use tikr_venue::{OpenOrder, OrderState, QuoteId, QuoteIntent, VenueError};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until};
@@ -34,6 +38,10 @@ impl Strategy for Canceller {
         "canceller"
     }
 
+    fn on_position_changed(&mut self, _: &StrategyContext<'_>) -> Vec<Action> {
+        Vec::new()
+    }
+
     fn on_event(&mut self, _: &StrategyContext<'_>, event: &MarketEvent) -> Vec<Action> {
         match event {
             MarketEvent::BookUpdate { snapshot } if self.0.contains(&snapshot.ts.0) => {
@@ -56,6 +64,10 @@ impl Strategy for Stopper {
 
     fn name(&self) -> &str {
         "stopper"
+    }
+
+    fn on_position_changed(&mut self, _: &StrategyContext<'_>) -> Vec<Action> {
+        Vec::new()
     }
 
     fn on_event(&mut self, ctx: &StrategyContext<'_>, event: &MarketEvent) -> Vec<Action> {
@@ -91,6 +103,8 @@ struct Desk {
     resting: Arc<Mutex<Vec<OpenOrder>>>,
     trades: Arc<Mutex<Vec<Fill>>>,
     limits: Arc<Mutex<Vec<(QuoteId, Decimal)>>>,
+    closes: Arc<Mutex<Vec<QuoteId>>>,
+    log: Arc<Mutex<Vec<Call>>>,
     fills: mpsc::UnboundedSender<Fill>,
 }
 
@@ -102,6 +116,11 @@ impl Desk {
     /// The id of the take-profit sent `nth`, from 0.
     fn take_profit(&self, nth: usize) -> QuoteId {
         self.limits.lock().unwrap()[nth].0
+    }
+
+    /// The id of the first market close.
+    fn market_close(&self) -> QuoteId {
+        self.closes.lock().unwrap()[0]
     }
 
     /// The venue's position is now `size`.
@@ -145,6 +164,8 @@ async fn run(
         resting: venue.resting.clone(),
         trades: venue.trades.clone(),
         limits: limits.clone(),
+        closes: venue.closes.clone(),
+        log: log.clone(),
         fills: fills.clone(),
     };
     let (_wallet, wallet_rx) = watch::channel(Decimal::from(10));
@@ -499,6 +520,10 @@ impl Strategy for Exiter {
         "exiter"
     }
 
+    fn on_position_changed(&mut self, _: &StrategyContext<'_>) -> Vec<Action> {
+        Vec::new()
+    }
+
     fn on_event(&mut self, ctx: &StrategyContext<'_>, event: &MarketEvent) -> Vec<Action> {
         let MarketEvent::BookUpdate { snapshot } = event else {
             return Vec::new();
@@ -610,11 +635,11 @@ async fn a_held_exit_is_not_given_up_for_the_take_profit() {
     bench.venue.fail(Op::Quote, network());
     bench.run(vec![bench.exit(101)]).await;
     bench.sent();
+    let mut sent = Vec::new();
     for _ in 0..3 {
-        assert!(bench.after(1).await.is_empty());
+        sent.extend(bench.after(1).await);
     }
-    bench.venue.resting.lock().unwrap().clear();
-    assert_eq!(bench.after(1).await, ["exit Ask 1@101 PostOnly"]);
+    assert_eq!(sent, ["cancel", "exit Ask 1@101 PostOnly"]);
 }
 
 /// The listed order may be the take-profit that got no answer.
@@ -632,15 +657,13 @@ async fn a_held_exit_is_not_given_up_for_an_unanswered_take_profit() {
         .track_if_unknown(&unanswered(), &intent, Origin::TakeProfit);
     bench.venue.fail(Op::Quote, network());
     bench.run(vec![bench.exit(101)]).await;
-    for _ in 0..3 {
-        bench.after(1).await;
-    }
-    bench.venue.resting.lock().unwrap().clear();
+    bench.sent();
     let mut sent = Vec::new();
     for _ in 0..3 {
         sent.extend(bench.after(1).await);
     }
-    assert_eq!(sent, ["exit Ask 1@101 PostOnly"]);
+    sent.retain(|call| call != "lookup");
+    assert_eq!(sent, ["cancel", "exit Ask 1@101 PostOnly"]);
 }
 
 /// The venue goes on refusing it while other orders take the room.
@@ -760,4 +783,421 @@ async fn a_take_profit_resting_over_from_an_old_bag_is_replaced() {
         "{:?}",
         ran.log
     );
+}
+
+/// What a strategy was told: the fills, and each position it was given in
+/// place of one.
+#[derive(Clone, Default)]
+struct Told {
+    fills: Arc<Mutex<Vec<QuoteId>>>,
+    positions: Arc<Mutex<Vec<Decimal>>>,
+}
+
+impl Told {
+    fn fills(&self) -> Vec<QuoteId> {
+        self.fills.lock().unwrap().clone()
+    }
+
+    fn positions(&self) -> Vec<Decimal> {
+        self.positions.lock().unwrap().clone()
+    }
+}
+
+/// Notes what it is told, and bids once with an IOC if `buys`.
+struct Spy {
+    told: Told,
+    buys: bool,
+}
+
+impl Strategy for Spy {
+    type Config = Told;
+
+    fn new(told: Told) -> Self {
+        Self { told, buys: false }
+    }
+
+    fn name(&self) -> &str {
+        "spy"
+    }
+
+    fn on_position_changed(&mut self, ctx: &StrategyContext<'_>) -> Vec<Action> {
+        self.told
+            .positions
+            .lock()
+            .unwrap()
+            .push(ctx.position.size.0);
+        Vec::new()
+    }
+
+    fn on_event(&mut self, ctx: &StrategyContext<'_>, event: &MarketEvent) -> Vec<Action> {
+        if let MarketEvent::Fill(fill) = event {
+            self.told.fills.lock().unwrap().push(fill.quote_id);
+        }
+        if !matches!(event, MarketEvent::BookUpdate { .. }) || !std::mem::take(&mut self.buys) {
+            return Vec::new();
+        }
+        vec![Action::Quote(QuoteIntent {
+            symbol: ctx.symbol.clone(),
+            side: Side::Bid,
+            price: Price(Decimal::from(101)),
+            size: Size(one()),
+            tif: TimeInForce::IOC,
+            kind: tikr_core::QuoteKind::Point,
+            reduce_only: false,
+        })]
+    }
+}
+
+/// The last fill is of an order the bot does not know, as one made by hand is.
+#[tokio::test(start_paused = true)]
+async fn a_take_profit_fill_is_told_as_the_position_it_leaves() {
+    let told = Told::default();
+    let hand = QuoteId::new();
+    run(
+        holding(15),
+        Spy::new(told.clone()),
+        |_| {},
+        6,
+        async |desk| {
+            desk.at(1_200).await;
+            desk.holds(tenths(5));
+            let take_profit = desk.take_profit(0);
+            let part = sold(take_profit, tenths(4), false);
+            let mut rest = sold(take_profit, tenths(6), true);
+            rest.trade_id = Some(8);
+            let mut other = sold(hand, tenths(5), true);
+            other.trade_id = Some(9);
+            for fill in [part, rest, other] {
+                desk.fills.send(fill).unwrap();
+            }
+        },
+    )
+    .await;
+    assert_eq!(told.positions(), [tenths(16), one()]);
+    assert_eq!(told.fills(), [hand]);
+}
+
+/// The stream never delivers it, the reconciliation at 30 s does.
+#[tokio::test(start_paused = true)]
+async fn a_replayed_take_profit_fill_is_told_at_the_next_status_tick() {
+    let told = Told::default();
+    run(
+        holding(3),
+        Spy::new(told.clone()),
+        |_| {},
+        33,
+        async |desk| {
+            desk.at(5_000).await;
+            desk.holds(one());
+            desk.resting.lock().unwrap().clear();
+            let fill = sold(desk.take_profit(0), one(), true);
+            desk.trades.lock().unwrap().push(fill);
+        },
+    )
+    .await;
+    assert_eq!(told.positions(), [one()]);
+    assert!(told.fills().is_empty());
+}
+
+/// A venue on which the bagger's periodic flatten sells one of the two on the
+/// second book update, and no take-profit is set.
+fn flattening() -> (MockVenue, impl FnOnce(&mut RunnerConfig)) {
+    let mut venue = quiet_venue(vec![book_event(10_000_000_000), book_event(12_000_000_000)]);
+    venue.gap = Duration::from_millis(1_400);
+    *venue.position.lock().unwrap() = Decimal::from(2);
+    (venue, |config: &mut RunnerConfig| {
+        config.take_profit_pct = Decimal::ZERO;
+        config.bagger.periodic_flatten_secs = 1;
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bagger_market_close_fill_is_told_as_the_position_it_leaves() {
+    let told = Told::default();
+    let (venue, tune) = flattening();
+    run(venue, Spy::new(told.clone()), tune, 5, async |desk| {
+        desk.at(3_500).await;
+        desk.holds(one());
+        let fill = sold(desk.market_close(), one(), true);
+        desk.fills.send(fill).unwrap();
+    })
+    .await;
+    assert_eq!(told.positions(), [one()]);
+    assert!(told.fills().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bagger_maker_order_fill_is_told_as_the_position_it_leaves() {
+    let told = Told::default();
+    let (venue, tune) = flattening();
+    let maker = |config: &mut RunnerConfig| {
+        tune(config);
+        config.bagger.exit_taker = false;
+    };
+    run(venue, Spy::new(told.clone()), maker, 5, async |desk| {
+        desk.at(3_500).await;
+        desk.holds(one());
+        // The only reduce-only limit here is the bagger's.
+        let fill = sold(desk.take_profit(0), one(), true);
+        desk.fills.send(fill).unwrap();
+    })
+    .await;
+    assert_eq!(told.positions(), [one()]);
+    assert!(told.fills().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bagger_order_found_by_its_lookup_is_told_as_the_runners() {
+    let told = Told::default();
+    let (venue, tune) = flattening();
+    let id = QuoteId::new();
+    venue.fail(Op::ReduceOnlyLimit, unanswered());
+    *venue.status.lock().unwrap() = OrderState::Resting(id);
+    let maker = |config: &mut RunnerConfig| {
+        tune(config);
+        config.bagger.exit_taker = false;
+    };
+    run(venue, Spy::new(told.clone()), maker, 9, async |desk| {
+        desk.at(8_000).await;
+        desk.holds(one());
+        desk.fills.send(sold(id, one(), true)).unwrap();
+    })
+    .await;
+    assert_eq!(told.positions(), [one()]);
+    assert!(told.fills().is_empty());
+}
+
+/// A paper run has no order of the runner's: its bagger's fill is applied and
+/// told to no one, the strategy's own fill is told as before.
+#[tokio::test(start_paused = true)]
+async fn a_paper_run_is_never_told_of_a_change_in_position() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let told = Told::default();
+    let (_wallet, wallet_rx) = watch::channel(Decimal::from(10));
+    let (stop, shutdown) = watch::channel(false);
+    let mut config = test_config(temp.path().into());
+    config.seed_position = Some(long_two(50));
+    config.wallet_rx = Some(wallet_rx);
+    config.take_profit_pct = Decimal::ONE;
+    config.bagger.periodic_flatten_secs = 1;
+    // The bid fills at the second, the flatten is due at the third, and the
+    // venue stays open past the status ticks.
+    let mut venue = quiet_venue(
+        [10_000_000_000, 10_500_000_000, 12_000_000_000]
+            .map(book_event)
+            .into(),
+    );
+    venue.gap = Duration::from_millis(400);
+    let log = venue.log.clone();
+    let strategy = Spy {
+        buys: true,
+        ..Spy::new(told.clone())
+    };
+    let runner = run_with_resume(
+        venue,
+        strategy,
+        fill_sim(),
+        make_symbol(),
+        shutdown,
+        config,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    let end = async {
+        sleep_until(Instant::now() + Duration::from_secs(5)).await;
+        stop.send(true).unwrap();
+    };
+    let (report, ()) = tokio::join!(runner, end);
+    assert_eq!(report.fills_emitted, 2);
+    assert_eq!(told.fills().len(), 1);
+    assert!(told.positions().is_empty());
+    let log = log.lock().unwrap();
+    assert!(
+        !log.iter()
+            .any(|call| matches!(call, Call::ReduceOnlyLimit | Call::MarketClose(..))),
+        "{log:?}"
+    );
+}
+
+/// A venue with a bar a book update, and a `rsi-mr` that takes the long of two
+/// in as its own at the start and runs out of time on the ninth, at 3.6 s.
+fn soon_out_of_time() -> (MockVenue, RsiMr) {
+    let mut venue = quiet_venue((1..=12).map(|n| book_event(n * 1_000_000_000)).collect());
+    venue.gap = Duration::from_millis(400);
+    *venue.position.lock().unwrap() = Decimal::from(2);
+    let strategy = RsiMr::new(RsiMrConfig {
+        notional_per_order: Decimal::from(50),
+        tick_size: Decimal::new(1, 2),
+        step_size: Decimal::new(1, 3),
+        min_notional: Decimal::from(5),
+        bar_interval_secs: 1,
+        max_bars: 64,
+        rsi_period: 14,
+        rsi_buy_threshold: 25,
+        rsi_exit_threshold: 50,
+        ker_period: 20,
+        ker_max_trending: Decimal::new(4, 1),
+        vol_zscore_period: 20,
+        vol_zscore_min: Decimal::new(15, 1),
+        atr_period: 14,
+        atr_sl_mult: Decimal::from(2),
+        atr_tp_mult: Decimal::from(3),
+        max_hold_bars: 8,
+    });
+    (venue, strategy)
+}
+
+/// Whether `log` has a reduce-only exit of one with `tif`.
+fn exit_of_one(log: &[Call], tif: TimeInForce) -> bool {
+    log.iter().any(
+        |call| matches!(call, Call::Quote(q) if q.reduce_only && q.tif == tif && q.size.0 == one()),
+    )
+}
+
+/// The take-profit sells half of the long.
+#[tokio::test(start_paused = true)]
+async fn a_filled_take_profit_leaves_rsi_mr_its_timeout() {
+    let (venue, strategy) = soon_out_of_time();
+    let ran = run(
+        venue,
+        strategy,
+        |_| {},
+        6,
+        async |desk| {
+            desk.at(2_200).await;
+            desk.holds(one());
+            desk.log.lock().unwrap().clear();
+            let fill = sold(desk.take_profit(0), one(), true);
+            desk.fills.send(fill).unwrap();
+        },
+    )
+    .await;
+    assert!(
+        exit_of_one(&ran.log, TimeInForce::PostOnly),
+        "{:?}",
+        ran.log
+    );
+    assert!(exit_of_one(&ran.log, TimeInForce::IOC), "{:?}", ran.log);
+}
+
+/// A sale that is not known for the runner's, as one made by hand is not.
+#[tokio::test(start_paused = true)]
+async fn a_sale_by_hand_leaves_rsi_mr_the_rest_of_its_long() {
+    let (venue, strategy) = soon_out_of_time();
+    let ran = run(
+        venue,
+        strategy,
+        |config: &mut RunnerConfig| config.take_profit_pct = Decimal::ZERO,
+        6,
+        async |desk| {
+            desk.at(2_200).await;
+            desk.holds(one());
+            desk.log.lock().unwrap().clear();
+            desk.fills.send(sold(QuoteId::new(), one(), true)).unwrap();
+        },
+    )
+    .await;
+    assert!(
+        exit_of_one(&ran.log, TimeInForce::PostOnly),
+        "{:?}",
+        ran.log
+    );
+    assert!(exit_of_one(&ran.log, TimeInForce::IOC), "{:?}", ran.log);
+}
+
+/// What `strategy` sends once the take-profit has filled whole, the book having
+/// stood still since it placed its orders.
+async fn sent_after_a_take_profit_fill(strategy: impl Strategy) -> Vec<Call> {
+    run(
+        holding(2),
+        strategy,
+        |_| {},
+        4,
+        async |desk| {
+            desk.at(2_200).await;
+            desk.holds(one());
+            desk.log.lock().unwrap().clear();
+            let fill = sold(desk.take_profit(0), one(), true);
+            desk.fills.send(fill).unwrap();
+        },
+    )
+    .await
+    .log
+}
+
+/// Whether `log` rebuilds a grid, or adds an order to one.
+fn adds_orders(log: &[Call]) -> bool {
+    log.iter().any(|call| match call {
+        Call::CancelAll => true,
+        Call::Quote(q) => !q.reduce_only,
+        _ => false,
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_take_profit_fill_has_ladder_reentry_place_nothing() {
+    let strategy = LadderReentry::new(LadderReentryConfig {
+        notional_per_order: Decimal::from(100),
+        levels_per_side: 2,
+        inner_bps: 5,
+        step_bps: 1,
+        reentry_bps: 5,
+        continuation_bps: 11,
+    });
+    let log = sent_after_a_take_profit_fill(strategy).await;
+    assert!(!adds_orders(&log), "{log:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_take_profit_fill_has_layered_grid_place_nothing() {
+    let strategy = LayeredGrid::new(LayeredGridConfig {
+        notional_per_order: Decimal::from(25),
+        levels_per_side: 1,
+        inner_bps: 20,
+        max_position_usdt: Decimal::ZERO,
+        take_profit_bps: 0,
+        stop_loss_bps: 0,
+    });
+    let log = sent_after_a_take_profit_fill(strategy).await;
+    assert!(!adds_orders(&log), "{log:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_take_profit_fill_has_simple_gap_place_nothing() {
+    let strategy = SimpleGap::new(SimpleGapConfig {
+        notional_per_order: Decimal::from(100),
+        gap_bps: 4,
+    });
+    let log = sent_after_a_take_profit_fill(strategy).await;
+    assert!(!adds_orders(&log), "{log:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_take_profit_fill_has_static_grid_keep_its_grid() {
+    let strategy = StaticGrid::new(StaticGridConfig {
+        notional_per_order: Decimal::from(100),
+        // One level a side: down to its last orders, any fill of its own would
+        // rebuild it.
+        levels_per_side: 1,
+        inner_bps: 3,
+        step_bps: 2,
+        step_size: Decimal::new(1, 3),
+        min_notional: Decimal::ZERO,
+        target_fills_per_min: Decimal::ZERO,
+        fillrate_window_secs: 0,
+        scale_min: Decimal::ONE,
+        scale_max: Decimal::ONE,
+        auto_skew: false,
+        regime_window_secs: 0,
+        regime_trend_threshold_bps: 0,
+        regime_efficiency_threshold: Decimal::ZERO,
+        max_position_usdt: Decimal::ZERO,
+        take_profit_bps: 0,
+        stop_loss_bps: 0,
+    });
+    let log = sent_after_a_take_profit_fill(strategy).await;
+    assert!(!adds_orders(&log), "{log:?}");
 }

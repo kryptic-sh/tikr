@@ -76,7 +76,7 @@ use exchange_info::{
 };
 use futures::stream::BoxStream;
 use reqwest::Client as HttpClient;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use tikr_core::{
@@ -249,6 +249,12 @@ pub async fn symbol_filters(
 // BinanceClient
 // ---------------------------------------------------------------------------
 
+/// How many orders a listing lacked can still be cancelled by name.
+const UNLISTED_KEPT: usize = 1024;
+
+/// `(symbol, clientOrderId)`: what a cancel names an order by.
+type Names = (String, String);
+
 /// Binance Spot + USD-M Perps [`Venue`] adapter.
 ///
 /// Constructed via [`BinanceClient::with_credentials`]. One instance per
@@ -288,7 +294,13 @@ pub struct BinanceClient {
     ///
     /// Entries are removed on successful cancel. A spot order placed in the
     /// stead of another is in the map under that one's id too (`place_for`).
+    /// A listing of open orders adds what it shows, and moves what it lacks to
+    /// `unlisted`.
     quote_symbols: Arc<Mutex<HashMap<QuoteId, (String, String)>>>,
+    /// The latest [`UNLISTED_KEPT`] entries of `quote_symbols` that a listing
+    /// lacked. Most of those orders filled, but one may only be listed late,
+    /// and a cancel of it must still be sent.
+    unlisted: Arc<Mutex<VecDeque<(QuoteId, Names)>>>,
     /// Persistent WebSocket order client (futures + Ed25519 only). When present,
     /// ALL `quote`/`requote`/`cancel` route over the WS-API
     /// (`order.place`/`modify`/`cancel`) — and the batch methods fan out to
@@ -449,6 +461,7 @@ impl BinanceClient {
             exchange_info_cache,
             commission_maker_bps,
             quote_symbols: Arc::new(Mutex::new(HashMap::new())),
+            unlisted: Arc::default(),
             ws_order,
         };
 
@@ -582,6 +595,28 @@ impl BinanceClient {
         }
         let val = u128::from_str_radix(coid, 16).ok()?;
         Some(QuoteId::from_uuid(Uuid::from_u128(val)))
+    }
+
+    /// The symbol and `clientOrderId` that a cancel of `id` names. `None` for
+    /// an order that was cancelled, or that neither a placement, a lookup nor a
+    /// listing has named.
+    fn names_of(&self, id: QuoteId) -> Option<Names> {
+        let tracked = self.quote_symbols.lock().ok()?.get(&id).cloned();
+        tracked.or_else(|| {
+            let unlisted = self.unlisted.lock().ok()?;
+            let (_, names) = unlisted.iter().find(|(kept, _)| *kept == id)?;
+            Some(names.clone())
+        })
+    }
+
+    /// `id` is off the book: nothing is kept to cancel it by.
+    fn forget(&self, id: QuoteId) {
+        if let Ok(mut map) = self.quote_symbols.lock() {
+            map.remove(&id);
+        }
+        if let Ok(mut unlisted) = self.unlisted.lock() {
+            unlisted.retain(|(kept, _)| *kept != id);
+        }
     }
 
     /// Format a Decimal for the wire (normalized, no scientific notation).
@@ -959,7 +994,12 @@ impl Venue for BinanceClient {
         Ok(venue_qid)
     }
 
-    async fn market_close(&self, symbol: &Symbol, side: Side, qty: Size) -> Result<(), VenueError> {
+    async fn market_close(
+        &self,
+        symbol: &Symbol,
+        side: Side,
+        qty: Size,
+    ) -> Result<QuoteId, VenueError> {
         self.check_mainnet_gate()?;
         let sym_str = binance_symbol(symbol);
         let size = round_size(&self.exchange_info_cache, &sym_str, qty)?;
@@ -975,13 +1015,12 @@ impl Venue for BinanceClient {
                 side,
                 &size_str,
             )
-            .await?;
+            .await
         } else {
-            return Err(VenueError::Rejected {
+            Err(VenueError::Rejected {
                 reason: "market_close not supported for spot".to_string(),
-            });
+            })
         }
-        Ok(())
     }
 
     /// Requote an existing order.
@@ -1132,18 +1171,14 @@ impl Venue for BinanceClient {
     /// Cancel a single quote by id. Idempotent — an unknown id is treated
     /// as already cancelled (returns `Ok`).
     ///
-    /// The symbol-lookup map is populated by `quote()`. A miss happens
-    /// when the order was already cancelled (the entry is removed on
-    /// successful cancel) or when a strategy emits a recovery `Cancel`
-    /// that raced with an earlier successful one. Both cases are safe
-    /// to no-op.
+    /// An id is unknown once its order has been cancelled (both names are
+    /// dropped then), as when a strategy emits a recovery `Cancel` that raced
+    /// with an earlier successful one: that is safe to no-op. An order that
+    /// filled and left a listing is still known, and the venue answers that it
+    /// is gone.
     async fn cancel(&self, id: QuoteId) -> Result<(), VenueError> {
         self.check_mainnet_gate()?;
-        let entry = match self.quote_symbols.lock() {
-            Ok(map) => map.get(&id).cloned(),
-            Err(_) => None,
-        };
-        let Some((sym_str, coid)) = entry else {
+        let Some((sym_str, coid)) = self.names_of(id) else {
             tracing::debug!(
                 ?id,
                 "BinanceClient::cancel: unknown QuoteId — treating as already cancelled"
@@ -1175,10 +1210,8 @@ impl Venue for BinanceClient {
             )
             .await
         };
-        if result.is_ok()
-            && let Ok(mut map) = self.quote_symbols.lock()
-        {
-            map.remove(&id);
+        if result.is_ok() {
+            self.forget(id);
         }
         result
     }
@@ -1291,13 +1324,10 @@ impl Venue for BinanceClient {
             (0..ids.len()).map(|_| None).collect();
         // Resolve each id → (symbol, coid). A miss = already gone → Ok.
         let mut resolved: Vec<(usize, String, String)> = Vec::new();
-        {
-            let map = self.quote_symbols.lock().ok();
-            for (idx, id) in ids.iter().enumerate() {
-                match map.as_ref().and_then(|m| m.get(id)) {
-                    Some((sym, coid)) => resolved.push((idx, sym.clone(), coid.clone())),
-                    None => results[idx] = Some(Ok(())),
-                }
+        for (idx, id) in ids.iter().enumerate() {
+            match self.names_of(*id) {
+                Some((sym, coid)) => resolved.push((idx, sym, coid)),
+                None => results[idx] = Some(Ok(())),
             }
         }
         let mut by_symbol: HashMap<String, Vec<usize>> = HashMap::new();
@@ -1333,10 +1363,8 @@ impl Venue for BinanceClient {
                                 .unwrap_or_else(|| Err(outcome::unknown("no answer for this leg")));
                             limit.note(&res);
                             let (orig_idx, id) = (resolved[ri].0, ids[resolved[ri].0]);
-                            if res.is_ok()
-                                && let Ok(mut map) = self.quote_symbols.lock()
-                            {
-                                map.remove(&id);
+                            if res.is_ok() {
+                                self.forget(id);
                             }
                             results[orig_idx] = Some(res);
                         }
@@ -1623,15 +1651,33 @@ impl Venue for BinanceClient {
         // Prune `quote_symbols`: most orders end by FILLING (never cancelled),
         // so without this the map grows one entry per placed order forever.
         // An entry for this symbol that was tracked before the fetch but is
-        // no longer open on the venue is dead — drop it.
+        // not listed is most likely dead — it moves to `unlisted`.
         let live: std::collections::HashSet<QuoteId> = rows
             .iter()
             .map(|&(id, ..)| QuoteId::from_uuid(uuid::Uuid::from_u128(id as u128)))
             .collect();
-        if let Ok(mut map) = self.quote_symbols.lock() {
-            map.retain(|qid, (sym, _)| {
-                *sym != sym_str || live.contains(qid) || !before.contains(qid)
+        if let Ok(mut map) = self.quote_symbols.lock()
+            && let Ok(mut unlisted) = self.unlisted.lock()
+        {
+            map.retain(|qid, names| {
+                let kept = names.0 != sym_str || live.contains(qid) || !before.contains(qid);
+                if !kept {
+                    unlisted.push_back((*qid, names.clone()));
+                }
+                kept
             });
+            while unlisted.len() > UNLISTED_KEPT {
+                unlisted.pop_front();
+            }
+            // Whatever is listed can be cancelled: also what an earlier listing
+            // lacked, and an order this client did not place.
+            for (order_id, .., client_order_id) in &rows {
+                if !client_order_id.is_empty() {
+                    let id = QuoteId::from_uuid(Uuid::from_u128(u128::from(*order_id)));
+                    map.entry(id)
+                        .or_insert_with(|| (sym_str.clone(), client_order_id.clone()));
+                }
+            }
         }
         // Map each Binance row to a venue-agnostic OpenOrder. The QuoteId
         // is derived the same way as in the user_stream parser
@@ -1640,7 +1686,7 @@ impl Venue for BinanceClient {
         // tracks from `enqueue_place_with_id`.
         let out = rows
             .into_iter()
-            .map(|(id, side, price, qty)| tikr_venue::OpenOrder {
+            .map(|(id, side, price, qty, _)| tikr_venue::OpenOrder {
                 id: tikr_venue::QuoteId::from_uuid(uuid::Uuid::from_u128(id as u128)),
                 symbol: symbol.clone(),
                 side,

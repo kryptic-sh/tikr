@@ -22,7 +22,7 @@
 
 use tikr_core::{Decimal, MarketEvent, Price, Side, Size};
 
-use crate::{Action, Strategy, StrategyContext, make_post_only_intent};
+use crate::{Action, Strategy, StrategyContext, compute_mid_strict, make_post_only_intent};
 
 /// Configuration for [`Mantis`].
 #[derive(Debug, Clone)]
@@ -151,6 +151,14 @@ impl Strategy for Mantis {
 
     fn name(&self) -> &str {
         "mantis"
+    }
+
+    /// A position closed for the strategy cools it down as its own close does.
+    fn on_position_changed(&mut self, ctx: &StrategyContext<'_>) -> Vec<Action> {
+        if ctx.position.size.0.is_zero() {
+            self.cooldown_anchor = compute_mid_strict(ctx.latest_book);
+        }
+        Vec::new()
     }
 
     fn on_event(&mut self, ctx: &StrategyContext<'_>, _event: &MarketEvent) -> Vec<Action> {
@@ -602,5 +610,20 @@ mod tests {
             Some(Decimal::from_str("0.05").unwrap()),
             "close leg resized to the actual position, not notional/price: {acts:?}"
         );
+    }
+
+    #[test]
+    fn a_position_the_runner_closed_cools_down_before_the_next_pair() {
+        let mut m = Mantis::new(cfg(0, 5));
+        let c = Ctx {
+            s: sym(),
+            p: pos("0", "0"),
+            bk: book("100.06", "100.12"),
+            open: vec![],
+            fills: vec![],
+        };
+        assert!(m.on_position_changed(&c.ctx()).is_empty());
+        let acts = m.on_event(&c.ctx(), &hb());
+        assert!(acts.is_empty(), "in cooldown: no new pair; got {acts:?}");
     }
 }

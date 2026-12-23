@@ -4,9 +4,10 @@ Status: **in progress**. The owner asked for the plan and approved fixing F1 to
 F13 now (2026-12-23). F0 and F1 are in progress on `fix/live-orders`, F3 on
 `fix/unknown-outcome`, F4 on `fix/rejected-exit`, F2 on `fix/sweep-exit`, F5 on
 `fix/replace-path`, F6 on `fix/order-mirror`, F14 on `fix/amend-quantity`, F7 on
-`fix/cancel-all-exit`; nothing else is done. The rules are in
-[AGENTS.md](../../AGENTS.md): "File size", "Finding a seam", "Splitting is a
-move", "Rust" and "Naming". All figures were measured at `0dc8a03`.
+`fix/cancel-all-exit`, F15 on `fix/runner-order-fills`; nothing else is done.
+The rules are in [AGENTS.md](../../AGENTS.md): "File size", "Finding a seam",
+"Splitting is a move", "Rust" and "Naming". All figures were measured at
+`0dc8a03`.
 
 This code places live orders, so the order of work is fixed:
 
@@ -229,8 +230,8 @@ on a planted change before it counts.
 ## Fixes first
 
 This is the gate before slice 1. The numbers rank the risk, worst first;
-[the backlog](../backlog.md) describes each bug. Build order: F0, F1, then F15,
-then F8 to F12; F13 at any time.
+[the backlog](../backlog.md) describes each bug. Build order: F0, F1, then F8 to
+F12; F13 at any time.
 
 **F0. Test seams.** No behaviour change; the existing tests pass unchanged.
 
@@ -287,22 +288,6 @@ then F8 to F12; F13 at any time.
   exit, a failed cancel and a -2022 reply, the log shows the cancel and then the
   stop, in that order. A flat position sends nothing more.
 
-**F15. A take-profit's fill reads as the strategy's own exit.** Older than F7,
-which makes it likelier, as the take-profit now comes back.
-
-- Trigger: a full fill of the runner's take-profit, or of a bagger order, on a
-  bot of `rsi-mr`.
-- Cost: `rsi_mr` takes any full ask fill for its exit and clears `position`, so
-  the rest of the bag has no stop and no timeout.
-- Also reading such a fill as their own: `ladder-reentry`, `layered-grid` and
-  `simple-gap` place new orders off it, and `spread-scalp` forgets the order it
-  rests on that side. `micro-mean-reversion` only places its exit again for what
-  is left, and `liq-fade` ignores it. Read in the code.
-- Fix: not designed. The strategy should not take a fill of a manager order for
-  its own (`FillSim::is_manager`), and still has to learn the position it
-  leaves.
-- Test: a full take-profit fill leaves `rsi-mr` its stop and timeout.
-
 **F8. Bagger orders pile up, and a flatten keeps the grid.**
 
 - Trigger: a second bagger trigger while its order rests; a live full flatten.
@@ -310,9 +295,9 @@ which makes it likelier, as the take-profit now comes back.
   bag just closed.
 - Fix: one bagger order at a time, cancelled before it is replaced. Keep the id
   until the cancel is confirmed, and check for a fill. Commit state on fill, not
-  on placement. A live full flatten cancels the grid, as paper mode does. If
-  bagger orders are marked as manager orders too, re-check how many marks
-  `FillSim` keeps.
+  on placement. A live full flatten cancels the grid, as paper mode does. Bagger
+  orders are manager orders. One cancelled for a held exit stays committed: a
+  periodic or lock trim waits until its next trigger.
 - Test: C.
 
 **F9. Orders stay on the book after shutdown.**
@@ -543,7 +528,7 @@ touches `sign.rs`, which no slice moves; a polars update touches `replay.rs` and
 can go before or after slice 7. F0 and F1 are in progress on `fix/live-orders`,
 F3 on `fix/unknown-outcome`, F4 on `fix/rejected-exit`, F2 on `fix/sweep-exit`,
 F5 on `fix/replace-path`, F6 on `fix/order-mirror`, F14 on `fix/amend-quantity`,
-F7 on `fix/cancel-all-exit`.
+F7 on `fix/cancel-all-exit`, F15 on `fix/runner-order-fills`.
 
 ## Left alone
 

@@ -70,6 +70,10 @@ impl Strategy for SimpleGap {
         "simple-gap"
     }
 
+    fn on_position_changed(&mut self, _ctx: &StrategyContext<'_>) -> Vec<Action> {
+        Vec::new()
+    }
+
     fn on_event(&mut self, ctx: &StrategyContext<'_>, event: &MarketEvent) -> Vec<Action> {
         match event {
             MarketEvent::BookUpdate { snapshot } if !self.seeded => {

@@ -713,6 +713,12 @@ impl Strategy for FlatMm {
         "flat-mm"
     }
 
+    /// The next book update requotes, moved or not.
+    fn on_position_changed(&mut self, _ctx: &StrategyContext<'_>) -> Vec<Action> {
+        self.last_quote_mid = None;
+        Vec::new()
+    }
+
     fn on_event(&mut self, ctx: &StrategyContext<'_>, event: &MarketEvent) -> Vec<Action> {
         // Frozen-lattice mode: all market events route to frozen_reconcile.
         // The existing reservation-skew path is completely bypassed.
@@ -1612,5 +1618,29 @@ mod tests {
                 q.size.0
             );
         }
+    }
+
+    #[test]
+    fn after_a_sale_by_the_runner_the_next_book_is_requoted() {
+        let s = sym();
+        let b = book(&s);
+        let long = pos(&s, Decimal::from(100), Decimal::ONE);
+        let mut st = FlatMm::new(cfg());
+        let update = MarketEvent::BookUpdate {
+            snapshot: b.clone(),
+        };
+        let resting = as_resting(&st.on_event(&ctx(&s, &b, &long, &[]), &update));
+        let flat = pos(&s, Decimal::ZERO, Decimal::ZERO);
+        // The mid has not moved: nothing is looked at.
+        assert!(
+            st.on_event(&ctx(&s, &b, &flat, &resting), &update)
+                .is_empty()
+        );
+        assert!(
+            st.on_position_changed(&ctx(&s, &b, &flat, &resting))
+                .is_empty()
+        );
+        let actions = st.on_event(&ctx(&s, &b, &flat, &resting), &update);
+        assert!(!actions.is_empty(), "requoted for the position left");
     }
 }

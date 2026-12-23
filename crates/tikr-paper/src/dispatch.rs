@@ -334,7 +334,12 @@ impl LiveDispatch {
         }
     }
 
-    async fn cancel<V: Venue>(&mut self, mut ids: Vec<QuoteId>, venue: &V, fill_sim: &mut FillSim) {
+    pub(crate) async fn cancel<V: Venue>(
+        &mut self,
+        mut ids: Vec<QuoteId>,
+        venue: &V,
+        fill_sim: &mut FillSim,
+    ) {
         ids.retain(|id| !self.owed.ids.contains(id));
         if self.cooling() {
             for id in ids {

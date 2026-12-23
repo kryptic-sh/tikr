@@ -107,6 +107,10 @@ impl Strategy for Adopter {
         "adopter"
     }
 
+    fn on_position_changed(&mut self, _: &StrategyContext<'_>) -> Vec<Action> {
+        Vec::new()
+    }
+
     fn on_event(&mut self, _ctx: &StrategyContext<'_>, event: &MarketEvent) -> Vec<Action> {
         if self.asked.load(Ordering::SeqCst) || !matches!(event, MarketEvent::BookUpdate { .. }) {
             return Vec::new();
@@ -341,6 +345,10 @@ impl Strategy for Answers {
 
     fn name(&self) -> &str {
         "answers"
+    }
+
+    fn on_position_changed(&mut self, _: &StrategyContext<'_>) -> Vec<Action> {
+        Vec::new()
     }
 
     fn on_event(&mut self, _ctx: &StrategyContext<'_>, _event: &MarketEvent) -> Vec<Action> {

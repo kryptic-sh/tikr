@@ -26,9 +26,10 @@ pub struct VenueFees {
     pub taker_bps: u32,
 }
 
-/// How many manager order ids are remembered. The runner has one take-profit
-/// out at a time and places at most one a status tick, so an id is still known
-/// long after its order is gone.
+/// How many manager order ids are remembered. One whose order is in the mirror
+/// is not forgotten and counts as the newest, so an id goes only once others
+/// have filled the list since its order was last seen there: long after a
+/// listing or a fill could still name it.
 const MANAGER_KEPT: usize = 256;
 
 /// Binance's per-symbol `MAX_NUM_ORDERS` exchange filter: the maximum number
@@ -323,8 +324,8 @@ pub struct FillSim {
     /// not the strategy. These are hidden from the strategy-facing views
     /// (`live_quotes_for`, `open_quotes`, `committed_notional_by_side`) so the
     /// strategy never sees, re-quotes against, or cancels them. The runner still
-    /// sees them via `all_live_quotes_for` for its own fill tracking. The
-    /// oldest is forgotten past [`MANAGER_KEPT`].
+    /// sees them via `all_live_quotes_for` for its own fill tracking. Past
+    /// [`MANAGER_KEPT`] the oldest that does not rest is forgotten.
     manager_ids: VecDeque<QuoteId>,
     book_state: HashMap<Symbol, BookState>,
     /// Intents rejected during the last `apply_pending` pass (post-only
@@ -572,10 +573,18 @@ impl FillSim {
         if self.manager_ids.contains(&id) {
             return;
         }
-        if self.manager_ids.len() == MANAGER_KEPT {
-            self.manager_ids.pop_front();
+        // Those that rest go behind those that are gone, so that one which
+        // leaves the mirror now is kept as long as a new one.
+        let (resting, mut gone): (VecDeque<QuoteId>, VecDeque<QuoteId>) = self
+            .manager_ids
+            .drain(..)
+            .partition(|kept| self.live_quotes.iter().any(|quote| quote.id == *kept));
+        if gone.len() + resting.len() >= MANAGER_KEPT {
+            gone.pop_front();
         }
-        self.manager_ids.push_back(id);
+        gone.extend(resting);
+        gone.push_back(id);
+        self.manager_ids = gone;
     }
 
     /// Whether `id` is tagged as MANAGER-owned ([`Self::mark_manager`]).

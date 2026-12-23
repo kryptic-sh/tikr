@@ -153,6 +153,10 @@ impl Strategy for Strangler {
         "strangler"
     }
 
+    fn on_position_changed(&mut self, _ctx: &StrategyContext<'_>) -> Vec<Action> {
+        Vec::new()
+    }
+
     fn on_event(&mut self, ctx: &StrategyContext<'_>, event: &MarketEvent) -> Vec<Action> {
         // Fills and trades are ignored — a filled slot is replenished by the
         // next 1 s reconcile, not reactively. Only book updates / heartbeats can

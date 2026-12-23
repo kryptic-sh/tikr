@@ -393,7 +393,8 @@ pub trait Venue: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// Close the current position on `symbol` with a market order.
+    /// Close the current position on `symbol` with a market order, and answer
+    /// with the id its fills carry.
     /// Venues without a native market-order API should override this with a
     /// venue-specific implementation (e.g. IOC limit at an aggressive price).
     /// The default returns [`VenueError::Rejected`] — it must not silently
@@ -403,7 +404,7 @@ pub trait Venue: Send + Sync {
         _symbol: &Symbol,
         _side: Side,
         _qty: Size,
-    ) -> Result<(), VenueError> {
+    ) -> Result<QuoteId, VenueError> {
         Err(VenueError::Rejected {
             reason: "market_close not supported by this venue".to_string(),
         })

@@ -43,7 +43,7 @@ use tikr_core::{
 use tikr_venue::QuoteIntent;
 
 use crate::risk::{self, RiskConfig, RiskDecision};
-use crate::{Action, Strategy, StrategyContext, exit_anchor};
+use crate::{Action, Strategy, StrategyContext, cancel_exits, exit_anchor};
 
 /// Configuration for [`LiqFade`].
 #[derive(Debug, Clone)]
@@ -470,6 +470,15 @@ impl Strategy for LiqFade {
 
     fn name(&self) -> &str {
         "liq-fade"
+    }
+
+    /// With nothing left the fade is over.
+    fn on_position_changed(&mut self, ctx: &StrategyContext<'_>) -> Vec<Action> {
+        if self.state != LiqFadeState::Holding || !ctx.position.size.0.is_zero() {
+            return Vec::new();
+        }
+        self.reset_to_idle();
+        cancel_exits(ctx)
     }
 
     fn on_event(&mut self, ctx: &StrategyContext<'_>, event: &MarketEvent) -> Vec<Action> {
@@ -1233,5 +1242,32 @@ mod tests {
         let c = ctx(&s, &long, &book, &[], 4_000_000_000);
         assert!(f.resting_exit(&c).is_none());
         assert_eq!(f.state(), LiqFadeState::Capitulation);
+    }
+
+    #[test]
+    fn the_runner_closing_all_of_the_fade_ends_it() {
+        let mut strategy = LiqFade::new(cfg());
+        let symbol = sym();
+        let book = snap(100_000, 100_010, 1);
+        let mut long = flat();
+        long.size = SignedSize(Decimal::ONE);
+        long.avg_entry = Price(Decimal::from(100_000));
+        let holding = ctx(&symbol, &long, &book, &[], 1);
+        let exit = strategy.resting_exit(&holding).expect("an exit");
+        // Something left: the fade goes on.
+        assert!(strategy.on_position_changed(&holding).is_empty());
+        assert_eq!(strategy.state(), LiqFadeState::Holding);
+
+        let resting = QuoteId::new();
+        let open = [(resting, exit)];
+        let none = flat();
+        let mut gone = ctx(&symbol, &none, &book, &[], 1);
+        gone.open_quotes = &open;
+        let actions = strategy.on_position_changed(&gone);
+        assert!(
+            matches!(actions.as_slice(), [Action::Cancel(id)] if *id == resting),
+            "{actions:?}"
+        );
+        assert_eq!(strategy.state(), LiqFadeState::Idle);
     }
 }

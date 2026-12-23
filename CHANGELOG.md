@@ -42,6 +42,12 @@ All notable changes to this project will be documented in this file. Follows
   does not know. `Venue::batch_requote` takes
   `(QuoteId, QuoteIntent, Option<Size>)`. A venue whose amend counts the filled
   part adds it to `intent.size`.
+- `Venue::market_close` returns the `QuoteId` that the close's fills carry, not
+  `()`.
+- `tikr_strategy::Strategy` has a new method, `on_position_changed`, with no
+  default. The live runner calls it, instead of `on_event`, for a fill of its
+  own take-profit or bagger order: bring anything sized to the position up to
+  date there, and return nothing if there is nothing.
 
 ### Added
 
@@ -51,7 +57,7 @@ All notable changes to this project will be documented in this file. Follows
 - `tikr_venue::BatchLimit`, which an adapter's own batch methods use to end at a
   rate limit.
 - `tikr_paper::close_at_market`, a `market_close` that clears the way when the
-  venue refuses it and reports what it cancelled.
+  venue refuses it and reports what it cancelled and the close's id.
 - `tikr_binance::BinanceClient::min_qty`, the smallest order size of a symbol.
 - `tikr_strategy::Strategy::resting_exit`, the exit for a position, asked for by
   the live runner after it has cancelled its orders. It defaults to `None`.
@@ -107,6 +113,19 @@ All notable changes to this project will be documented in this file. Follows
 
 ### Fixed
 
+- A live bot no longer takes a fill of its take-profit or of a bagger order for
+  one of its strategy's own. Such a fill made `rsi-mr` forget its position, so
+  what was left had no stop and no timeout; `ladder-reentry`, `layered-grid` and
+  `simple-gap` placed new orders off it, `static-grid` could rebuild its grid,
+  and `spread-scalp` placed a second order beside the one it rested. The
+  strategy is now told of the position left alone, after partial fills too, and
+  `rsi-mr` and `micro-mean-reversion` place their exit again at that size,
+  cancelling the old one. A market close that got no answer, and an order placed
+  by hand, are still taken for the strategy's own, but `rsi-mr` now ends its
+  position on a filled sell only once less than one step is left: what remains
+  keeps its stop and timeout, with an exit of its size. Nothing needs setting;
+  paper and backtest runs change only for `rsi-mr`, where a filled sell leaves a
+  step or more.
 - A live bot with `take_profit_pct` above zero now places its take-profit again
   after a cancel-all. The order sweep, a strategy's cancel-all and a market
   close clearing its side cancelled it on the venue, and the bot took it for
@@ -209,14 +228,21 @@ All notable changes to this project will be documented in this file. Follows
   exit sent or requoted during a rate limit, or one whose requote the venue
   refused. Such an exit is now held and tried again with backoff, reduce-only
   and cut to the position. It is given up if any order rests on its side at the
-  first try, even one smaller than the position (the runner's take-profit aside,
-  which gives way to it), and is not tried again when that order goes: check the
-  position's cover. An order without the flag does not replace a held exit that
-  has it, but that exit too is given up once such an order is found resting.
-  This covers every strategy's order without the flag on the side that reduces
-  the position, so a grid can now show a reduce-only order the runner placed. Of
-  several lost at once only the one nearest the market is held. Nothing needs
-  setting; paper and backtest runs are unchanged.
+  first try, even one smaller than the position (the runner's take-profit and
+  bagger orders aside, which are cancelled for it), and is not tried again when
+  that order goes: check the position's cover. An order without the flag does
+  not replace a held exit that has it, but that exit too is given up once such
+  an order is found resting. This covers every strategy's order without the flag
+  on the side that reduces the position, so a grid can now show a reduce-only
+  order the runner placed. Of several lost at once only the one nearest the
+  market is held. Nothing needs setting; paper and backtest runs are unchanged.
+- A Binance futures bot no longer takes a cancel it never sent for one that was
+  made. The client forgot how to cancel an order that a list of open orders
+  lacked, as one listed late does, and had no name for an order it had not
+  placed; cancelling either answered `Ok` and left it resting. It now keeps the
+  first and learns the second from the list, so such orders are cancelled, one
+  of your own on the symbol included where the bot cancels it. Nothing needs
+  setting.
 - A take-profit whose cancel failed is no longer forgotten: the cancel is
   retried, and no new one is placed until it is confirmed.
 - Hyperliquid requests that write now time out, instead of holding the runner

@@ -301,6 +301,10 @@ impl Strategy for Hydra {
         "hydra"
     }
 
+    fn on_position_changed(&mut self, _ctx: &StrategyContext<'_>) -> Vec<Action> {
+        Vec::new()
+    }
+
     fn on_event(&mut self, ctx: &StrategyContext<'_>, event: &MarketEvent) -> Vec<Action> {
         // Pull best bid/ask from the event (BookUpdate) or fall back to
         // the cached pair (Fill / Heartbeat).

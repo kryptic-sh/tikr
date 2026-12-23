@@ -67,9 +67,9 @@ impl Venue for Silent {
         Ok(())
     }
 
-    async fn market_close(&self, _: &Symbol, _: Side, _: Size) -> Result<(), VenueError> {
+    async fn market_close(&self, _: &Symbol, _: Side, _: Size) -> Result<QuoteId, VenueError> {
         self.called("market_close");
-        Ok(())
+        Ok(QuoteId::new())
     }
 
     async fn position(&self, symbol: &Symbol) -> Result<Position, VenueError> {

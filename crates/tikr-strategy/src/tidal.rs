@@ -453,6 +453,10 @@ impl Strategy for Tidal {
         "tidal"
     }
 
+    fn on_position_changed(&mut self, _ctx: &StrategyContext<'_>) -> Vec<Action> {
+        Vec::new()
+    }
+
     fn on_event(&mut self, ctx: &StrategyContext<'_>, _event: &MarketEvent) -> Vec<Action> {
         self.emitted_this_event_bid.clear();
         self.emitted_this_event_ask.clear();

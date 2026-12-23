@@ -103,6 +103,7 @@ fn client(rest_url: String, timeout: Duration) -> BinanceClient {
         exchange_info_cache: parse_exchange_info(&info),
         commission_maker_bps: HashMap::new(),
         quote_symbols: Arc::default(),
+        unlisted: Arc::default(),
         ws_order: None,
     }
 }
@@ -275,7 +276,8 @@ async fn every_write_reports_an_unknown_outcome() {
     unknown(
         client
             .market_close(&symbol(), Side::Ask, Size(Decimal::ONE))
-            .await,
+            .await
+            .map(drop),
     );
     unknown(client.requote(order(7), intent(100), NONE_FILLED).await);
     let limit = client
@@ -474,6 +476,59 @@ async fn a_rate_limit_ends_a_batch_of_placements() {
         assert_eq!(results[4].as_ref().unwrap(), &order(5));
         limited(&results[10..]);
     }
+}
+
+/// A listing may lag a placement: what it lacks can still be cancelled, once.
+#[tokio::test]
+async fn an_order_a_listing_lacked_is_still_cancelled() {
+    let (client, seen) = serving(vec![
+        Reply::Answer("200 OK", "[]"),
+        Reply::Answer("200 OK", "{}"),
+        Reply::Answer("200 OK", "[{}]"),
+    ])
+    .await;
+    for (id, name) in [(7, "seven"), (8, "eight")] {
+        client
+            .quote_symbols
+            .lock()
+            .unwrap()
+            .insert(order(id), ("BTCUSDT".into(), name.into()));
+    }
+    assert!(client.open_orders(&symbol()).await.unwrap().is_empty());
+    // The second time each is forgotten, and nothing more is sent.
+    for _ in 0..2 {
+        client.cancel(order(7)).await.unwrap();
+        assert!(client.batch_cancel(vec![order(8)]).await[0].is_ok());
+    }
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert!(
+        seen[1].starts_with("DELETE /fapi/v1/order?symbol=BTCUSDT&origClientOrderId=seven&"),
+        "{seen:?}"
+    );
+    assert!(
+        seen[2].starts_with("DELETE /fapi/v1/batchOrders?symbol=BTCUSDT&"),
+        "{seen:?}"
+    );
+}
+
+/// By the name the listing gives it.
+#[tokio::test]
+async fn a_listed_order_this_client_did_not_place_is_cancelled() {
+    let listed =
+        r#"[{"orderId":7,"side":"SELL","price":"101","origQty":"1","clientOrderId":"web_7"}]"#;
+    let (client, seen) = serving(vec![
+        Reply::Answer("200 OK", listed),
+        Reply::Answer("200 OK", "{}"),
+    ])
+    .await;
+    assert_eq!(client.open_orders(&symbol()).await.unwrap()[0].id, order(7));
+    client.cancel(order(7)).await.unwrap();
+    let seen = seen.lock().unwrap();
+    assert!(
+        seen[1].starts_with("DELETE /fapi/v1/order?symbol=BTCUSDT&origClientOrderId=web_7&"),
+        "{seen:?}"
+    );
 }
 
 #[tokio::test]

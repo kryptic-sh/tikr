@@ -889,6 +889,9 @@ where
     let take_profit_pct = config.take_profit_pct;
     let take_profit_enabled = live_mode && take_profit_pct > Decimal::ZERO;
     let mut take_profit = TakeProfit::default();
+    // The reconciliation replayed a fill of the runner's own order, which the
+    // strategy has not been told of.
+    let mut runner_fill_replayed = false;
     // What to commit if a maker flatten that got no answer turns out placed.
     let mut unanswered_flatten: Option<crate::bagger::FlattenCommit> = None;
 
@@ -1562,10 +1565,14 @@ where
                                                 tikr_core::Size(qty),
                                             )
                                             .await
-                                            .map(|_| ())
+                                            .map(Some)
                                     };
                                     match send {
-                                        Ok(()) => {
+                                        Ok(id) => {
+                                            // Its fills are not the strategy's.
+                                            if let Some(id) = id {
+                                                fill_sim.mark_manager(id);
+                                            }
                                             bagger_flattens = bagger_flattens.saturating_add(1);
                                             bagger_state.commit(d.commit);
                                             info!(
@@ -2185,6 +2192,10 @@ where
                         *guard = Some(report);
                     }
                 }
+                // A fill of one of the runner's own orders is none of the
+                // strategy's: it is told what became of the position instead,
+                // after a partial fill too.
+                let of_runner = fill_sim.is_manager(fill_clone.quote_id);
                 // Partial fill: order is still resting on the book, shrink it
                 // in FillSim and do not notify the strategy — the strategy
                 // should keep waiting for the remaining size.
@@ -2213,29 +2224,42 @@ where
                     bagger_flattens,
                     &bagger_target,
                 );
-                    continue;
+                    if !of_runner {
+                        continue;
+                    }
+                } else {
+                    // Sync FillSim: drop the consumed quote so
+                    // `live_quotes_for` returns the correct open count for the
+                    // strategy.
+                    fill_sim.drop_quote(fill_clone.quote_id);
                 }
-                // Sync FillSim: drop the consumed quote so `live_quotes_for`
-                // returns the correct open count for the strategy.
-                fill_sim.drop_quote(fill_clone.quote_id);
 
                 // Notify the strategy of its own fill so re-entry / rolling
-                // ladder logic fires. Dispatch resulting actions to the venue
-                // (Quote => place + record id in fill_sim; Cancel => cancel).
+                // ladder logic fires, or of what a runner order's fill left.
+                // Dispatch resulting actions to the venue (Quote => place +
+                // record id in fill_sim; Cancel => cancel).
                 let post_fill_pos = tracker.snapshot();
                 let post_fill_quotes = fill_sim.live_quotes_for(&symbol);
-                let fill_event = MarketEvent::Fill(fill_clone.clone());
                 let liqs = liq_window.observe(fill_clone.ts.0);
+                let strategy_fills: &[Fill] = if of_runner {
+                    &[]
+                } else {
+                    std::slice::from_ref(&fill_clone)
+                };
                 let fill_ctx = StrategyContext {
                     symbol: &symbol,
                     now: fill_clone.ts,
                     position: &post_fill_pos,
-                    recent_fills: std::slice::from_ref(&fill_clone),
+                    recent_fills: strategy_fills,
                     latest_book: &current_book,
                     open_quotes: &post_fill_quotes,
                     recent_liqs: liqs,
                 };
-                let fill_actions = strategy.on_event(&fill_ctx, &fill_event);
+                let fill_actions = if of_runner {
+                    strategy.on_position_changed(&fill_ctx)
+                } else {
+                    strategy.on_event(&fill_ctx, &MarketEvent::Fill(fill_clone.clone()))
+                };
                 dispatch_post_fill_actions(
                     fill_actions,
                     &venue,
@@ -2290,6 +2314,11 @@ where
                         recent_liqs: &[],
                     };
                     live.ask_for_exit(&mut strategy, &ctx, config.min_qty);
+                    let actions = if std::mem::take(&mut runner_fill_replayed) {
+                        strategy.on_position_changed(&ctx)
+                    } else {
+                        Vec::new()
+                    };
                     let market = Market {
                         symbol: &symbol,
                         position: pos.size.0,
@@ -2298,7 +2327,7 @@ where
                         min_notional: config.min_notional,
                         min_qty: config.min_qty,
                     };
-                    live.dispatch(Vec::new(), &venue, &mut fill_sim, &market)
+                    live.dispatch(actions, &venue, &mut fill_sim, &market)
                         .await;
                 }
                 let quotes = fill_sim.live_quotes_for(&symbol);
@@ -2618,6 +2647,7 @@ where
                             // the order is done: the listing below does.
                             fill_sim.fill_resting(fill.quote_id, fill.size);
                             take_profit.filled(fill.quote_id, fill.size.0);
+                            runner_fill_replayed |= fill_sim.is_manager(fill.quote_id);
                             apply_fill(
                                 fill,
                                 &mut tracker,
@@ -3974,6 +4004,8 @@ pub(crate) mod tests {
         pub(crate) trades: Arc<Mutex<Vec<Fill>>>,
         /// Each `reduce_only_limit`: the id answered with, and the size.
         pub(crate) limits: Arc<Mutex<Vec<(QuoteId, Decimal)>>>,
+        /// The id each accepted `market_close` answered with.
+        pub(crate) closes: Arc<Mutex<Vec<QuoteId>>>,
     }
 
     impl MockVenue {
@@ -3994,6 +4026,7 @@ pub(crate) mod tests {
                 reconciles: Arc::new(Mutex::new(0)),
                 trades: Arc::default(),
                 limits: Arc::default(),
+                closes: Arc::default(),
             }
         }
         fn infinite_heartbeats() -> Self {
@@ -4133,9 +4166,17 @@ pub(crate) mod tests {
             });
             Ok(id)
         }
-        async fn market_close(&self, _: &Symbol, side: Side, qty: Size) -> Result<(), VenueError> {
+        async fn market_close(
+            &self,
+            _: &Symbol,
+            side: Side,
+            qty: Size,
+        ) -> Result<QuoteId, VenueError> {
             self.record(Call::MarketClose(side, qty.0));
-            self.scripted(Op::MarketClose)
+            self.scripted(Op::MarketClose)?;
+            let id = QuoteId::new();
+            self.closes.lock().unwrap().push(id);
+            Ok(id)
         }
         async fn order_status(
             &self,
@@ -5099,6 +5140,10 @@ pub(crate) mod tests {
             "churner"
         }
 
+        fn on_position_changed(&mut self, _: &StrategyContext<'_>) -> Vec<tikr_strategy::Action> {
+            Vec::new()
+        }
+
         fn on_event(
             &mut self,
             ctx: &StrategyContext<'_>,
@@ -5234,6 +5279,10 @@ pub(crate) mod tests {
 
         fn name(&self) -> &str {
             "bidder"
+        }
+
+        fn on_position_changed(&mut self, _: &StrategyContext<'_>) -> Vec<tikr_strategy::Action> {
+            Vec::new()
         }
 
         fn on_event(
@@ -5639,6 +5688,10 @@ pub(crate) mod tests {
             "amender"
         }
 
+        fn on_position_changed(&mut self, _: &StrategyContext<'_>) -> Vec<tikr_strategy::Action> {
+            Vec::new()
+        }
+
         fn on_event(
             &mut self,
             ctx: &StrategyContext<'_>,
@@ -5707,6 +5760,10 @@ pub(crate) mod tests {
             "watcher"
         }
 
+        fn on_position_changed(&mut self, _: &StrategyContext<'_>) -> Vec<tikr_strategy::Action> {
+            Vec::new()
+        }
+
         fn on_event(
             &mut self,
             ctx: &StrategyContext<'_>,
@@ -5751,6 +5808,10 @@ pub(crate) mod tests {
 
         fn name(&self) -> &str {
             "repricer"
+        }
+
+        fn on_position_changed(&mut self, _: &StrategyContext<'_>) -> Vec<tikr_strategy::Action> {
+            Vec::new()
         }
 
         fn on_event(

@@ -804,6 +804,21 @@ impl Strategy for SpreadScalp {
         "spread-scalp"
     }
 
+    /// The next book update is compared with what rests, moved or not.
+    fn on_position_changed(&mut self, ctx: &StrategyContext<'_>) -> Vec<Action> {
+        // The cycle is over: a later position starts a new one, also where an
+        // entry fills before a book update has told of this.
+        if ctx.position.size.0 == Decimal::ZERO {
+            self.cycle_start_ts = None;
+            self.prev_pos_size = Decimal::ZERO;
+            self.last_risk_close_ts_ns = 0;
+        }
+        self.last_bid = None;
+        self.last_ask = None;
+        self.last_requote_ts = None;
+        Vec::new()
+    }
+
     fn on_event(&mut self, ctx: &StrategyContext<'_>, event: &MarketEvent) -> Vec<Action> {
         // Pull venue truth into the tracker so in-flight quotes get
         // their ids stamped + ghosts (silently cancelled / expired)
@@ -1474,5 +1489,54 @@ mod tests {
             Action::Quote(q) => assert_eq!(q.side, Side::Bid),
             other => panic!("expected Quote, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn a_position_the_runner_closed_ends_the_cycle() {
+        let symbol = sym();
+        let snapshot = book(&symbol, 100, 110, 1);
+        let mut strategy = strategy();
+        strategy.prev_pos_size = Decimal::ONE;
+        strategy.cycle_start_ts = Some(Timestamp(1));
+        strategy.last_risk_close_ts_ns = 1;
+        let flat = pos(&symbol);
+        strategy.on_position_changed(&ctx(&symbol, &snapshot, &flat));
+        assert_eq!(strategy.cycle_start_ts, None);
+        assert_eq!(strategy.prev_pos_size, Decimal::ZERO);
+        assert_eq!(strategy.last_risk_close_ts_ns, 0);
+    }
+
+    #[test]
+    fn after_a_sale_by_the_runner_the_next_book_resizes_the_exit() {
+        let symbol = sym();
+        let snapshot = book(&symbol, 100, 110, 1);
+        let mut strategy = strategy();
+        strategy.config.notional_per_order = Decimal::from(1_000);
+        let update = MarketEvent::BookUpdate {
+            snapshot: snapshot.clone(),
+        };
+        let five = pos_with_size(&symbol, Decimal::from(5));
+        let resting: Vec<_> = strategy
+            .on_event(&ctx(&symbol, &snapshot, &five), &update)
+            .into_iter()
+            .filter_map(|action| match action {
+                Action::Quote(q) => Some((tikr_venue::QuoteId::new(), q)),
+                _ => None,
+            })
+            .collect();
+        let two = pos_with_size(&symbol, Decimal::from(2));
+        let mut ctx = ctx(&symbol, &snapshot, &two);
+        ctx.open_quotes = &resting;
+        // The prices have not moved: nothing is looked at.
+        let idle = strategy.on_event(&ctx, &update);
+        assert!(matches!(idle.as_slice(), [Action::NoOp]), "{idle:?}");
+        assert!(strategy.on_position_changed(&ctx).is_empty());
+        let actions = strategy.on_event(&ctx, &update);
+        assert!(
+            actions.iter().any(|action| matches!(action,
+                Action::Quote(q) | Action::Requote { intent: q, .. }
+                    if q.side == Side::Ask && q.size.0 == Decimal::from(2))),
+            "{actions:?}"
+        );
     }
 }

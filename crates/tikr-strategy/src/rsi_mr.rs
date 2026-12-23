@@ -36,7 +36,7 @@ use tikr_core::{
 };
 use tikr_venue::QuoteIntent;
 
-use crate::{Action, Strategy, StrategyContext};
+use crate::{Action, Strategy, StrategyContext, cancel_exits};
 
 /// Configuration for [`RsiMr`].
 #[derive(Debug, Clone)]
@@ -384,6 +384,11 @@ impl RsiMr {
             reduce_only: true,
         })
     }
+
+    /// Whether `left` of a long is nothing an exit could sell.
+    fn under_a_step(&self, left: Decimal) -> bool {
+        left <= Decimal::ZERO || left < self.config.step_size
+    }
 }
 
 impl Strategy for RsiMr {
@@ -404,6 +409,32 @@ impl Strategy for RsiMr {
 
     fn name(&self) -> &str {
         "rsi-mr"
+    }
+
+    /// With nothing left there is no position to stop or time out. With some
+    /// left, the exit is placed again for that much.
+    fn on_position_changed(&mut self, ctx: &StrategyContext<'_>) -> Vec<Action> {
+        let Some(held) = &self.position else {
+            return Vec::new();
+        };
+        let (entry, atr) = (held.entry_price, held.atr_at_entry.or_else(|| self.atr()));
+        let mut actions = cancel_exits(ctx);
+        let left = ctx.position.size.0;
+        if self.under_a_step(left) {
+            self.position = None;
+            return actions;
+        }
+        let target = match atr {
+            Some(atr) => entry + atr * self.config.atr_tp_mult,
+            None => ctx
+                .latest_book
+                .asks
+                .first()
+                .map_or(entry, |ask| ask.price.0.max(entry)),
+        };
+        let price = Price(self.snap_to_tick(target, true));
+        actions.push(self.make_exit_quote(ctx, price, TimeInForce::PostOnly));
+        actions
     }
 
     fn on_event(&mut self, ctx: &StrategyContext<'_>, event: &MarketEvent) -> Vec<Action> {
@@ -554,14 +585,21 @@ impl Strategy for RsiMr {
             actions.push(self.make_exit_quote(ctx, tp_price, TimeInForce::PostOnly));
         }
 
-        // 6) Ask-fill → position (fully) closed. A PARTIAL TP fill leaves
-        // real inventory and the TP remainder resting — clearing state on it
-        // would orphan that inventory with no SL/timeout coverage.
+        // 6) Ask-fill → position closed once less than a step is left. A full
+        // fill ends one order, which need not have been the whole exit: a sale
+        // by hand, or one of the runner's that it did not know for its own.
+        // What is left keeps its stop and timeout, and gets an exit of its
+        // size unless one has just gone out above. A PARTIAL fill leaves the
+        // rest of its order resting.
         if let MarketEvent::Fill(fill) = event
             && fill.side == Side::Ask
             && fill.is_full
         {
-            self.position = None;
+            if self.under_a_step(ctx.position.size.0) {
+                self.position = None;
+            } else if actions.is_empty() {
+                actions = self.on_position_changed(ctx);
+            }
         }
 
         // Last, so that the fill that closed the short was still seen as such.
@@ -921,5 +959,114 @@ mod tests {
             },
         );
         assert_eq!(s.closed.len(), 1);
+    }
+
+    /// A normal cycle ends as it did: the exit fills whole, at most dust under
+    /// a step is left, the position is gone and nothing is sent.
+    #[test]
+    fn a_whole_exit_filled_ends_the_position_and_sends_nothing() {
+        let symbol = sym();
+        let book = snap(Decimal::from(106), Decimal::from(107));
+        for left in [Decimal::ZERO, Decimal::new(5, 4)] {
+            let mut strategy = RsiMr::new(cfg());
+            strategy.position = Some(Position {
+                entry_price: Decimal::from(100),
+                entry_bar_idx: 0,
+                atr_at_entry: Some(Decimal::from(2)),
+                tp_posted: true,
+            });
+            let mut position = pos_flat();
+            position.size = SignedSize(left);
+            let fill = MarketEvent::Fill(Fill {
+                quote_id: QuoteId::new(),
+                price: Price(Decimal::from(106)),
+                size: Size(Decimal::from(2)),
+                fee_asset: Asset::new("USDC"),
+                fee_amount: Decimal::ZERO,
+                fee_quote: Notional(Decimal::ZERO),
+                side: Side::Ask,
+                ts: Timestamp(1),
+                is_full: true,
+                trade_id: None,
+            });
+            let ctx = ctx_for(&symbol, &book, &position, &[], Timestamp(1));
+            assert!(strategy.on_event(&ctx, &fill).is_empty());
+            assert!(strategy.position.is_none());
+        }
+    }
+
+    /// A long of two from 100 with its exit resting, of which an order of the
+    /// runner's has left `left`.
+    fn after_a_sale_by_the_runner(left: Decimal) -> (RsiMr, QuoteId, Vec<Action>) {
+        let mut strategy = RsiMr::new(cfg());
+        strategy.position = Some(Position {
+            entry_price: Decimal::from(100),
+            entry_bar_idx: 0,
+            atr_at_entry: Some(Decimal::from(2)),
+            tp_posted: true,
+        });
+        let symbol = sym();
+        let book = snap(Decimal::from(100), Decimal::from(101));
+        let mut position = pos_flat();
+        position.size = SignedSize(left);
+        position.avg_entry = Price(Decimal::from(100));
+        let exit = QuoteId::new();
+        let open = [(
+            exit,
+            QuoteIntent {
+                symbol: symbol.clone(),
+                side: Side::Ask,
+                price: Price(Decimal::from(106)),
+                size: Size(Decimal::from(2)),
+                tif: TimeInForce::PostOnly,
+                kind: QuoteKind::Point,
+                reduce_only: true,
+            },
+        )];
+        let ctx = ctx_for(&symbol, &book, &position, &open, Timestamp(1));
+        let actions = strategy.on_position_changed(&ctx);
+        (strategy, exit, actions)
+    }
+
+    /// What `strategy` sends on a book under the stop, holding `size`.
+    fn under_the_stop(strategy: &mut RsiMr, size: Decimal) -> Vec<Action> {
+        let symbol = sym();
+        let book = snap(Decimal::from(93), Decimal::from(94));
+        let mut position = pos_flat();
+        position.size = SignedSize(size);
+        let ctx = ctx_for(&symbol, &book, &position, &[], Timestamp(1));
+        let event = MarketEvent::BookUpdate {
+            snapshot: book.clone(),
+        };
+        strategy.on_event(&ctx, &event)
+    }
+
+    #[test]
+    fn what_the_runner_leaves_keeps_its_stop_and_gets_an_exit_of_its_size() {
+        let (mut strategy, resting, actions) = after_a_sale_by_the_runner(Decimal::ONE);
+        let [Action::Cancel(cancelled), Action::Quote(exit)] = actions.as_slice() else {
+            panic!("expected the exit replaced, got {actions:?}");
+        };
+        assert_eq!(*cancelled, resting);
+        assert_eq!((exit.side, exit.price.0), (Side::Ask, Decimal::from(106)));
+        assert_eq!(exit.size.0, Decimal::ONE);
+        assert!(exit.reduce_only);
+        let stop = under_the_stop(&mut strategy, Decimal::ONE);
+        assert!(
+            stop.iter().any(|action| matches!(action,
+                Action::Quote(q) if q.tif == TimeInForce::IOC && q.size.0 == Decimal::ONE)),
+            "{stop:?}"
+        );
+    }
+
+    #[test]
+    fn nothing_left_by_the_runner_ends_the_position() {
+        let (mut strategy, resting, actions) = after_a_sale_by_the_runner(Decimal::ZERO);
+        assert!(
+            matches!(actions.as_slice(), [Action::Cancel(id)] if *id == resting),
+            "{actions:?}"
+        );
+        assert!(strategy.position.is_none());
+        assert!(under_the_stop(&mut strategy, Decimal::ZERO).is_empty());
     }
 }

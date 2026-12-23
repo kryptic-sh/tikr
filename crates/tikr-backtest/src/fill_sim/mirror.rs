@@ -534,6 +534,21 @@ mod tests {
     }
 
     #[test]
+    fn a_manager_order_keeps_its_mark_while_it_rests_and_as_it_leaves() {
+        let mut sim = mirror();
+        let resting = place(&mut sim, bid("99", "1"));
+        sim.mark_manager(resting);
+        for _ in 0..=MANAGER_KEPT {
+            sim.mark_manager(QuoteId::new());
+        }
+        assert!(sim.is_manager(resting), "it rests");
+        // As where its cancel failed: out of the mirror, and owed.
+        sim.drop_quote(resting);
+        sim.mark_manager(QuoteId::new());
+        assert!(sim.is_manager(resting), "it has only just left");
+    }
+
+    #[test]
     fn a_paper_sim_keeps_its_latency_and_gates() {
         let mut sim = sim();
         tick(&mut sim, 1);

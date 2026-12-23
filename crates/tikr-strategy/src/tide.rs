@@ -256,6 +256,10 @@ impl Strategy for Tide {
         "tide"
     }
 
+    fn on_position_changed(&mut self, _ctx: &StrategyContext<'_>) -> Vec<Action> {
+        Vec::new()
+    }
+
     fn on_event(&mut self, ctx: &StrategyContext<'_>, event: &MarketEvent) -> Vec<Action> {
         if let MarketEvent::Fill(f) = event
             && f.is_full

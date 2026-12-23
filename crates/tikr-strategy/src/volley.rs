@@ -115,6 +115,10 @@ impl Strategy for Volley {
         "volley"
     }
 
+    fn on_position_changed(&mut self, _ctx: &StrategyContext<'_>) -> Vec<Action> {
+        Vec::new()
+    }
+
     fn on_event(&mut self, ctx: &StrategyContext<'_>, _event: &MarketEvent) -> Vec<Action> {
         let tick = self.config.tick_size;
         let best_bid = ctx.latest_book.bids.first().map(|l| l.price);

@@ -55,11 +55,12 @@
 //!   It is emptied once the venue takes it, unless a cancel-all is still owed.
 //!   The strategy's `CancelAll` withdraws it: `Empty` to the runner until
 //!   emitted again, when its state and wait come back.
-//! - The runner's take-profit is not an order on the exit's side: it gives way.
-//!   None is placed while a resting exit waits here, one that rests is
-//!   cancelled, and the exit waits, at the first delay, while nothing else is
-//!   listed on its side, or while a take-profit has had no answer. It comes back
-//!   once no exit waits, also where the exit was given up.
+//! - The runner's orders, the take-profit and a bagger order, are not orders on
+//!   the exit's side: they give way. While nothing else is listed there, or
+//!   while one of them has had no answer, those listed are cancelled and the
+//!   exit waits, at the first delay. No take-profit is placed while a resting
+//!   exit waits here, and one that rests is cancelled. It comes back once no
+//!   exit waits, also where the exit was given up.
 //! - An exit priced when asked ([`crate::exit_due`]) is flagged and does not
 //!   replace a flagged one. None is asked for while a close is held, or for
 //!   dust.
@@ -477,7 +478,8 @@ async fn cancel_resting<V: Venue>(
 ///
 /// `side` is the side of the closing order. Returns the orders that were
 /// cancelled, so that a caller can forget them, and whether the close was
-/// accepted. A venue with no position left to close counts as accepted.
+/// accepted, with the id its fills carry. A venue with no position left to
+/// close counts as accepted, with no id.
 ///
 /// On an error the position may still be open.
 pub async fn close_at_market<V: Venue>(
@@ -485,7 +487,7 @@ pub async fn close_at_market<V: Venue>(
     symbol: &Symbol,
     side: Side,
     qty: Size,
-) -> (Cancelled, Result<(), VenueError>) {
+) -> (Cancelled, Result<Option<QuoteId>, VenueError>) {
     let mut cancelled = Cancelled::Orders(Vec::new());
     let result = close_clearing_the_way(venue, symbol, side, qty, &mut cancelled).await;
     (cancelled, result)
@@ -497,13 +499,13 @@ async fn close_clearing_the_way<V: Venue>(
     side: Side,
     qty: Size,
     cancelled: &mut Cancelled,
-) -> Result<(), VenueError> {
+) -> Result<Option<QuoteId>, VenueError> {
     match venue.market_close(symbol, side, qty).await {
         Err(VenueError::ReduceOnlyRejected { .. }) => {}
-        other => return other,
+        other => return other.map(Some),
     }
     if position_left(venue, symbol, side).await?.is_none() {
-        return Ok(());
+        return Ok(None);
     }
     if let Err(e) = cancel_resting(venue, symbol, side, cancelled).await {
         error!(error = ?e, "live: cannot cancel the orders resting against a refused market close");
@@ -512,11 +514,12 @@ async fn close_clearing_the_way<V: Venue>(
         }
     }
     let Some(left) = position_left(venue, symbol, side).await? else {
-        return Ok(());
+        return Ok(None);
     };
     venue
         .market_close(symbol, side, Size(qty.0.min(left)))
         .await
+        .map(Some)
 }
 
 impl LiveDispatch {
@@ -731,15 +734,25 @@ impl LiveDispatch {
         // or keep one that is gone.
         match venue.open_orders(market.symbol).await {
             Ok(orders) if orders.iter().any(|order| order.side == side) => {
-                // The runner's take-profit is no exit and gives way to this
-                // one: wait until it is off the book. One with no answer may be
-                // what is listed, under an id nothing names yet.
+                // The runner's orders are no exit of the strategy's: they give
+                // way, and the exit goes out once they are off the book. One
+                // with no answer may be what is listed, under an id nothing
+                // names yet.
+                let on_side: Vec<QuoteId> = orders
+                    .iter()
+                    .filter(|order| order.side == side)
+                    .map(|order| order.id)
+                    .collect();
+                let of_runner: Vec<QuoteId> = on_side
+                    .iter()
+                    .copied()
+                    .filter(|id| fill_sim.is_manager(*id))
+                    .collect();
                 if self.unknown.holds(Origin::TakeProfit)
-                    || orders
-                        .iter()
-                        .filter(|order| order.side == side)
-                        .all(|order| fill_sim.is_manager(order.id))
+                    || self.unknown.holds(Origin::Bagger)
+                    || of_runner.len() == on_side.len()
                 {
+                    self.cancel(of_runner, venue, fill_sim).await;
                     self.exits.maker.restart_clock();
                     return;
                 }
@@ -1495,6 +1508,72 @@ mod tests {
             assert_eq!(bench.sent(), ["requote"], "{flagged}, {wait}");
             assert_eq!(bench.after(wait).await, ["exit Ask 1@102 PostOnly"]);
         }
+    }
+
+    /// A resting bagger order is no exit of the strategy's: it gives way.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_exit_has_a_resting_bagger_order_cancelled() {
+        let mut bench = Bench::long();
+        let bagger = bench.rest_exit();
+        bench.sim.mark_manager(bagger);
+        bench.venue.fail(Op::Quote, network());
+        bench.run(vec![bench.exit(101)]).await;
+        bench.sent();
+        let mut sent = Vec::new();
+        for _ in 0..40 {
+            sent.extend(bench.after(1).await);
+        }
+        assert_eq!(sent, ["cancel", "exit Ask 1@101 PostOnly"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_held_exit_waits_for_a_bagger_order_whose_cancel_failed() {
+        fn limited() -> VenueError {
+            VenueError::RateLimited {
+                retry_after_ms: 5_000,
+            }
+        }
+        for error in [network, limited] {
+            let mut bench = Bench::long();
+            let bagger = bench.rest_exit();
+            bench.sim.mark_manager(bagger);
+            bench.venue.fail(Op::Quote, network());
+            bench.run(vec![bench.exit(101)]).await;
+            bench.sent();
+            bench.venue.fail(Op::Cancel, error());
+            bench.venue.fail(Op::Cancel, error());
+            let mut sent = Vec::new();
+            for _ in 0..40 {
+                sent.extend(bench.after(1).await);
+            }
+            // It stays listed through both failures, and no exit goes out.
+            assert_eq!(
+                sent,
+                ["cancel", "cancel", "cancel", "exit Ask 1@101 PostOnly"]
+            );
+        }
+    }
+
+    /// The listed order may be the bagger's that got no answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_exit_is_not_given_up_for_an_unanswered_bagger_order() {
+        let mut bench = Bench::long();
+        let bagger = bench.rest_exit();
+        *bench.venue.status.lock().unwrap() = OrderState::Resting(bagger);
+        let order = bench.intent(Side::Ask, 101, TimeInForce::PostOnly, true);
+        bench
+            .live
+            .unknown
+            .track_if_unknown(&unanswered(), &order, Origin::Bagger);
+        bench.venue.fail(Op::Quote, network());
+        bench.run(vec![bench.exit(101)]).await;
+        bench.sent();
+        let mut sent = Vec::new();
+        for _ in 0..40 {
+            sent.extend(bench.after(1).await);
+        }
+        sent.retain(|call| call != "lookup");
+        assert_eq!(sent, ["cancel", "exit Ask 1@101 PostOnly"]);
     }
 
     /// What becomes of an order without the flag, on the side of a held exit.

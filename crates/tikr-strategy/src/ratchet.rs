@@ -569,6 +569,13 @@ impl Strategy for Ratchet {
         "ratchet"
     }
 
+    fn on_position_changed(&mut self, _ctx: &StrategyContext<'_>) -> Vec<Action> {
+        // The close is for the whole position, at a price that may not have
+        // moved: left as it is, it could sell more than is held and flip it.
+        self.last_placed_sig.clear();
+        Vec::new()
+    }
+
     fn on_event(&mut self, ctx: &StrategyContext<'_>, event: &MarketEvent) -> Vec<Action> {
         // Record fills first — they update `last_buy_price` /
         // `last_sell_price` which subsequent BookUpdates need.
@@ -867,6 +874,46 @@ mod tests {
             avg_entry: Price(Decimal::ZERO),
             realized_pnl: Notional(Decimal::ZERO),
         }
+    }
+
+    #[test]
+    fn after_a_sale_by_the_runner_the_close_is_resized() {
+        let mut strategy = Ratchet::new(RatchetConfig {
+            pyramid_step_bps: 10,
+            pyramid_max_adds: 1,
+            ..cfg()
+        });
+        let symbol = sym();
+        let book = snap_at("99.99", "100.01");
+        let event = MarketEvent::BookUpdate {
+            snapshot: book.clone(),
+        };
+        let mut position = flat_pos();
+        position.avg_entry = Price(Decimal::from(100));
+        let half = Decimal::new(5, 1);
+        let mut actions: Vec<Action> = Vec::new();
+        for (size, sold) in [(Decimal::ONE, false), (Decimal::ONE, false), (half, true)] {
+            position.size = SignedSize(size);
+            let ctx = StrategyContext {
+                symbol: &symbol,
+                now: Timestamp(1),
+                position: &position,
+                recent_fills: &[],
+                latest_book: &book,
+                open_quotes: &[],
+                recent_liqs: &[],
+            };
+            if sold {
+                assert!(actions.is_empty(), "the same prices: {actions:?}");
+                assert!(strategy.on_position_changed(&ctx).is_empty());
+            }
+            actions = strategy.on_event(&ctx, &event);
+        }
+        assert!(
+            actions.iter().any(|action| matches!(action,
+                Action::Quote(q) if q.side == Side::Ask && q.size.0 == half)),
+            "{actions:?}"
+        );
     }
 
     #[test]

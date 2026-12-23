@@ -177,6 +177,10 @@ impl Strategy for TopOfBook {
         "top-of-book"
     }
 
+    fn on_position_changed(&mut self, _ctx: &StrategyContext<'_>) -> Vec<Action> {
+        Vec::new()
+    }
+
     fn on_event(&mut self, ctx: &StrategyContext<'_>, event: &MarketEvent) -> Vec<Action> {
         match event {
             MarketEvent::Trade { .. } | MarketEvent::Fill(_) => Vec::new(),

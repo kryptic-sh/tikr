@@ -425,7 +425,12 @@ impl Venue for Hyperliquid {
     /// `reduce_only=true`. Uses price 0 for sells and a sufficiently high
     /// price for buys to cross the spread immediately, then lets IOC
     /// cancellation remove any unfilled remainder.
-    async fn market_close(&self, symbol: &Symbol, side: Side, qty: Size) -> Result<(), VenueError> {
+    async fn market_close(
+        &self,
+        symbol: &Symbol,
+        side: Side,
+        qty: Size,
+    ) -> Result<QuoteId, VenueError> {
         let exchange = self.require_exchange()?;
         let coin = symbol.base.0.as_ref();
         let is_buy = side == Side::Bid;
@@ -441,8 +446,8 @@ impl Venue for Hyperliquid {
         let quote_id = QuoteId::new();
         exchange
             .place_order(coin, price, qty, is_buy, quote_id, true, "Ioc")
-            .await?;
-        Ok(())
+            .await
+            .map(quote_id_from_oid)
     }
 
     async fn position(&self, symbol: &Symbol) -> Result<Position, VenueError> {

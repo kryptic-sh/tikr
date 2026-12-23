@@ -142,6 +142,10 @@ impl Strategy for Glft {
         "glft"
     }
 
+    fn on_position_changed(&mut self, _ctx: &StrategyContext<'_>) -> Vec<Action> {
+        Vec::new()
+    }
+
     fn on_event(&mut self, ctx: &StrategyContext<'_>, event: &MarketEvent) -> Vec<Action> {
         let MarketEvent::BookUpdate { snapshot } = event else {
             return Vec::new();

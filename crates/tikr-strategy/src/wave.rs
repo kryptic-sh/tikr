@@ -927,6 +927,10 @@ impl Strategy for Wave {
         "wave"
     }
 
+    fn on_position_changed(&mut self, _ctx: &StrategyContext<'_>) -> Vec<Action> {
+        Vec::new()
+    }
+
     fn status_metrics(&self) -> Vec<(&'static str, String)> {
         // Show the value actually in force, tagged static (cfg) vs auto.
         let step = if self.config.auto_step && self.config.steps_bps > 0 {
