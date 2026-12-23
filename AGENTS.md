@@ -2,9 +2,8 @@
 
 kryptic-sh/tikr is a market-making engine in Rust: venue adapters, a backtest
 and paper runner, and the `tikr` multi-bot live trader. It is unpublished. Read
-[README.md](README.md); plans are in
-[docs/plan/00-index.md](docs/plan/00-index.md) and open work is in
-[docs/backlog.md](docs/backlog.md).
+[README.md](README.md); plans are in [docs/plan/README.md](docs/plan/README.md)
+and open work is in [docs/backlog/README.md](docs/backlog/README.md).
 
 <!-- org-rules:start -->
 <!-- This block comes from kryptic-sh/template: edit it there, not here. -->
@@ -111,6 +110,11 @@ Rust code is always idiomatic.
   `manual_let_else`, `map_unwrap_or`, `use_self` and `redundant_pub_crate`. An
   existing repository turns them on in a refactor of its own that fixes what
   they find.
+- Give every member its `[lints]` in the change that adds the workspace table:
+  cargo warns about one without it (`missing_lints_inheritance`), and CI denies
+  warnings. A member that isn't clean yet gets an empty `[lints]`. Cargo refuses
+  `workspace = true` beside a member's own lint settings, so those, such as
+  `check-cfg`, go in the workspace table.
 - Silence a lint only on the smallest item, with
   `#[expect(lint, reason = "…")]`. Use `#[allow]`, with a reason, only where the
   lint fires in some builds and not others (a platform, a feature, tests).
@@ -184,7 +188,9 @@ a breaking release.
 - CLI flags: a flag for a config key is that key in kebab-case. A repeatable
   flag is singular, even where its key is plural.
 - Docs: `docs/<kebab-topic>.md`. A plan is `docs/plan/NN-kebab-name.md`,
-  numbered in build order.
+  numbered in build order; a backlog item is `docs/backlog/<kebab-name>.md`,
+  with no number in the file name. The list or index of a docs directory is
+  always its `README.md`, which GitHub shows when the directory is opened.
 - A branch handed between machines is `<machine>/<slice>`.
 - A rename gets its own commit and, where users can see it, a `Breaking` entry
   with the old and the new name. Before 1.0 it keeps no alias.
@@ -209,14 +215,71 @@ For repositories that have them.
 - The line limits under "File size" do not apply to a shader body. Split one
   only when one build can no longer be followed through its conditionals.
 
+### Backlog and plans
+
+- The backlog holds only open work: whatever a session raised and did not
+  finish, a deferred finding, a parked branch, a check somebody should still
+  make, a decision waiting on the owner. Each gets its item before the session
+  ends.
+- Never describe an unfixed security gap in a public repository or anything that
+  ends up in one (backlog, plan, topic doc, changelog, comment, test or branch
+  name, commit message, issue, PR), nor hint at it in a name ("fix the login
+  bypass"). Tell the owner at once, in private, and keep what a fix needs in a
+  private note outside the repository; this overrides the bullet above. A
+  possible gap, such as a fuzzer crash, counts as one until shown otherwise, its
+  reproducer and corpus file included. Push a fix only once it is complete and
+  reviewed: its commit and changelog then say what was fixed, without attack
+  steps.
+- `docs/backlog/README.md` is the list, one line per item: its title, linked to
+  its file, and the number of its GitHub issue where it has one
+  (`- [Title](kebab-name.md) (#123)`). Nothing else goes there, since a status
+  or a reason drifts from the file. Decisions waiting on the owner and the work
+  queue (what to pick up next) come first; the rest is grouped by area and
+  sorted by file name.
+- Each item is a file, `docs/backlog/<kebab-name>.md`, and its name is its id.
+  It has a title and a date and makes sense to somebody who wasn't there: what
+  is open, what it would take, the evidence in a line or two (a symbol, a test
+  name, a commit; no line numbers), and the options where it waits on a
+  decision. Past about 40 lines, part of it belongs in a topic doc or a plan.
+- The change that closes an item deletes its file and its line in the same
+  commit, and cuts a partly done one down to what is left. No item is marked
+  done. What is worth keeping moves to the topic doc first. Search code, tests
+  and docs for the name, and fix what cites it.
+- Topic docs hold everything else worth keeping: measurements, diagnosis, known
+  limits, decisions made, and ideas declined with the reason. Where no doc owns
+  the topic, create `docs/<kebab-topic>.md`, and list it in `docs/README.md`,
+  the main list, if there is one; declined ideas without a topic go to
+  `docs/declined.md`. Each fact has one home, and other places link to it. A
+  topic doc keeps what still binds or explains the code today; the rest is in
+  `git log`.
+- AGENTS.md links the topic docs an agent needs, from the rule each explains, or
+  in a line of its own that says when to read it (`docs/<topic>.md`: before
+  changing …), and `docs/README.md` where there is one. The links go in the
+  repository's own part, and the change that adds, moves or renames such a doc
+  updates them.
+- Check an item against the tree before carrying it forward, and delete what no
+  longer holds.
+- The session that orchestrates the work prunes the backlog at each release, and
+  when its list no longer fits on a page or two: a reader checks each item
+  against the tree and proposes delete, move or trim; a writer applies it, moves
+  first; a reviewer checks that nothing open was lost, above all in long items
+  with one open point at the end. Moves, deletes and trims land in separate
+  commits.
+- `docs/plan/README.md` lists each plan, linked to its file, with its status.
+  Delete a plan when it is completed, and retire it the same way when only a few
+  of its items are still open, which move to the backlog first. Either way, what
+  it established goes to the topic's doc, and its line in the list is marked
+  done, without the link.
+- A repository still on `docs/backlog.md` or `docs/plan/00-index.md` is
+  converted in a change of its own: each open item gets a file, facts worth
+  keeping move to topic docs, the rest is deleted, and `00-index.md` becomes
+  `README.md`. Until then, new items go in the old file.
+- Only the backlog and open plans cite a plan's slice ids: code, tests, names
+  and lasting docs outlive the plan. Existing citations go when their file is
+  touched.
+
 ### Docs
 
-- `docs/backlog.md` holds open work, open decisions, and what was settled or
-  declined with the reason. Delete an entry when it ships, name symbols rather
-  than line numbers, and state the evidence.
-- Plans live in `docs/plan/`, listed in `docs/plan/00-index.md`. Delete a plan
-  when it ships: leftovers go to the backlog, what it established to the doc
-  that owns the topic, and its index line is marked done.
 - Update every doc that describes what a change touched, in the same commit.
 - A move changes no wording beyond the references it makes wrong, and lands
   apart from content edits.
@@ -257,12 +320,13 @@ For repositories that have them.
   `.env`. `tikr --config <file> --check` validates a config and exits before
   loading credentials or starting bots. `--clear` cancels every open order and
   flattens every position on the account.
-- Mainnet writes need `TIKR_BINANCE_ENABLE_MAINNET=1`,
-  `TIKR_HL_ENABLE_MAINNET=1` or `TIKR_MEXC_ENABLE_MAINNET=1` (adapter module
-  docs). Keep every Binance and MEXC write function `pub(crate)` with a
-  `WritePermit` parameter, which only the crate's `gate` module makes: callers
-  write through `BinanceClient` or `MexcClient`. `--clear` on mainnet without
-  the flag is refused.
+- [docs/order-rules.md](docs/order-rules.md): read it before changing anything
+  that places, replaces, cancels or closes an order, starts or stops a bot, or
+  logs around a request. It holds the mainnet write gate, what a failed or
+  unanswered request does, the exit and stop rules and the position cap.
+- [docs/testnet-drill.md](docs/testnet-drill.md): run it before live use, and
+  after the refactor slices the plan names. [docs/README.md](docs/README.md)
+  lists every doc.
 - Never log `api_key` or `key_material` (`tikr-binance` module docs). `.env` and
   `keys/` are gitignored.
 

@@ -27,7 +27,7 @@ ignore = [
   { id = "RUSTSEC-2026-0387", reason = "transitive via alloy-signer; no alloy release off crypto-bigint 0.5 yet" },
   # chrono: marked unmaintained, no patched release. Pulled in only by
   # polars-arrow (tikr's own crates use jiff), so it stays until polars moves
-  # off chrono (see docs/backlog.md).
+  # off chrono (see docs/backlog/advisories-waiting-upstream.md).
   { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no fix; only polars-arrow still pulls it in" },
   # curve25519-dalek 4.1.3: wrong scalar multiplication in its AVX-512
   # backend. Its build.rs sets `--cfg nightly` only on a nightly rustc, and
@@ -39,7 +39,7 @@ ignore = [
   # Fixed only in curve25519-dalek 5.1.0 or later: ed25519-dalek 3 allows
   # ^5.0.0, and 5.0.0 is still affected, so the lockfile must resolve 5.1.0+.
   # Drop this ignore once tikr-binance is on ed25519-dalek 3 with that (see
-  # docs/backlog.md).
+  # docs/backlog/ed25519-dalek-3.md).
   { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend is nightly-only and tikr builds on stable; fix needs ed25519-dalek 3 with curve25519-dalek 5.1.0+" },
 ]
 
