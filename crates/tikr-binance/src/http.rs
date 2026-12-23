@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use reqwest::Response;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tikr_venue::VenueError;
+use tikr_venue::{VenueError, quotable};
 
 use crate::errors::parse_binance_error_code;
 use crate::outcome::unknown;
@@ -44,6 +44,12 @@ const DEFAULT_RATE_LIMIT_MS: u64 = 1_000;
 /// Default backoff for an 418 IP auto-ban with no `Retry-After` — bans are
 /// minutes, not seconds, so don't hammer the edge with 1s retries.
 pub(crate) const DEFAULT_IP_BAN_MS: u64 = 60_000;
+
+/// A request that got no response, keeping the transport's error as its source
+/// and dropping the URL: it carries the signature or the listen key.
+pub(crate) fn network_err(e: reqwest::Error) -> VenueError {
+    VenueError::Network(std::io::Error::other(e.without_url()))
+}
 
 /// Read + validate a Binance REST response, returning the raw body text on a
 /// 2xx status. Maps throttling / error statuses to typed [`VenueError`]s so a
@@ -110,7 +116,7 @@ pub(crate) async fn read_body(resp: Response) -> Result<String, VenueError> {
     // gateway giving up on the backend. Overload (-1008) comes with a 503:
     // nothing here confirms it was never carried out, so it is unknown too.
     if status.is_server_error() || code == 408 {
-        let snippet: String = text.chars().take(200).collect();
+        let snippet: String = quotable(&text).chars().take(200).collect();
         return Err(unknown(format!("binance HTTP {code}: {snippet}")));
     }
 
@@ -122,7 +128,7 @@ pub(crate) async fn read_body(resp: Response) -> Result<String, VenueError> {
     {
         return Err(err);
     }
-    let snippet: String = text.chars().take(200).collect();
+    let snippet: String = quotable(&text).chars().take(200).collect();
     Err(VenueError::Rejected {
         reason: format!("binance HTTP {code}: {snippet}"),
     })

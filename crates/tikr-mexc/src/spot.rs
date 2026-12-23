@@ -8,7 +8,7 @@
 use reqwest::Client as HttpClient;
 use serde_json::Value;
 use tikr_core::{QuoteId, Side};
-use tikr_venue::VenueError;
+use tikr_venue::{VenueError, quotable};
 use tracing::info;
 use uuid::Uuid;
 
@@ -33,8 +33,10 @@ pub struct SpotBookTicker {
     pub ask_qty: tikr_core::Decimal,
 }
 
+/// A request that got no response, keeping the transport's error as its source
+/// and dropping the URL: a signed one carries the signature.
 fn network_err(e: reqwest::Error) -> VenueError {
-    VenueError::Network(std::io::Error::other(e.to_string()))
+    VenueError::Network(std::io::Error::other(e.without_url()))
 }
 
 /// MEXC returns errors as `{"code": N, "msg": "..."}`. Map to VenueError.
@@ -46,7 +48,7 @@ fn try_parse_error(body: &Value) -> Option<VenueError> {
     let msg = body
         .get("msg")
         .and_then(Value::as_str)
-        .unwrap_or("(no msg)");
+        .map_or("(no msg)", quotable);
     Some(VenueError::Rejected {
         reason: format!("mexc error (code {code}): {msg}"),
     })
@@ -85,10 +87,7 @@ fn cancel_outcome(status: u16, retry_after: Option<&str>, body: &[u8]) -> Result
 async fn check_response(resp: reqwest::Response) -> Result<Value, VenueError> {
     let status = resp.status().as_u16();
     let retry_after = retry_after_of(&resp);
-    let body = resp
-        .bytes()
-        .await
-        .map_err(|e| VenueError::Network(std::io::Error::other(e.to_string())))?;
+    let body = resp.bytes().await.map_err(network_err)?;
     check_response_impl(status, retry_after.as_deref(), &body)
 }
 
@@ -107,7 +106,15 @@ fn check_response_impl(
     }
 
     if !(200..300).contains(&status) {
-        let text = String::from_utf8_lossy(body);
+        // A `{code,msg}` body keeps its code where its message is left out.
+        let said = serde_json::from_slice::<Value>(body)
+            .ok()
+            .filter(|body| body.get("msg").is_some())
+            .and_then(|body| try_parse_error(&body));
+        let text = match said {
+            Some(VenueError::Rejected { reason }) => reason,
+            _ => quotable(&String::from_utf8_lossy(body)).to_string(),
+        };
         let context = if text.len() > 512 {
             let end = text
                 .char_indices()
@@ -117,7 +124,7 @@ fn check_response_impl(
                 .unwrap_or(0);
             format!("{}...", &text[..end])
         } else {
-            text.to_string()
+            text
         };
         return Err(VenueError::Rejected {
             reason: format!("HTTP {status}: {context}"),

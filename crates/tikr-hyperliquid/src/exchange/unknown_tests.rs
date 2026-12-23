@@ -209,6 +209,21 @@ async fn a_venue_that_was_never_reached_got_nothing() {
     assert!(matches!(result, Err(VenueError::Network(_))), "{result:?}");
 }
 
+#[tokio::test]
+async fn a_request_with_no_answer_does_not_name_its_url() {
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let refused = format!("http://{}", free.local_addr().unwrap());
+    drop(free);
+    for url in [refused, listener(Reply::Drop).await] {
+        let error = client(url.clone())
+            .cancel_order("BTC", 7)
+            .await
+            .unwrap_err();
+        let text = format!("{error}\n{error:#}\n{error:?}");
+        assert!(!text.contains(&url), "{text}");
+    }
+}
+
 fn venue(url: String) -> Hyperliquid {
     let mut venue = Hyperliquid::with_config(HyperliquidConfig::default());
     venue.exchange = Some(client(url));

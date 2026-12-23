@@ -85,6 +85,28 @@ pub(crate) async fn listener(replies: Vec<Reply>) -> (String, Seen) {
     (url, seen)
 }
 
+/// A local WebSocket server that answers the first frame with `reply`, if it
+/// has one, and then says nothing.
+pub(crate) async fn ws_replying(reply: Option<&'static str>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        if let Some(reply) = reply {
+            ws.next().await;
+            ws.send(Message::Text(reply.into())).await.unwrap();
+        }
+        std::future::pending::<()>().await;
+    });
+    url
+}
+
+/// `error` as `{e}`, `{e:#}` and `{e:?}` show it.
+pub(crate) fn shown(error: &VenueError) -> String {
+    format!("{error}\n{error:#}\n{error:?}")
+}
+
 pub(crate) fn client(rest_url: String, timeout: Duration) -> BinanceClient {
     let info = serde_json::from_str(r#"{"symbols":[{"symbol":"BTCUSDT","filters":[]}]}"#).unwrap();
     BinanceClient {
@@ -1041,4 +1063,89 @@ async fn a_replaced_order_is_cancelled_by_the_id_it_had() {
         seen[2].contains(&format!("origClientOrderId={coid}&")),
         "{seen:?}"
     );
+}
+
+/// Every kind of signed request, each failing.
+async fn signed_failures(client: &BinanceClient) -> Vec<VenueError> {
+    let one = Size(Decimal::ONE);
+    let price = Price(Decimal::from(101));
+    client
+        .quote_symbols
+        .lock()
+        .unwrap()
+        .insert(order(7), ("BTCUSDT".into(), "coid".into()));
+    vec![
+        client.quote(intent(100)).await.unwrap_err(),
+        client
+            .reduce_only_limit(&symbol(), Side::Ask, price, one)
+            .await
+            .unwrap_err(),
+        client
+            .market_close(&symbol(), Side::Ask, one)
+            .await
+            .unwrap_err(),
+        client
+            .requote(order(7), intent(100), NONE_FILLED)
+            .await
+            .unwrap_err(),
+        client.cancel(order(7)).await.unwrap_err(),
+        client.cancel_all(&symbol()).await.unwrap_err(),
+        client.position(&symbol()).await.unwrap_err(),
+        client.futures_balance("USDT").await.unwrap_err(),
+        client.convert("USDT", "BNB", "10.00").await.unwrap_err(),
+        client.open_orders(&symbol()).await.unwrap_err(),
+        client.fills_since(&symbol(), 0).await.unwrap_err(),
+        client
+            .order_status(&symbol(), ClientId(QuoteId::new()))
+            .await
+            .unwrap_err(),
+    ]
+}
+
+/// Nothing of a request that was never sent, or never answered, names what
+/// signed it.
+#[tokio::test]
+async fn no_signed_request_that_fails_shows_its_signature_or_key() {
+    let (dropping, _) = listener(vec![Reply::Drop]).await;
+    for url in [NO_REST.to_string(), dropping] {
+        let mut client = client(url, Duration::from_secs(5));
+        client.api_key = "madeup-api-key".into();
+        client.key_material = BinanceKeyMaterial::Hmac {
+            secret: "madeup-secret".into(),
+        };
+        let mut errors = signed_failures(&client).await;
+        // Spot writes go by functions of their own.
+        client.env = BinanceEnv::SpotTestnet;
+        errors.push(client.quote(intent(100)).await.unwrap_err());
+        errors.push(client.cancel(order(7)).await.unwrap_err());
+        errors.push(client.cancel_all(&symbol()).await.unwrap_err());
+        for error in errors {
+            let text = shown(&error);
+            assert!(!text.contains("signature="), "{text}");
+            assert!(!text.contains("madeup"), "{text}");
+        }
+    }
+}
+
+/// A gateway's error page can quote the request back, signature and all.
+#[tokio::test]
+async fn an_error_page_that_quotes_a_signed_request_is_left_out() {
+    const PAGE: &str = "no upstream for /fapi/v2/positionRisk?symbol=BTCUSDT&signature=0badc0de";
+    for status in ["502 Bad Gateway", "400 Bad Request"] {
+        let (client, _) = serving(vec![Reply::Answer(status, PAGE)]).await;
+        let text = shown(&client.position(&symbol()).await.unwrap_err());
+        assert!(!text.contains("0badc0de"), "{text}");
+        assert!(text.contains(&status[..3]), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn an_error_message_that_quotes_a_request_is_left_out() {
+    const SAID: &str = r#"{"code":-1022,"msg":"bad request: ?signature=0badc0de"}"#;
+    for status in ["200 OK", "400 Bad Request"] {
+        let (client, _) = serving(vec![Reply::Answer(status, SAID)]).await;
+        let text = shown(&client.position(&symbol()).await.unwrap_err());
+        assert!(!text.contains("0badc0de"), "{text}");
+        assert!(text.contains("-1022"), "{text}");
+    }
 }

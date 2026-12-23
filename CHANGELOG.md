@@ -8,6 +8,9 @@ All notable changes to this project will be documented in this file. Follows
 
 ### Breaking
 
+- `tikr_binance::load_credentials_from_env`, `load_credentials_from_file` and
+  `load_key_material_from_env` return the new `CredentialError` in place of a
+  `String`.
 - `FillSim::unmark_manager` is removed. A manager order's mark is now kept after
   the order is gone, and the oldest marks are forgotten.
 - `tikr_venue::QuoteIntent` has a new field, `reduce_only`. Every place that
@@ -136,6 +139,18 @@ All notable changes to this project will be documented in this file. Follows
 
 ### Fixed
 
+- Secrets could reach the log. A request that got no answer logged its URL,
+  which held the signature of a signed Binance or MEXC request (`bagboy`), and
+  for a failed listenKey keepalive the whole listen key, which reads the
+  account's orders and fills. Every start of the futures user stream logged the
+  key's first characters, and `RUST_LOG=trace` the whole key, the API key and
+  logon signatures. A failed alert webhook logged its URL. A wrong value of
+  `TIKR_BINANCE_*_KEY_TYPE` or `*_PRIVATE_KEY_PATH` was repeated in the error,
+  and a venue's reply could be quoted with what the request had sent. Old log
+  files may hold any of these: delete them, or keep them private. Stopping every
+  bot for over an hour lets a logged listen key expire. A webhook URL, or a key
+  put into the wrong variable, does not expire: replace it if an old log was
+  shared.
 - A bot could trade with no position cap: from its start until the first account
   poll with `order_balance_pct = "0"` or on a USDC account, for as long as the
   polls failed, and again once the wallet read empty. A flat bot now shows

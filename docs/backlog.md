@@ -376,11 +376,13 @@ no Binance spot path. `bagboy` trades MEXC spot.
     `layered-grid` counts a refill as placed when it emits it, so it loses that
     one.
   - A poll that fails leaves the last cap in force, however old.
-- **Request errors carry secrets.** `network_err` in Binance `spot` keeps the
-  text of `reqwest::Error`, which ends with the request URL, signature included.
-  `keepalive_listen_key` does the same with the listen key, which lasts 60
-  minutes, and its error is logged. MEXC's `network_err` does it with signed
-  URLs, and `bagboy` logs them. Read in the reqwest source.
+- **Secrets in logs: what is not covered.** (2026-12-24.) Read.
+  - `run_spot` starts tracing with `fmt::init`, so `RUST_LOG=trace` logs the
+    WebSocket library's request lines and frames there, the API key and
+    signature of a `session.logon` included. `tikr` holds that library at info.
+  - A venue's reply is left out of an error where it names `signature=`,
+    `listenKey=` or an API key header. A secret echoed under another name is not
+    seen. Whether any venue echoes a request is not verified.
 
 ## Small defects
 

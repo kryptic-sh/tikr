@@ -6,9 +6,10 @@ F13 now (2026-12-23). F0 and F1 are in progress on `fix/live-orders`, F3 on
 `fix/replace-path`, F6 on `fix/order-mirror`, F14 on `fix/amend-quantity`, F7 on
 `fix/cancel-all-exit`, F15 on `fix/runner-order-fills`, F8 on
 `fix/bagger-orders`, F9 on `fix/shutdown-orders`, F10 and F13 on
-`fix/mainnet-gate`, F11 on `fix/start-cap`; nothing else is done. The rules are
-in [AGENTS.md](../../AGENTS.md): "File size", "Finding a seam", "Splitting is a
-move", "Rust" and "Naming". All figures were measured at `0dc8a03`.
+`fix/mainnet-gate`, F11 on `fix/start-cap`, F12 on `fix/error-text`; nothing
+else is done. The rules are in [AGENTS.md](../../AGENTS.md): "File size",
+"Finding a seam", "Splitting is a move", "Rust" and "Naming". All figures were
+measured at `0dc8a03`.
 
 This code places live orders, so the order of work is fixed:
 
@@ -173,12 +174,8 @@ are **not** renamed: old files on disk would load with data missing.
 - **Errors matched by text.** `runner` classifies `format!("{e:?}")` by `-5022`,
   `Post Only`, `RateLimited`, `-4400` and `Quantitative Rules`, in three places.
   The adapter returns a `VenueError` variant instead.
-- **Errors lose their source.** `network_err` in `futs`, Binance `spot` and
-  Hyperliquid `exchange` turns `reqwest::Error` into a string. On signed Binance
-  requests the string holds the URL with its signature. F12.
-- **String errors in a library.** The credential loaders in `tikr-binance`
-  return `Result<_, String>`. They get a typed error (F12). The same type in the
-  `compare` and `record_binance` binaries is left.
+- **String errors in binaries.** `compare` and `record_binance` return
+  `Result<_, String>`. Left.
 - **Panics on input.** `split_symbol_assets` in `bagboy` slices config text by
   byte. `StaticGrid::new` asserts on config values. Both become errors at load.
   The fixed keymap `unwrap`s in `tui.rs` become `expect` with the reason. There
@@ -231,7 +228,7 @@ on a planted change before it counts.
 ## Fixes first
 
 This is the gate before slice 1. The numbers rank the risk, worst first;
-[the backlog](../backlog.md) describes each bug. Build order: F0, F1, then F12.
+[the backlog](../backlog.md) describes each bug. Build order: F0, then F1.
 
 **F0. Test seams.** No behaviour change; the existing tests pass unchanged.
 
@@ -470,7 +467,7 @@ F3 on `fix/unknown-outcome`, F4 on `fix/rejected-exit`, F2 on `fix/sweep-exit`,
 F5 on `fix/replace-path`, F6 on `fix/order-mirror`, F14 on `fix/amend-quantity`,
 F7 on `fix/cancel-all-exit`, F15 on `fix/runner-order-fills`, F8 on
 `fix/bagger-orders`, F9 on `fix/shutdown-orders`, F10 and F13 on
-`fix/mainnet-gate`, F11 on `fix/start-cap`.
+`fix/mainnet-gate`, F11 on `fix/start-cap`, F12 on `fix/error-text`.
 
 ## Left alone
 

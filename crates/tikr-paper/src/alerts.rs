@@ -250,7 +250,9 @@ impl AlertSink for WebhookSink {
             .json(&body)
             .send()
             .await
-            .map_err(|e| AlertError::Http(e.to_string()))?;
+            // A webhook's URL is its credential. Debug, as Display says nothing
+            // of the cause.
+            .map_err(|e| AlertError::Http(format!("{:?}", e.without_url())))?;
         if !resp.status().is_success() {
             return Err(AlertError::Http(format!(
                 "non-2xx status: {}",
@@ -336,6 +338,23 @@ mod tests {
             matches!(r2, Err(AlertError::Deduped)),
             "second call should be deduped, got {r2:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_webhook_does_not_name_its_url() {
+        let sink = WebhookSink::new(
+            "http://127.0.0.1:1/hooks/madeup-webhook-token".into(),
+            WebhookFormat::Slack,
+        );
+        let e = sink
+            .send(Alert::Halt {
+                reason: "test".into(),
+            })
+            .await
+            .unwrap_err();
+        let text = format!("{e}\n{e:#}\n{e:?}");
+        assert!(!text.contains("madeup-webhook-token"), "{text}");
+        assert!(text.contains("Connect"), "{text}");
     }
 
     #[tokio::test]

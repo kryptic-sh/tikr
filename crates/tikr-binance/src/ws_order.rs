@@ -39,7 +39,7 @@ use ed25519_dalek::SigningKey;
 use futures::SinkExt;
 use futures::stream::StreamExt;
 use tikr_core::{QuoteId, Side, TimeInForce};
-use tikr_venue::VenueError;
+use tikr_venue::{VenueError, quotable};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
@@ -48,7 +48,7 @@ use uuid::Uuid;
 
 use crate::BinanceEnv;
 use crate::amend::still_resting;
-use crate::errors::parse_binance_error_code;
+use crate::errors::{code_and_msg, parse_binance_error_code};
 use crate::gate::WritePermit;
 use crate::http::DEFAULT_IP_BAN_MS;
 use crate::outcome::unknown;
@@ -376,7 +376,8 @@ async fn wait_for_string_id_ack_inner(
             Some(Ok(Message::Text(txt))) => {
                 let v: serde_json::Value = serde_json::from_str(&txt).map_err(|e| {
                     VenueError::Internal(Box::new(std::io::Error::other(format!(
-                        "ws order: non-JSON frame waiting for {method}: {e}: {txt}"
+                        "ws order: non-JSON frame of {} bytes waiting for {method}: {e}",
+                        txt.len()
                     ))))
                 })?;
                 let id = v.get("id").and_then(serde_json::Value::as_str);
@@ -388,10 +389,10 @@ async fn wait_for_string_id_ack_inner(
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(0);
                 if status != 200 {
+                    // Never the whole reply: a logon's holds the API key.
                     let err_msg = v
                         .get("error")
-                        .map(|e| e.to_string())
-                        .unwrap_or_else(|| txt.clone());
+                        .map_or_else(|| "no error given".to_string(), code_and_msg);
                     return Err(VenueError::Rejected {
                         reason: format!("{method} failed (status {status}): {err_msg}"),
                     });
@@ -481,7 +482,7 @@ async fn actor_loop(
                             let v: serde_json::Value = match serde_json::from_str(&txt) {
                                 Ok(v) => v,
                                 Err(e) => {
-                                    warn!(error = %e, frame = %txt, "ws order: non-JSON frame");
+                                    warn!(error = %e, bytes = txt.len(), "ws order: non-JSON frame");
                                     continue;
                                 }
                             };
@@ -563,7 +564,7 @@ fn interpret_response(v: serde_json::Value) -> Result<serde_json::Value, VenueEr
         .get("error")
         .and_then(|e| e.get("msg"))
         .and_then(serde_json::Value::as_str)
-        .unwrap_or("unknown WS-API error");
+        .map_or("unknown WS-API error", quotable);
     // As over REST, a 5xx or 408 does not say what became of the request
     // (overload, -1008, among them: nothing here confirms it was never carried
     // out). Neither does a reply with no error code.
@@ -905,5 +906,53 @@ mod tests {
     #[test]
     fn tif_post_only_is_gtx() {
         assert_eq!(tif_to_str(TimeInForce::PostOnly), "GTX");
+    }
+
+    /// A refusal, or a reply that is no JSON, can hold what the logon sent.
+    #[tokio::test]
+    async fn a_refused_logon_does_not_quote_the_reply() {
+        use crate::outcome::tests::{shown, ws_replying};
+        for reply in [
+            r#"{"id":"tikr-wsorder-logon","status":401,"result":{"apiKey":"madeup-api-key"}}"#,
+            "apiKey=madeup-api-key",
+        ] {
+            let url = ws_replying(Some(reply)).await;
+            let key = SigningKey::from_bytes(&[7; 32]);
+            let error = WsOrderClient::connect_url(url, "madeup-api-key", key)
+                .await
+                .unwrap_err();
+            let text = shown(&error);
+            assert!(!text.contains("madeup-api-key"), "{text}");
+            assert!(text.contains("session.logon"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_logon_leaves_out_a_message_that_quotes_it() {
+        use crate::outcome::tests::{shown, ws_replying};
+        let reply = r#"{"id":"tikr-wsorder-logon","status":401,"error":{"code":-1022,"msg":"signature=0badc0de"}}"#;
+        let url = ws_replying(Some(reply)).await;
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let error = WsOrderClient::connect_url(url, "key", key)
+            .await
+            .unwrap_err();
+        let text = shown(&error);
+        assert!(!text.contains("0badc0de"), "{text}");
+        assert!(text.contains("-1022"), "{text}");
+    }
+
+    /// A 5xx does not go by the code, and still quotes no request.
+    #[test]
+    fn a_reply_message_that_quotes_a_request_is_left_out() {
+        for status in [400, 503] {
+            let reply = serde_json::json!({
+                "status": status,
+                "error": { "code": -1008, "msg": "signature=0badc0de" },
+            });
+            let error = interpret_response(reply).unwrap_err();
+            let text = format!("{error} {error:?}");
+            assert!(!text.contains("0badc0de"), "{text}");
+            assert!(text.contains("-1008"), "{text}");
+        }
     }
 }

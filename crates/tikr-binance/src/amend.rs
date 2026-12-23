@@ -17,8 +17,7 @@ use tikr_core::{Decimal, Size};
 use tikr_venue::{OrderState, VenueError};
 
 use crate::BinanceClient;
-use crate::futs::network_err;
-use crate::http::read_json;
+use crate::http::{network_err, read_json};
 use crate::outcome::parse_order_state;
 use crate::sign::append_auth_dispatch;
 

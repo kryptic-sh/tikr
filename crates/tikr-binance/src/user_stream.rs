@@ -56,6 +56,8 @@ use tracing::{Instrument, debug, info, warn};
 use uuid::Uuid;
 
 use crate::BinanceEnv;
+use crate::errors::code_and_msg;
+use crate::http::network_err;
 use crate::sign::{BinanceKeyMaterial, sign_query_ed25519, timestamp_ms};
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -75,13 +77,17 @@ pub async fn mint_listen_key(
     env: BinanceEnv,
     api_key: &str,
 ) -> Result<String, VenueError> {
-    let url = listen_key_url(env);
+    mint_at(http, listen_key_url(env), api_key).await
+}
+
+/// [`mint_listen_key`] at `url`.
+async fn mint_at(http: &HttpClient, url: &str, api_key: &str) -> Result<String, VenueError> {
     let resp = http
         .post(url)
         .header("X-MBX-APIKEY", api_key)
         .send()
         .await
-        .map_err(|e| VenueError::Network(std::io::Error::other(e.to_string())))?;
+        .map_err(network_err)?;
 
     // `read_json` maps 429/418/403 to RateLimited (honoring Retry-After) and
     // other non-2xx to typed errors, so an HTML error body never reaches the
@@ -92,8 +98,10 @@ pub async fn mint_listen_key(
         .get("listenKey")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| {
+            // Not the whole reply: it may hold the key in another shape.
             VenueError::Internal(Box::new(std::io::Error::other(format!(
-                "mint_listen_key: missing listenKey in response: {body}"
+                "mint_listen_key: missing listenKey in response ({})",
+                code_and_msg(&body)
             ))))
         })?;
 
@@ -107,13 +115,22 @@ pub async fn keepalive_listen_key(
     api_key: &str,
     listen_key: &str,
 ) -> Result<(), VenueError> {
-    let url = format!("{}?listenKey={listen_key}", listen_key_url(env));
+    keepalive_at(http, listen_key_url(env), api_key, listen_key).await
+}
+
+/// [`keepalive_listen_key`] at `url`.
+async fn keepalive_at(
+    http: &HttpClient,
+    url: &str,
+    api_key: &str,
+    listen_key: &str,
+) -> Result<(), VenueError> {
     let resp = http
-        .put(&url)
+        .put(format!("{url}?listenKey={listen_key}"))
         .header("X-MBX-APIKEY", api_key)
         .send()
         .await
-        .map_err(|e| VenueError::Network(std::io::Error::other(e.to_string())))?;
+        .map_err(network_err)?;
 
     // A keepalive failure (e.g. 400 "listenKey does not exist") must surface
     // as an error — swallowing it leaves the stream silently dead until the
@@ -289,13 +306,17 @@ async fn wait_for_ack_inner(
             Some(Ok(Message::Text(txt))) => {
                 let v: serde_json::Value = serde_json::from_str(&txt).map_err(|e| {
                     VenueError::Internal(Box::new(std::io::Error::other(format!(
-                        "WS-API non-JSON frame waiting for {method}: {e}: {txt}"
+                        "WS-API non-JSON frame of {} bytes waiting for {method}: {e}",
+                        txt.len()
                     ))))
                 })?;
                 let id = v.get("id").and_then(serde_json::Value::as_str);
                 if id != Some(expected_id) {
                     // Not our response — could be an early event; skip.
-                    debug!(frame = %txt, "WS-API: skipping non-matching frame while waiting for {method}");
+                    debug!(
+                        bytes = txt.len(),
+                        "WS-API: skipping non-matching frame while waiting for {method}"
+                    );
                     continue;
                 }
                 let status = v
@@ -303,10 +324,10 @@ async fn wait_for_ack_inner(
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(0);
                 if status != 200 {
+                    // Never the whole reply: a logon's holds the API key.
                     let err_msg = v
                         .get("error")
-                        .map(|e| e.to_string())
-                        .unwrap_or_else(|| txt.clone());
+                        .map_or_else(|| "no error given".to_string(), code_and_msg);
                     return Err(VenueError::Rejected {
                         reason: format!("{method} failed (status {status}): {err_msg}"),
                     });
@@ -608,18 +629,15 @@ async fn subscribe_futures_user_data_stream(
     shutdown_rx: Option<watch::Receiver<bool>>,
     bnb_price_rx: Option<watch::Receiver<Decimal>>,
 ) -> Result<mpsc::UnboundedReceiver<Fill>, VenueError> {
-    let listen_key = mint_listen_key(&http, env, &api_key).await?;
-    let ws_url = format!("{}/{}", ws_base_url(env), listen_key);
-    let key_prefix: String = listen_key.chars().take(8).collect();
-    info!(
-        env = ?env,
-        symbol_filter = %symbol_filter,
-        ws_base = ws_base_url(env),
-        listen_key_prefix = %key_prefix,
-        "userDataStream (futures): connecting WS"
-    );
-
-    let stream = open_user_data_ws(&ws_url).await?;
+    let (listen_key, stream) = open_futures_stream(
+        &http,
+        env,
+        &api_key,
+        &symbol_filter,
+        listen_key_url(env),
+        ws_base_url(env),
+    )
+    .await?;
     info!(
         env = ?env,
         symbol_filter = %symbol_filter,
@@ -629,7 +647,7 @@ async fn subscribe_futures_user_data_stream(
     let (tx, rx) = mpsc::unbounded_channel::<Fill>();
 
     // Share the current listenKey between the WS task and keepalive task.
-    let shared_key: Arc<Mutex<String>> = Arc::new(Mutex::new(listen_key.clone()));
+    let shared_key: Arc<Mutex<String>> = Arc::new(Mutex::new(listen_key));
 
     // Keepalive task: PUT every 20 min. When `shutdown_rx` is provided
     // the loop exits on signal; otherwise it runs forever (matches the
@@ -685,6 +703,28 @@ async fn subscribe_futures_user_data_stream(
     );
 
     Ok(rx)
+}
+
+/// Mint a listenKey at `mint_url` and connect to its stream under `ws_base`.
+/// The key is all it takes to read the account's orders and fills: it is
+/// logged in no part.
+async fn open_futures_stream(
+    http: &HttpClient,
+    env: BinanceEnv,
+    api_key: &str,
+    symbol_filter: &str,
+    mint_url: &str,
+    ws_base: &str,
+) -> Result<(String, WsStream), VenueError> {
+    let listen_key = mint_at(http, mint_url, api_key).await?;
+    info!(
+        env = ?env,
+        symbol_filter = %symbol_filter,
+        ws_base,
+        "userDataStream (futures): connecting WS"
+    );
+    let stream = open_user_data_ws(&format!("{ws_base}/{listen_key}")).await?;
+    Ok((listen_key, stream))
 }
 
 async fn open_user_data_ws(ws_url: &str) -> Result<WsStream, VenueError> {
@@ -1455,5 +1495,147 @@ mod tests {
             result.is_none(),
             "ack frame with no 'event' key must not produce a fill"
         );
+    }
+
+    use crate::outcome::tests::{Reply, listener, shown, ws_replying};
+
+    /// Made up, and what no error or log line may hold any part of.
+    const LISTEN_KEY: &str = "MadeUpListenKey0123456789abcdefghij";
+    const MINTED: &str = r#"{"listenKey":"MadeUpListenKey0123456789abcdefghij"}"#;
+    /// Nothing listens here.
+    const NOWHERE: &str = "http://127.0.0.1:9/fapi/v1/listenKey";
+
+    fn http() -> HttpClient {
+        HttpClient::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_keepalive_that_cannot_be_sent_names_no_listen_key() {
+        let (dropping, _) = listener(vec![Reply::Drop]).await;
+        for url in [NOWHERE, &dropping] {
+            let error = keepalive_at(&http(), url, "key", LISTEN_KEY)
+                .await
+                .unwrap_err();
+            let text = shown(&error);
+            assert!(!text.contains(LISTEN_KEY), "{text}");
+            assert!(!text.contains("listenKey="), "{text}");
+            // The cause stays.
+            assert!(
+                matches!(&error, VenueError::Network(e)
+                    if e.get_ref().is_some_and(|e| e.is::<reqwest::Error>())),
+                "{text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_keepalive_reply_that_quotes_the_request_is_left_out() {
+        const PAGE: &str = "bad request: /fapi/v1/listenKey?listenKey=MadeUpListenKey0123456789";
+        let (url, _) = listener(vec![Reply::Answer("400 Bad Request", PAGE)]).await;
+        let error = keepalive_at(&http(), &url, "key", LISTEN_KEY)
+            .await
+            .unwrap_err();
+        let text = shown(&error);
+        assert!(!text.contains("MadeUpListenKey"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_listen_key_reply_of_another_shape_is_not_quoted() {
+        const ODD: &str = r#"{"listen_key":"MadeUpListenKey0123456789abcdefghij"}"#;
+        let (url, _) = listener(vec![Reply::Answer("200 OK", ODD)]).await;
+        let text = shown(&mint_at(&http(), &url, "key").await.unwrap_err());
+        assert!(!text.contains(LISTEN_KEY), "{text}");
+        assert!(text.contains("missing listenKey"), "{text}");
+    }
+
+    /// The log lines written while this is read from.
+    #[derive(Clone, Default)]
+    struct Logged(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logged {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn no_part_of_the_listen_key_is_logged() {
+        let logged = Logged::default();
+        let writer = logged.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let (mint, _) = listener(vec![Reply::Answer("200 OK", MINTED)]).await;
+        let ws = ws_replying(None).await;
+        let env = BinanceEnv::FuturesTestnet;
+        let (key, _stream) = open_futures_stream(&http(), env, "key", "BTCUSDT", &mint, &ws)
+            .await
+            .unwrap();
+
+        assert_eq!(key, LISTEN_KEY);
+        let logged = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("connecting WS"), "{logged}");
+        assert!(!logged.contains(&LISTEN_KEY[..8]), "{logged}");
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_cannot_connect_names_no_listen_key() {
+        let (refusing, _) = listener(vec![Reply::Answer("403 Forbidden", "")]).await;
+        for base in [
+            "ws://127.0.0.1:9".to_string(),
+            refusing.replace("http", "ws"),
+        ] {
+            let error = open_user_data_ws(&format!("{base}/ws/{LISTEN_KEY}"))
+                .await
+                .unwrap_err();
+            let text = shown(&error);
+            assert!(!text.contains(LISTEN_KEY), "{text}");
+        }
+    }
+
+    /// A refusal, or a reply that is no JSON, can hold what the logon sent.
+    #[tokio::test]
+    async fn a_refused_spot_logon_does_not_quote_the_reply() {
+        for reply in [
+            r#"{"id":"tikr-logon-1","status":401,"result":{"apiKey":"madeup-api-key"}}"#,
+            "apiKey=madeup-api-key",
+        ] {
+            let url = ws_replying(Some(reply)).await;
+            let (mut stream, _) = connect_async(url).await.unwrap();
+            stream.send(Message::Text("logon".into())).await.unwrap();
+            let error = wait_for_ack(&mut stream, "tikr-logon-1", "session.logon")
+                .await
+                .unwrap_err();
+            let text = shown(&error);
+            assert!(!text.contains("madeup-api-key"), "{text}");
+            assert!(text.contains("session.logon"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_spot_logon_leaves_out_a_message_that_quotes_it() {
+        let reply = r#"{"id":"tikr-logon-1","status":401,"error":{"code":-1022,"msg":"signature=0badc0de"}}"#;
+        let url = ws_replying(Some(reply)).await;
+        let (mut stream, _) = connect_async(url).await.unwrap();
+        stream.send(Message::Text("logon".into())).await.unwrap();
+        let error = wait_for_ack(&mut stream, "tikr-logon-1", "session.logon")
+            .await
+            .unwrap_err();
+        let text = shown(&error);
+        assert!(!text.contains("0badc0de"), "{text}");
+        assert!(text.contains("-1022"), "{text}");
     }
 }

@@ -13,12 +13,20 @@
 //! not exist) are treated as idempotent success on the cancel path (caller
 //! checks [`is_cancel_idempotent`]).
 
-use tikr_venue::VenueError;
+use serde_json::Value;
+use tikr_venue::{VenueError, quotable};
+
+/// The code and message of an `error` object, for an error to hold.
+pub(crate) fn code_and_msg(error: &Value) -> String {
+    let msg = error["msg"].to_string();
+    format!("code {}, msg {}", error["code"], quotable(&msg))
+}
 
 /// Parse a Binance error code + message into a [`VenueError`].
 ///
 /// See locked decisions in #44 for the full mapping table.
 pub fn parse_binance_error_code(code: i32, msg: &str) -> VenueError {
+    let msg = quotable(msg);
     match code {
         // Timestamp / clock-drift errors.
         -1021 => VenueError::Rejected {

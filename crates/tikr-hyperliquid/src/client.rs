@@ -180,7 +180,7 @@ fn parse_order_status(body: &Value) -> Result<OrderState, VenueError> {
 }
 
 fn network_err(e: reqwest::Error) -> VenueError {
-    VenueError::Network(std::io::Error::other(e.to_string()))
+    VenueError::Network(std::io::Error::other(e.without_url()))
 }
 
 fn internal_err(e: reqwest::Error) -> VenueError {
@@ -218,6 +218,28 @@ mod tests {
         }
         let error = ask(Reply::Answer("400 Bad Request", "")).await;
         assert!(matches!(error, VenueError::Rejected { .. }), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_read_that_fails_keeps_its_cause_without_the_url() {
+        let client = HyperliquidClient {
+            http: HttpClient::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap(),
+            info_url: "http://127.0.0.1:9/info".into(),
+        };
+        let error = client.order_status("0x0", "0x1").await.unwrap_err();
+        assert!(
+            !format!("{error:?}").contains(&client.info_url),
+            "{error:?}"
+        );
+        assert!(
+            matches!(&error, VenueError::Network(e)
+                if e.get_ref().is_some_and(|e| e.is::<reqwest::Error>())),
+            "{error:?}"
+        );
     }
 
     #[test]

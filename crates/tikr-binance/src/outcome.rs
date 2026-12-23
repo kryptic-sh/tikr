@@ -9,8 +9,7 @@ use tikr_core::QuoteId;
 use tikr_venue::{OrderState, VenueError};
 use uuid::Uuid;
 
-use crate::futs::network_err;
-use crate::http::read_json;
+use crate::http::{network_err, read_json};
 use crate::sign::{BinanceKeyMaterial, append_auth_dispatch};
 
 /// A request that may or may not have been carried out.

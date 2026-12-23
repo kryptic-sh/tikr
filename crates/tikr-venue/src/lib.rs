@@ -193,6 +193,19 @@ impl VenueError {
     }
 }
 
+/// `reply` as an error may quote it. One that echoes a signed or listen key
+/// request, as a gateway's error page can, is left out: errors are logged.
+#[must_use]
+pub fn quotable(reply: &str) -> &str {
+    const SECRET_MARKS: [&str; 3] = ["signature=", "listenkey=", "-apikey"];
+    let lower = reply.to_ascii_lowercase();
+    if SECRET_MARKS.iter().any(|mark| lower.contains(mark)) {
+        "(reply left out: it quotes the request)"
+    } else {
+        reply
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Batch rate limit
 // ---------------------------------------------------------------------------
@@ -548,5 +561,26 @@ mod tests {
     fn quote_id_round_trip() {
         let q = QuoteId::new();
         assert_eq!(q, QuoteId::from_uuid(q.0));
+    }
+
+    #[test]
+    fn a_reply_that_quotes_a_request_is_not_quotable() {
+        for reply in [
+            "GET /api/v3/account?timestamp=1&signature=0badc0de",
+            "PUT /fapi/v1/listenKey?listenKey=madeup",
+            "x-mbx-apikey: madeup",
+            "X-MEXC-APIKEY: madeup",
+        ] {
+            assert!(!quotable(reply).contains("0badc0de"), "{reply}");
+            assert!(!quotable(reply).contains("madeup"), "{reply}");
+        }
+        // Binance's own wording, which names no secret.
+        for reply in [
+            "Invalid API-key, IP, or permissions for action.",
+            "Signature for this request is not valid.",
+            "This listenKey does not exist.",
+        ] {
+            assert_eq!(quotable(reply), reply);
+        }
     }
 }

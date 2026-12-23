@@ -51,6 +51,7 @@
 #![deny(missing_docs)]
 
 mod amend;
+mod credentials;
 pub mod depth_stream;
 pub mod errors;
 pub mod exchange_info;
@@ -70,6 +71,7 @@ pub mod user_stream;
 /// Persistent authenticated WebSocket order client for Binance USD-M Futures.
 pub mod ws_order;
 
+pub use credentials::CredentialError;
 pub use sign::BinanceKeyMaterial;
 
 use async_trait::async_trait;
@@ -874,7 +876,7 @@ impl Venue for BinanceClient {
             .get(&url)
             .send()
             .await
-            .map_err(|e| VenueError::Network(std::io::Error::other(e.to_string())))?;
+            .map_err(crate::http::network_err)?;
         // `read_json` maps 429/418/403 to RateLimited so callers back off
         // instead of seeing an opaque serde error on an HTML error body.
         let body: serde_json::Value = crate::http::read_json(resp).await?;
@@ -1924,12 +1926,13 @@ impl Venue for BinanceClient {
 /// look for `TIKR_BINANCE_SPOT_*` first; for futures we look for
 /// `TIKR_BINANCE_FUTURES_*` first. Either falls back to plain `TIKR_BINANCE_*`
 /// so a single-product .env still works without changes.
-pub fn load_credentials_from_env(env: BinanceEnv) -> Result<(String, String), String> {
-    let key = env_with_product_fallback(env, "API_KEY")
-        .ok_or_else(|| format!("{} (or fallback) not set", product_var(env, "API_KEY")))?;
-    let secret = env_with_product_fallback(env, "API_SECRET")
-        .ok_or_else(|| format!("{} (or fallback) not set", product_var(env, "API_SECRET")))?;
-    Ok((key, secret))
+pub fn load_credentials_from_env(env: BinanceEnv) -> Result<(String, String), CredentialError> {
+    let required = |suffix: &str| {
+        env_with_product_fallback(env, suffix).ok_or_else(|| CredentialError::NotSet {
+            var: product_var(env, suffix),
+        })
+    };
+    Ok((required("API_KEY")?, required("API_SECRET")?))
 }
 
 /// Look up an env var, trying the product-specific name first
@@ -1948,22 +1951,27 @@ pub fn product_var(env: BinanceEnv, suffix: &str) -> String {
 }
 
 /// Load API key + HMAC secret from a key file (`key:secret` single line).
-pub fn load_credentials_from_file(path: &std::path::Path) -> Result<(String, String), String> {
-    let content =
-        std::fs::read_to_string(path).map_err(|e| format!("key-file {}: {}", path.display(), e))?;
+pub fn load_credentials_from_file(
+    path: &std::path::Path,
+) -> Result<(String, String), CredentialError> {
+    let file = || format!("key-file {}", path.display());
+    let content = std::fs::read_to_string(path).map_err(|source| CredentialError::Unreadable {
+        file: file(),
+        source,
+    })?;
     let line = content.trim();
     let mut parts = line.splitn(2, ':');
-    let key = parts
-        .next()
-        .filter(|s| !s.is_empty())
-        .ok_or("key-file: empty key")?
-        .to_string();
-    let secret = parts
-        .next()
-        .filter(|s| !s.is_empty())
-        .ok_or("key-file: missing ':secret' part")?
-        .to_string();
-    Ok((key, secret))
+    let mut part = |fault: &'static str| {
+        parts
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| CredentialError::Malformed {
+                file: file(),
+                fault,
+            })
+    };
+    Ok((part("empty key")?, part("missing ':secret' part")?))
 }
 
 /// Load [`BinanceKeyMaterial`] from environment variables.
@@ -1981,7 +1989,7 @@ pub fn load_credentials_from_file(path: &std::path::Path) -> Result<(String, Str
 pub fn load_key_material_from_env(
     env: BinanceEnv,
     ed25519_key_file: Option<&std::path::Path>,
-) -> Result<BinanceKeyMaterial, String> {
+) -> Result<BinanceKeyMaterial, CredentialError> {
     let key_type = env_with_product_fallback(env, "KEY_TYPE")
         .unwrap_or_else(|| "hmac".to_string())
         .to_lowercase();
@@ -1989,37 +1997,43 @@ pub fn load_key_material_from_env(
     match key_type.as_str() {
         "hmac" => {
             let secret = env_with_product_fallback(env, "API_SECRET").ok_or_else(|| {
-                format!(
-                    "{} (or fallback) not set (required for HMAC)",
-                    product_var(env, "API_SECRET")
-                )
+                CredentialError::NoHmacSecret {
+                    var: product_var(env, "API_SECRET"),
+                }
             })?;
             Ok(BinanceKeyMaterial::Hmac { secret })
         }
         "ed25519" => {
-            let path = if let Some(p) = ed25519_key_file {
-                p.to_path_buf()
+            // A path out of a variable is named by the variable: what was put
+            // there may be the key itself.
+            let (path, file) = if let Some(p) = ed25519_key_file {
+                (p.to_path_buf(), format!("Ed25519 PEM file {}", p.display()))
             } else {
-                env_with_product_fallback(env, "PRIVATE_KEY_PATH")
-                    .map(std::path::PathBuf::from)
-                    .ok_or_else(|| {
-                        format!(
-                            "Ed25519 key path required: \
-                             --ed25519-key-file or {} (or fallback)",
-                            product_var(env, "PRIVATE_KEY_PATH")
-                        )
-                    })?
+                let var = product_var(env, "PRIVATE_KEY_PATH");
+                let file = format!("the Ed25519 PEM file that {var} (or fallback) names");
+                let path = env_with_product_fallback(env, "PRIVATE_KEY_PATH")
+                    .ok_or(CredentialError::NoKeyPath { var })?;
+                (std::path::PathBuf::from(path), file)
             };
-            let pem = std::fs::read_to_string(&path)
-                .map_err(|e| format!("Ed25519 PEM file {}: {e}", path.display()))?;
-            let signing_key = sign::load_ed25519_from_pem(&pem)
-                .map_err(|e| format!("Ed25519 PEM parse: {e:?}"))?;
-            Ok(BinanceKeyMaterial::Ed25519 { signing_key })
+            let pem = match std::fs::read_to_string(&path) {
+                Ok(pem) => pem,
+                Err(source) => return Err(CredentialError::Unreadable { file, source }),
+            };
+            match sign::load_ed25519_from_pem(&pem) {
+                Ok(signing_key) => Ok(BinanceKeyMaterial::Ed25519 { signing_key }),
+                Err(e) => Err(CredentialError::BadPem {
+                    file,
+                    // Its variant says a venue rejected something: none did.
+                    reason: match e {
+                        VenueError::Rejected { reason } => reason,
+                        other => other.to_string(),
+                    },
+                }),
+            }
         }
-        other => Err(format!(
-            "Unknown {}: {other} (expected hmac|ed25519)",
-            product_var(env, "KEY_TYPE")
-        )),
+        _ => Err(CredentialError::UnknownKeyType {
+            var: product_var(env, "KEY_TYPE"),
+        }),
     }
 }
 

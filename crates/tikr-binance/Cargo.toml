@@ -31,6 +31,7 @@ hex = "0.4"
 ed25519-dalek = { version = "2", features = ["pkcs8", "pem"] }
 base64 = "0.22"
 rust_decimal = { version = "1", features = ["serde-with-str"] }
+thiserror = "2"
 
 [dev-dependencies]
 tikr-paper = "0.1"

@@ -20,7 +20,7 @@ use uuid::Uuid;
 use crate::errors::{is_cancel_idempotent, parse_binance_error_code};
 use crate::exchange_info::ExchangeInfoResponse;
 use crate::gate::WritePermit;
-use crate::http::{read_json, read_typed};
+use crate::http::{network_err, read_json, read_typed};
 use crate::outcome::{send_err, unknown};
 use crate::sign::{BinanceKeyMaterial, append_auth_dispatch};
 
@@ -245,8 +245,4 @@ pub async fn get_exchange_info(
 fn extract_error_code(body: &Value) -> Option<i32> {
     let code = body.get("code")?.as_i64()? as i32;
     if code < 0 { Some(code) } else { None }
-}
-
-pub(crate) fn network_err(e: reqwest::Error) -> VenueError {
-    VenueError::Network(std::io::Error::other(e.to_string()))
 }

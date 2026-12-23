@@ -974,7 +974,7 @@ pub fn oid_from_quote_id(id: QuoteId) -> u64 {
 // ---------------------------------------------------------------------------
 
 pub(crate) fn network_err(e: reqwest::Error) -> VenueError {
-    VenueError::Network(std::io::Error::other(e.to_string()))
+    VenueError::Network(std::io::Error::other(e.without_url()))
 }
 
 /// A request that may or may not have been carried out.
@@ -991,7 +991,7 @@ fn send_err(e: reqwest::Error) -> VenueError {
     if e.is_connect() || e.is_builder() {
         network_err(e)
     } else {
-        unknown(format!("no response: {e:?}"))
+        unknown(format!("no response: {:?}", e.without_url()))
     }
 }
 
