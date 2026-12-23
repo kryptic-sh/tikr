@@ -61,6 +61,9 @@
 //!   exit waits, at the first delay. No take-profit is placed while a resting
 //!   exit waits here, and one that rests is cancelled. It comes back once no
 //!   exit waits, also where the exit was given up.
+//! - While the bagger empties the bag ([`crate::bagger_order`]) no resting exit
+//!   goes out or is asked for, and no order without the flag is held. A full
+//!   flatten takes the exit's place, and gives way to none.
 //! - An exit priced when asked ([`crate::exit_due`]) is flagged and does not
 //!   replace a flagged one. None is asked for while a close is held, or for
 //!   dust.
@@ -252,7 +255,7 @@ impl Slot {
 }
 
 /// A post-only order the book moved through before it arrived.
-fn is_post_only_race(error: &VenueError) -> bool {
+pub(crate) fn is_post_only_race(error: &VenueError) -> bool {
     let VenueError::Rejected { reason } = error else {
         return false;
     };
@@ -553,7 +556,11 @@ impl LiveDispatch {
                 if rests_against(&intent, market.position) {
                     self.exits.maker.put(intent);
                 }
-            } else if let Some(exit) = self.unflagged_exit(&intent, market) {
+            } else if !self.flattening
+                && let Some(exit) = self.unflagged_exit(&intent, market)
+            {
+                // Not while the bagger empties the bag: it would be no more
+                // than an order of a grid that was cancelled.
                 keep_nearest(&mut nearest, exit, ());
             }
         }
@@ -715,7 +722,7 @@ impl LiveDispatch {
         fill_sim: &mut FillSim,
         market: &Market<'_>,
     ) {
-        if self.cooling() {
+        if self.cooling() || self.flattening {
             return;
         }
         let slot = &mut self.exits.maker;

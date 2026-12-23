@@ -128,6 +128,9 @@ pub(crate) struct LiveDispatch {
     pub(crate) exits: HeldExits,
     pub(crate) unknown: UnknownOrders,
     pub(crate) exit_due: ExitDue,
+    /// The bagger is emptying the bag: the strategy gets no new order and no
+    /// resting exit out until it is flat ([`crate::bagger_order`]).
+    pub(crate) flattening: bool,
     /// Orders whose replace the venue never got, and when each is tried again.
     requote_waits: HashMap<QuoteId, Backoff>,
 }
@@ -147,6 +150,7 @@ impl LiveDispatch {
             exits: HeldExits::default(),
             unknown: UnknownOrders::default(),
             exit_due: ExitDue::default(),
+            flattening: false,
             requote_waits: HashMap::new(),
         }
     }
@@ -266,6 +270,9 @@ impl LiveDispatch {
                     }
                     self.requote(run, venue, fill_sim, market).await;
                 }
+                // Nothing of the strategy's rests while the bagger empties
+                // the bag, and this would take its order.
+                Action::CancelAll if self.flattening => self.exits.maker.withdraw(),
                 Action::CancelAll => self.cancel_all(venue, fill_sim, market).await,
                 Action::NoOp => {}
             }
@@ -288,12 +295,14 @@ impl LiveDispatch {
             Some("close not yet filled")
         } else if self.unknown.withholds() {
             Some("order outcome unknown")
+        } else if self.flattening {
+            Some("bagger flattening the bag")
         } else {
             None
         }
     }
 
-    async fn cancel_all<V: Venue>(
+    pub(crate) async fn cancel_all<V: Venue>(
         &mut self,
         venue: &V,
         fill_sim: &mut FillSim,
@@ -421,7 +430,7 @@ impl LiveDispatch {
         fill_sim: &mut FillSim,
         market: &Market<'_>,
     ) {
-        if self.cooling() {
+        if self.cooling() || self.flattening {
             self.hold_skipped(run.into_iter().map(|(_, intent)| intent), market);
             return;
         }
@@ -569,6 +578,7 @@ impl LiveDispatch {
                     self.exits.maker.hold(intent);
                     continue;
                 } else if self.cooling()
+                    || self.flattening
                     || self.exits.maker.standing() != Standing::Clear
                     || self.unknown.exit_open(intent.side)
                 {

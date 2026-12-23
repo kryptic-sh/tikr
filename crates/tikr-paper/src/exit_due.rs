@@ -70,6 +70,8 @@ impl LiveDispatch {
             // No order can close dust: a strategy that took it in would only
             // try to.
             || position.abs() < min_qty
+            // The bagger is emptying the bag.
+            || self.flattening
             // There is nothing to price an exit from yet.
             || ctx.latest_book.bids.is_empty()
             || ctx.latest_book.asks.is_empty()

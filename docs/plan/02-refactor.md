@@ -4,10 +4,10 @@ Status: **in progress**. The owner asked for the plan and approved fixing F1 to
 F13 now (2026-12-23). F0 and F1 are in progress on `fix/live-orders`, F3 on
 `fix/unknown-outcome`, F4 on `fix/rejected-exit`, F2 on `fix/sweep-exit`, F5 on
 `fix/replace-path`, F6 on `fix/order-mirror`, F14 on `fix/amend-quantity`, F7 on
-`fix/cancel-all-exit`, F15 on `fix/runner-order-fills`; nothing else is done.
-The rules are in [AGENTS.md](../../AGENTS.md): "File size", "Finding a seam",
-"Splitting is a move", "Rust" and "Naming". All figures were measured at
-`0dc8a03`.
+`fix/cancel-all-exit`, F15 on `fix/runner-order-fills`, F8 on
+`fix/bagger-orders`; nothing else is done. The rules are in
+[AGENTS.md](../../AGENTS.md): "File size", "Finding a seam", "Splitting is a
+move", "Rust" and "Naming". All figures were measured at `0dc8a03`.
 
 This code places live orders, so the order of work is fixed:
 
@@ -230,7 +230,7 @@ on a planted change before it counts.
 ## Fixes first
 
 This is the gate before slice 1. The numbers rank the risk, worst first;
-[the backlog](../backlog.md) describes each bug. Build order: F0, F1, then F8 to
+[the backlog](../backlog.md) describes each bug. Build order: F0, F1, then F9 to
 F12; F13 at any time.
 
 **F0. Test seams.** No behaviour change; the existing tests pass unchanged.
@@ -277,7 +277,7 @@ F12; F13 at any time.
   reads the position again too.
 - If that cancel fails, keep retrying both and log an error each time. "Unknown
   order" on the cancel may mean the exit filled: read the position again first.
-- The same rule covers `market_close` (the bagger in F8, `--clear`, the rampage
+- The same rule covers `market_close` (the bagger, `--clear`, the rampage
   flattens).
 - Check on testnet that a stop is accepted while a reduce-only exit rests: that
   -2022 also means a conflict with resting orders comes from a search summary,
@@ -287,18 +287,6 @@ F12; F13 at any time.
   exposure follows. A dust close goes out with its side locked. With a resting
   exit, a failed cancel and a -2022 reply, the log shows the cancel and then the
   stop, in that order. A flat position sends nothing more.
-
-**F8. Bagger orders pile up, and a flatten keeps the grid.**
-
-- Trigger: a second bagger trigger while its order rests; a live full flatten.
-- Cost: more of the bag is offered than meant, and the resting grid refills a
-  bag just closed.
-- Fix: one bagger order at a time, cancelled before it is replaced. Keep the id
-  until the cancel is confirmed, and check for a fill. Commit state on fill, not
-  on placement. A live full flatten cancels the grid, as paper mode does. Bagger
-  orders are manager orders. One cancelled for a held exit stays committed: a
-  periodic or lock trim waits until its next trigger.
-- Test: C.
 
 **F9. Orders stay on the book after shutdown.**
 
@@ -528,7 +516,8 @@ touches `sign.rs`, which no slice moves; a polars update touches `replay.rs` and
 can go before or after slice 7. F0 and F1 are in progress on `fix/live-orders`,
 F3 on `fix/unknown-outcome`, F4 on `fix/rejected-exit`, F2 on `fix/sweep-exit`,
 F5 on `fix/replace-path`, F6 on `fix/order-mirror`, F14 on `fix/amend-quantity`,
-F7 on `fix/cancel-all-exit`, F15 on `fix/runner-order-fills`.
+F7 on `fix/cancel-all-exit`, F15 on `fix/runner-order-fills`, F8 on
+`fix/bagger-orders`.
 
 ## Left alone
 

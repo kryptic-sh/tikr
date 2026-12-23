@@ -113,6 +113,23 @@ All notable changes to this project will be documented in this file. Follows
 
 ### Fixed
 
+- A live bot's bagger now has one order out at a time, and a full flatten takes
+  the resting grid off the book. In maker mode each trigger placed another
+  reduce-only order beside the last, and a full flatten left the grid to fill
+  the bag again. The order is now cancelled before it is replaced, a trim counts
+  as made once its size has filled instead of when it is sent, what a part
+  filled one left is offered again, and one refused, cancelled or unanswered is
+  sent again later. The bagger's order and the take-profit together offer no
+  more than the position. A full flatten cancels every order first, as paper
+  runs drop them, and sends no new order or resting exit of the strategy until
+  the position is flat or the trigger is gone, when a maker order of it is
+  cancelled; stops still go out. A full flatten that is refused or fails lets
+  them go until the next try. An average take-profit the market has passed was
+  refused as post-only try after try: it now rests at the ask (the bid for a
+  short) and follows it. A taker flatten does not wait for a cancel, also one
+  that was rate limited; a maker one does. A trim gives way to a resting exit
+  that waits to be sent. A restart still forgets what had filled of a trim.
+  Nothing needs setting; paper and backtest runs are unchanged.
 - A live bot no longer takes a fill of its take-profit or of a bagger order for
   one of its strategy's own. Such a fill made `rsi-mr` forget its position, so
   what was left had no stop and no timeout; `ladder-reentry`, `layered-grid` and

@@ -25,7 +25,7 @@ use crate::unknown::tests::unanswered;
 use crate::unknown::{LOOKUP_TRIES, Origin};
 
 /// Cancels everything on the book updates with these numbers.
-struct Canceller(Vec<u64>);
+pub(crate) struct Canceller(pub(crate) Vec<u64>);
 
 impl Strategy for Canceller {
     type Config = ();
@@ -53,7 +53,7 @@ impl Strategy for Canceller {
 }
 
 /// Sends one stop for the whole bag, on the first book update.
-struct Stopper(bool);
+pub(crate) struct Stopper(pub(crate) bool);
 
 impl Strategy for Stopper {
     type Config = ();
@@ -97,24 +97,24 @@ fn holding(updates: u64) -> MockVenue {
 }
 
 /// What a test reaches on the venue and the stream while the runner trades.
-struct Desk {
+pub(crate) struct Desk {
     start: Instant,
     position: Arc<Mutex<Decimal>>,
-    resting: Arc<Mutex<Vec<OpenOrder>>>,
+    pub(crate) resting: Arc<Mutex<Vec<OpenOrder>>>,
     trades: Arc<Mutex<Vec<Fill>>>,
-    limits: Arc<Mutex<Vec<(QuoteId, Decimal)>>>,
+    pub(crate) limits: Arc<Mutex<Vec<(QuoteId, Decimal)>>>,
     closes: Arc<Mutex<Vec<QuoteId>>>,
-    log: Arc<Mutex<Vec<Call>>>,
-    fills: mpsc::UnboundedSender<Fill>,
+    pub(crate) log: Arc<Mutex<Vec<Call>>>,
+    pub(crate) fills: mpsc::UnboundedSender<Fill>,
 }
 
 impl Desk {
-    async fn at(&self, millis: u64) {
+    pub(crate) async fn at(&self, millis: u64) {
         sleep_until(self.start + Duration::from_millis(millis)).await;
     }
 
     /// The id of the take-profit sent `nth`, from 0.
-    fn take_profit(&self, nth: usize) -> QuoteId {
+    pub(crate) fn take_profit(&self, nth: usize) -> QuoteId {
         self.limits.lock().unwrap()[nth].0
     }
 
@@ -124,27 +124,27 @@ impl Desk {
     }
 
     /// The venue's position is now `size`.
-    fn holds(&self, size: Decimal) {
+    pub(crate) fn holds(&self, size: Decimal) {
         *self.position.lock().unwrap() = size;
     }
 }
 
 /// What the runner did.
-struct Ran {
-    log: Vec<Call>,
-    limits: Vec<(QuoteId, Decimal)>,
+pub(crate) struct Ran {
+    pub(crate) log: Vec<Call>,
+    pub(crate) limits: Vec<(QuoteId, Decimal)>,
     reconciles: u32,
 }
 
 impl Ran {
     /// The size of each take-profit sent.
-    fn sizes(&self) -> Vec<Decimal> {
+    pub(crate) fn sizes(&self) -> Vec<Decimal> {
         self.limits.iter().map(|(_, size)| *size).collect()
     }
 }
 
 /// Run `strategy` for `seconds`, while `acts` changes the venue.
-async fn run(
+pub(crate) async fn run(
     venue: MockVenue,
     strategy: impl Strategy,
     tune: impl FnOnce(&mut RunnerConfig),
@@ -207,7 +207,7 @@ async fn run(
 }
 
 /// A sale of `size` by the order `id`, as trade 7.
-fn sold(id: QuoteId, size: Decimal, is_full: bool) -> Fill {
+pub(crate) fn sold(id: QuoteId, size: Decimal, is_full: bool) -> Fill {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     Fill {
         quote_id: id,
@@ -223,11 +223,11 @@ fn sold(id: QuoteId, size: Decimal, is_full: bool) -> Fill {
     }
 }
 
-fn one() -> Decimal {
+pub(crate) fn one() -> Decimal {
     Decimal::ONE
 }
 
-fn tenths(n: i64) -> Decimal {
+pub(crate) fn tenths(n: i64) -> Decimal {
     Decimal::new(n, 1)
 }
 
@@ -501,9 +501,9 @@ async fn a_take_profit_of_the_old_bag_does_not_stand_for_the_new_one() {
 
 /// Sends a resting exit for the whole bag on the book update with this number,
 /// after a cancel-all if told to.
-struct Exiter {
-    at: u64,
-    cancel_first: bool,
+pub(crate) struct Exiter {
+    pub(crate) at: u64,
+    pub(crate) cancel_first: bool,
 }
 
 impl Strategy for Exiter {

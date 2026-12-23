@@ -133,7 +133,8 @@ pub struct BaggerConfig {
     /// bps` beyond the average entry (long → `avg×(1+bps)`, short → `avg×(1−bps)`)
     /// and sell `avg_tp_frac` of the bag when the mark reaches it. The companion
     /// to `avg_chase` — flushes the averaged-down bag on a small reversal toward
-    /// the entry. Ungated, profit-only. `0` off.
+    /// the entry. Live, where the market has passed that price, the order rests
+    /// at its own side's touch and follows it. Ungated, profit-only. `0` off.
     pub avg_tp_bps: Decimal,
     /// Fraction of the bag sold on each avg-take-profit trigger. Default `0.5`.
     /// Only used when `avg_tp_bps > 0`.
@@ -395,7 +396,8 @@ impl BaggerState {
     }
 
     /// Apply a decision's deferred state mutation. Call ONLY after the
-    /// flatten actually executed (backtest fill synthesized / live send Ok).
+    /// flatten actually executed (backtest fill synthesized / live order
+    /// filled).
     pub fn commit(&mut self, commit: FlattenCommit) {
         match commit {
             FlattenCommit::None => {}
@@ -550,7 +552,8 @@ impl BaggerState {
         // avg±bps price (the runner computes the exact price from `avg` + the
         // configured bps). Profit-only (long needs mark > avg, short mark < avg).
         // The companion to avg-chase: flushes the averaged-down bag on a small
-        // reversal toward entry. `taker:false` → the runner rests GTX/post-only.
+        // reversal toward entry. `taker:false` → the runner rests GTX/post-only,
+        // live at the touch where the market has passed the price.
         if cfg.avg_tp_bps > Decimal::ZERO && avg_price > Decimal::ZERO && mark_price > Decimal::ZERO
         {
             let bps = cfg.avg_tp_bps / Decimal::from(10_000);

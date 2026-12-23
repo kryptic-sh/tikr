@@ -281,13 +281,42 @@ no Binance spot path. `bagboy` trades MEXC spot.
   - The exit placed again beside a partly filled take-profit puts two
     reduce-only orders above the position. Whether Binance takes it is not
     verified; refused, it is held and the take-profit gives way.
-  - A bagger maker order is now hidden from the strategy, which no longer
-    cancels it with its own. A held exit that finds it on its side has it
-    cancelled, and the bagger counts that trim as made.
-- **Bagger orders pile up.** Each bagger trigger places a new reduce-only limit
-  in maker mode without cancelling the last, marks its id and drops it, and
-  commits its state on placement, not on fill. A live full flatten leaves the
-  grid resting.
+- **Bagger orders: what is not covered.** (2026-12-24.) Read, with unit tests;
+  not run on a venue (`bagger_order.rs`).
+  - All of it is in memory. A restart cancels the order, forgets what had filled
+    of a trim, and starts the periodic timer and the ratchets afresh.
+  - A trim counts as made once its size has filled, by the fill reports or by
+    what the position lost with none told, so a grid sale in that time counts
+    too. A position read that lags a fill the stream has not delivered lets the
+    next order offer that fill's size again; reduce-only bounds it.
+  - A taker order goes out without waiting for the maker order it replaces to be
+    confirmed cancelled, or behind one that got no answer: for a moment both may
+    fill, and a taker trim then sells more than it was for.
+  - A full flatten holds the strategy for as long as its order rests or has had
+    no answer and its trigger lasts. While the venue refuses it, the grid is
+    cancelled and placed again with each try, at most one per
+    `BAGGER_FLATTEN_COOLDOWN_NS`, longer apart as the wait grows, and no longer
+    for a post-only race. A maker order is moved to the touch at most once per
+    `BAGGER_FLATTEN_COOLDOWN_NS`, and its trigger being gone is seen as seldom.
+  - A strategy that places its orders once, not on each book, has none after a
+    full flatten, as in paper runs.
+  - A trim gives way to a waiting resting exit, a full flatten to none. A trim
+    cancelled for one stamps nothing, so its trigger stays due; the plan for
+    this fix had it stay committed until the next trigger, but nothing was sold.
+    None goes out while the exit waits. Once the exit rests, a trim may go
+    beside it as soon as the cooldown since the last send has passed, which may
+    be at once: two reduce-only orders above the position, as with the
+    take-profit.
+  - An average take-profit the market has passed rests at its touch, so it can
+    fill far from `avg ± avg_tp_bps`, on the profit side. It is looked at before
+    most other triggers, and none after it is looked at while it is due, its
+    order resting or not. The runner does not know the tick, so an order can be
+    replaced at the same wire price once per `BAGGER_FLATTEN_COOLDOWN_NS` while
+    the touch sits on the tick its price is rounded to.
+  - A refused order makes only its own trigger wait, up to `RETRY_MAX`, and the
+    wait is forgotten when another trigger's order fails.
+  - A taker flatten goes out right after its own cancel met a rate limit; one
+    that comes due while the venue is already limiting waits it out.
 - **Bots leave orders resting on shutdown.** README.md says they cancel them.
   The runner passes `on_shutdown` actions only to the mirror, and neither the
   supervisor nor rampage cancels (a comment in rampage says so on purpose).

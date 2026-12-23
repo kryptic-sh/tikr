@@ -36,6 +36,7 @@
 
 pub mod alerts;
 pub mod bagger;
+mod bagger_order;
 mod dispatch;
 mod exit_due;
 mod held_exit;
@@ -45,6 +46,7 @@ pub mod multi;
 pub mod probe;
 pub mod report;
 pub mod runner;
+mod runner_order;
 pub mod spawn;
 pub mod state;
 mod take_profit;

@@ -30,7 +30,7 @@ use tikr_core::{
 };
 use tikr_risk::{RiskContext, RiskDecision, RiskGate};
 use tikr_strategy::{Strategy, StrategyContext};
-use tikr_venue::{OrderState, QuoteId, QuoteIntent, Venue};
+use tikr_venue::{QuoteId, QuoteIntent, Venue};
 use tokio::sync::{mpsc, watch};
 // Tokio's clock, not the standard one: a test with paused time can move it past
 // the cooldowns.
@@ -38,8 +38,8 @@ use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use crate::bagger_order::{BAGGER_FLATTEN_COOLDOWN_NS, BaggerOrder};
 use crate::dispatch::{LiveDispatch, Market};
-use crate::held_exit::close_at_market;
 use crate::take_profit::TakeProfit;
 use crate::unknown::Origin;
 
@@ -52,7 +52,7 @@ const RECONCILE_LOOKBACK: Duration = Duration::from_secs(120);
 
 /// Positions closer than this are the same one: float noise. Real drift (a
 /// missed fill) is always much larger.
-const POSITION_NOISE: Decimal = Decimal::from_parts(1, 0, 0, false, 8);
+pub(crate) const POSITION_NOISE: Decimal = Decimal::from_parts(1, 0, 0, false, 8);
 
 /// Current wall-clock time in nanoseconds since the UNIX epoch. Live-only
 /// helper for the fill-reconciliation window; the backtest path never calls
@@ -892,22 +892,14 @@ where
     // The reconciliation replayed a fill of the runner's own order, which the
     // strategy has not been told of.
     let mut runner_fill_replayed = false;
-    // What to commit if a maker flatten that got no answer turns out placed.
-    let mut unanswered_flatten: Option<crate::bagger::FlattenCommit> = None;
 
     // Bagger: runner-level inventory-risk flatten. Runs in both live + backtest.
     let bagger_cfg = config.bagger;
     let bagger_enabled = bagger_cfg.enabled();
     let mut bagger_state = crate::bagger::BaggerState::default();
-    // Debounce between bagger flatten *actions*, applied in BOTH live and
-    // backtest so the two behave identically. Live needs it because a reduce
-    // order fills asynchronously (order → user-stream → tracker lags 200ms–2s),
-    // so without it the bagger re-fires every intervening event (log spam +
-    // stacked orders). Backtest applies the fill synchronously, but a PARTIAL
-    // reducer (avg-TP, buying-power cut, wallet bracket) still leaves a non-zero
-    // bag that would re-fire every tick — so the same window keeps backtest a
-    // faithful model of the live rate-limit.
-    const BAGGER_FLATTEN_COOLDOWN_NS: u64 = 10_000_000_000; // 10s
+    // Paper and backtest runs debounce bagger flattens here, live ones in
+    // `BaggerOrder`, which also holds the one order out at a time.
+    let mut bagger_order = BaggerOrder::default();
     let mut last_bagger_flatten_ns: u64 = 0;
     // Session count of bagger flatten actions + the active target (label, value)
     // for the TUI account sidebar. Target is constant for the run.
@@ -1395,18 +1387,17 @@ where
                 // event BEFORE the strategy reacts — a full flatten cancels the
                 // resting grid so the strategy re-seeds clean at the current
                 // touch this same tick (mirrors the liquidation path). Active in
-                // both live and backtest.
-                for (state, _) in live.unknown.take_settled(Origin::Bagger) {
-                    if matches!(state, OrderState::Resting(_) | OrderState::Filled(_))
-                        && let Some(commit) = unanswered_flatten.take()
-                    {
-                        bagger_flattens = bagger_flattens.saturating_add(1);
-                        bagger_state.commit(commit);
-                    }
+                // both live and backtest; live, the fill comes later, and the
+                // strategy is held until then (`bagger_order`).
+                if let Some(commit) = bagger_order.take_done() {
+                    bagger_flattens = bagger_flattens.saturating_add(1);
+                    bagger_state.commit(commit);
                 }
                 if bagger_enabled && last_mark.0 > Decimal::ZERO {
                     let pos_now = tracker.snapshot();
                     let size = pos_now.size.0;
+                    // The live decision and its price.
+                    let mut want = None;
                     if size != Decimal::ZERO {
                         let avg = pos_now.avg_entry.0;
                         let mark = last_mark.0;
@@ -1432,22 +1423,30 @@ where
                             .as_ref()
                             .map(|rx| *rx.borrow())
                             .unwrap_or(Decimal::ZERO);
-                        if let Some(d) = bagger_state.evaluate(
-                            &bagger_cfg,
-                            crate::bagger::GuardInput {
-                                pos_size: size,
-                                pos_notional,
-                                unrealized,
-                                balance,
-                                leverage: bagger_leverage,
-                                avg_price: avg,
-                                mark_price: mark,
-                                order_notional,
-                                now_ns: ts.0,
-                            },
-                        ) {
+                        let input = crate::bagger::GuardInput {
+                            pos_size: size,
+                            pos_notional,
+                            unrealized,
+                            balance,
+                            leverage: bagger_leverage,
+                            avg_price: avg,
+                            mark_price: mark,
+                            order_notional,
+                            now_ns: ts.0,
+                        };
+                        let mut decision = bagger_state.evaluate(&bagger_cfg, input);
+                        if live_mode {
+                            decision = crate::bagger_order::pick(
+                                bagger_state,
+                                &bagger_cfg,
+                                input,
+                                decision,
+                            );
+                        }
+                        if let Some(d) = decision {
                             // Price for the reduce. The avg-take-profit rests at
-                            // `avg ± avg_tp_bps` (post-only, relative to entry);
+                            // `avg ± avg_tp_bps` (post-only, relative to entry),
+                            // or live at its touch where that is further out;
                             // every other mechanism uses the reducing-side touch
                             // (taker crosses the spread, maker rests at its touch).
                             let avg_tp_px = if d.reason == "avg TP" && avg > Decimal::ZERO {
@@ -1466,164 +1465,114 @@ where
                                 (Side::Bid, true) => current_book.asks.first().map(|l| l.price.0),
                                 (Side::Bid, false) => current_book.bids.first().map(|l| l.price.0),
                             });
-                            let qty = d.qty.min(size.abs());
-                            let full_flatten = qty >= size.abs();
-                            // Cooldown applies in BOTH modes so backtest models
-                            // the live rate-limit: a partial reducer (avg-TP,
-                            // buying-power cut, wallet bracket) can't re-fire every
-                            // tick. Live also needs it for async fill latency.
-                            if qty > Decimal::ZERO
-                                // A venue that asked for no more requests gets
-                                // none, and the flatten stays due.
-                                && !live.cooling()
-                                // A stop waits for no maker order.
-                                && (d.taker || !live.unknown.holds(Origin::Bagger))
+                            let touch = touch.filter(|p| *p > Decimal::ZERO);
+                            if live_mode {
+                                // The market may have passed an avg take-profit's
+                                // price, where a post-only order is refused: it
+                                // rests at its own touch then, and follows it.
+                                want = touch.map(|px| {
+                                    let px = match (avg_tp_px, d.side) {
+                                        (None, _) => px,
+                                        (Some(_), Side::Ask) => current_book
+                                            .asks
+                                            .first()
+                                            .map_or(px, |l| px.max(l.price.0)),
+                                        (Some(_), Side::Bid) => current_book
+                                            .bids
+                                            .first()
+                                            .map_or(px, |l| px.min(l.price.0)),
+                                    };
+                                    (d, px)
+                                });
+                            } else if let Some(px) = touch
+                                && d.qty > Decimal::ZERO
+                                // A partial reducer (avg-TP, buying-power cut,
+                                // wallet bracket) leaves a bag that would
+                                // re-fire every tick: the same window as live
+                                // keeps a backtest faithful to it.
                                 && ts.0.saturating_sub(last_bagger_flatten_ns)
                                     >= BAGGER_FLATTEN_COOLDOWN_NS
-                                && let Some(px) = touch.filter(|p| *p > Decimal::ZERO)
                             {
+                                let qty = d.qty.min(size.abs());
+                                let full_flatten = qty >= size.abs();
                                 last_bagger_flatten_ns = ts.0;
-                                if !live_mode {
-                                    // Backtest: synthesize the close fill (taker
-                                    // or maker fee), then apply it. On a full
-                                    // flatten, drop the resting grid so it reseeds.
-                                    let fee_bps = if d.taker {
-                                        Decimal::from(fill_sim.taker_bps())
-                                    } else {
-                                        Decimal::from(fill_sim.maker_bps())
-                                    };
-                                    let notional = (px * qty).round_dp(8);
-                                    let fee =
-                                        (notional * fee_bps / Decimal::from(10_000)).round_dp(8);
-                                    let fill = Fill {
-                                        quote_id: QuoteId::new(),
-                                        price: Price(px),
-                                        size: tikr_core::Size(qty),
-                                        fee_asset: symbol.quote.clone(),
-                                        fee_amount: fee,
-                                        fee_quote: Notional(fee),
-                                        side: d.side,
-                                        ts,
-                                        is_full: true,
-                                        trade_id: None,
-                                    };
-                                    if full_flatten {
-                                        fill_sim.drop_quotes_for(&symbol);
-                                    }
-                                    bagger_flattens = bagger_flattens.saturating_add(1);
-                                    info!(
-                                        reason = d.reason,
-                                        side = ?d.side,
-                                        qty = %qty,
-                                        px = %px,
-                                        unrealized = %unrealized.round_dp(4),
-                                        "bagger flatten"
-                                    );
-                                    apply_fill(
-                                        fill,
-                                        &mut tracker,
-                                        &mut risk_gate,
-                                        &mut fills_emitted,
-                                        &mut full_fills,
-                                        &mut partial_fills,
-                                        &mut buy_fills,
-                                        &mut sell_fills,
-                                        &mut buy_volume,
-                                        &mut sell_volume,
-                                        &mut fill_rate,
-                                        alert_sink.as_deref(),
-                                        &symbol,
-                                    )
-                                    .await;
-                                    // Ratchet/timer state commits only on
-                                    // actual execution — see FlattenCommit.
-                                    bagger_state.commit(d.commit);
+                                // Backtest: synthesize the close fill (taker
+                                // or maker fee), then apply it. On a full
+                                // flatten, drop the resting grid so it reseeds.
+                                let fee_bps = if d.taker {
+                                    Decimal::from(fill_sim.taker_bps())
                                 } else {
-                                    // Live: real reduce. Taker = market_close;
-                                    // maker = reduce-only limit (GTX post-only) at
-                                    // the touch / avg±bps. The resulting stream
-                                    // fill updates the tracker; the resting grid is
-                                    // reconciled by the sweep. The send result is
-                                    // logged — a swallowed reject is what made
-                                    // earlier flattens "log but never flatten".
-                                    let send = if d.taker {
-                                        let (cancelled, result) = close_at_market(
-                                            &venue,
-                                            &symbol,
-                                            d.side,
-                                            tikr_core::Size(qty),
-                                        )
-                                        .await;
-                                        live.forget_cancelled(cancelled, &mut fill_sim, &symbol);
-                                        result
-                                    } else {
-                                        venue
-                                            .reduce_only_limit(
-                                                &symbol,
-                                                d.side,
-                                                Price(px),
-                                                tikr_core::Size(qty),
-                                            )
-                                            .await
-                                            .map(Some)
-                                    };
-                                    match send {
-                                        Ok(id) => {
-                                            // Its fills are not the strategy's.
-                                            if let Some(id) = id {
-                                                fill_sim.mark_manager(id);
-                                            }
-                                            bagger_flattens = bagger_flattens.saturating_add(1);
-                                            bagger_state.commit(d.commit);
-                                            info!(
-                                                reason = d.reason,
-                                                side = ?d.side,
-                                                qty = %qty,
-                                                taker = d.taker,
-                                                "bagger flatten (live)"
-                                            );
-                                        }
-                                        Err(e) => {
-                                            warn!(
-                                                reason = d.reason,
-                                                side = ?d.side,
-                                                qty = %qty,
-                                                taker = d.taker,
-                                                error = ?e,
-                                                "bagger flatten (live) FAILED"
-                                            );
-                                            live.note_rate_limit(&e);
-                                            // A taker close never rests, and is
-                                            // evaluated again after the cooldown.
-                                            if !d.taker {
-                                                let intent = QuoteIntent {
-                                                    symbol: symbol.clone(),
-                                                    side: d.side,
-                                                    price: Price(px),
-                                                    size: tikr_core::Size(qty),
-                                                    tif: tikr_core::TimeInForce::PostOnly,
-                                                    kind: tikr_core::QuoteKind::Point,
-                                                    reduce_only: true,
-                                                };
-                                                if live.unknown.track_if_unknown(
-                                                    &e,
-                                                    &intent,
-                                                    Origin::Bagger,
-                                                ) {
-                                                    unanswered_flatten = Some(d.commit);
-                                                }
-                                            } else if matches!(
-                                                e,
-                                                tikr_venue::VenueError::Unknown { .. }
-                                            ) {
-                                                // It may have filled: read the
-                                                // position before trimming again.
-                                                live.unknown.ask_reread();
-                                            }
-                                        }
-                                    }
+                                    Decimal::from(fill_sim.maker_bps())
+                                };
+                                let notional = (px * qty).round_dp(8);
+                                let fee = (notional * fee_bps / Decimal::from(10_000)).round_dp(8);
+                                let fill = Fill {
+                                    quote_id: QuoteId::new(),
+                                    price: Price(px),
+                                    size: tikr_core::Size(qty),
+                                    fee_asset: symbol.quote.clone(),
+                                    fee_amount: fee,
+                                    fee_quote: Notional(fee),
+                                    side: d.side,
+                                    ts,
+                                    is_full: true,
+                                    trade_id: None,
+                                };
+                                if full_flatten {
+                                    fill_sim.drop_quotes_for(&symbol);
                                 }
+                                bagger_flattens = bagger_flattens.saturating_add(1);
+                                info!(
+                                    reason = d.reason,
+                                    side = ?d.side,
+                                    qty = %qty,
+                                    px = %px,
+                                    unrealized = %unrealized.round_dp(4),
+                                    "bagger flatten"
+                                );
+                                apply_fill(
+                                    fill,
+                                    &mut tracker,
+                                    &mut risk_gate,
+                                    &mut fills_emitted,
+                                    &mut full_fills,
+                                    &mut partial_fills,
+                                    &mut buy_fills,
+                                    &mut sell_fills,
+                                    &mut buy_volume,
+                                    &mut sell_volume,
+                                    &mut fill_rate,
+                                    alert_sink.as_deref(),
+                                    &symbol,
+                                )
+                                .await;
+                                // Ratchet/timer state commits only on
+                                // actual execution — see FlattenCommit.
+                                bagger_state.commit(d.commit);
                             }
+                        }
+                    }
+                    if live_mode {
+                        let market = Market {
+                            symbol: &symbol,
+                            position: size,
+                            book: &current_book,
+                            ts,
+                            min_notional: config.min_notional,
+                            min_qty: config.min_qty,
+                        };
+                        bagger_order
+                            .step(
+                                &venue,
+                                &mut fill_sim,
+                                &mut live,
+                                &market,
+                                want,
+                                &take_profit,
+                            )
+                            .await;
+                        if std::mem::take(&mut bagger_order.reconcile) {
+                            recon_tick.reset_immediately();
                         }
                     }
                 }
@@ -2117,13 +2066,16 @@ where
                     // shrank it and left it in the mirror.
                     if fill.is_full {
                         take_profit.filled_whole(fill.quote_id);
+                        bagger_order.filled_whole(fill.quote_id);
                         fill_sim.drop_filled(fill.quote_id);
                     }
                     continue;
                 }
                 take_profit.filled(fill.quote_id, fill.size.0);
+                bagger_order.filled(fill.quote_id, fill.size.0);
                 if fill.is_full {
                     take_profit.filled_whole(fill.quote_id);
+                    bagger_order.filled_whole(fill.quote_id);
                 }
                 let fill_clone = fill.clone();
                 let fill_is_full = fill_clone.is_full;
@@ -2144,6 +2096,9 @@ where
                 .await;
                 // A bag may end, and the next begin, between two status ticks.
                 take_profit.observe(tracker.snapshot().size.0);
+                // Before the strategy is told: a bag flattened whole is its own
+                // again.
+                bagger_order.observe(tracker.snapshot().size.0, &mut live);
                 // A fill is proof the venue is reachable + responsive on
                 // both sides. Clear any accumulated per-side failure
                 // counter so a prior burst of `-5022` (PostOnly cross)
@@ -2518,6 +2473,10 @@ where
                     // leave the position to.
                     if let Some(half) = take_profit.next_size(size.abs())
                         && half >= config.min_qty
+                        // With the bagger's order it offers no more than the
+                        // position, and none goes out while that empties it.
+                        && half <= size.abs() - bagger_order.offered(&fill_sim)
+                        && !live.flattening
                         && !live.cooling()
                         && !live.owes_cancel()
                         && live.exits.close.live(size).is_none()
@@ -2647,6 +2606,7 @@ where
                             // the order is done: the listing below does.
                             fill_sim.fill_resting(fill.quote_id, fill.size);
                             take_profit.filled(fill.quote_id, fill.size.0);
+                            bagger_order.filled(fill.quote_id, fill.size.0);
                             runner_fill_replayed |= fill_sim.is_manager(fill.quote_id);
                             apply_fill(
                                 fill,
@@ -2664,6 +2624,7 @@ where
                             )
                             .await;
                             take_profit.observe(tracker.snapshot().size.0);
+                            bagger_order.observe(tracker.snapshot().size.0, &mut live);
                             replayed += 1;
                         }
                         if replayed > 0 {
@@ -2713,6 +2674,7 @@ where
                                 "position drift persists after REST trade replay — unexplained gap; force-reconciling tracker size to venue as last resort (PnL for this residual gap is not attributable)"
                             );
                             take_profit.drifted(tracker_size, venue_size);
+                            bagger_order.drifted(tracker_size, venue_size);
                             tracker.force_reconcile(
                                 SignedSize(venue_size),
                                 venue_pos.avg_entry,
@@ -2720,6 +2682,7 @@ where
                             // The position now counts fills no order was told
                             // of.
                             fill_sim.forget_filled_for(&symbol);
+                            bagger_order.observe(venue_size, &mut live);
                         }
                         live.unknown.reread_done();
                         if venue_size.is_zero() {
@@ -2746,10 +2709,12 @@ where
                         // keep many resting orders.
                         // `max_expected_open_orders` bounds the STRATEGY's
                         // orders; the runner's own resting take-profit is on
-                        // the venue too. Without headroom for it, a 2-order
-                        // strategy + TP = 3 > 2 → this sweep would nuke the
-                        // whole book (TP included) every 30s.
-                        let manager_orders = usize::from(take_profit.resting(&fill_sim).is_some());
+                        // the venue too, as is the bagger's order. Without
+                        // headroom for them, a 2-order strategy + TP = 3 > 2 →
+                        // this sweep would nuke the whole book (TP included)
+                        // every 30s.
+                        let manager_orders = usize::from(take_profit.resting(&fill_sim).is_some())
+                            + usize::from(bagger_order.resting(&fill_sim).is_some());
                         let mut swept = false;
                         if config.max_expected_open_orders > 0
                             && venue_open > config.max_expected_open_orders + manager_orders
@@ -3572,7 +3537,7 @@ pub(crate) mod tests {
     use tikr_backtest::fill_sim::{FillSim, FillSimConfig, VenueFees};
     use tikr_core::{Asset, Level, MarketKind, Notional, Size, VenueId};
     use tikr_strategy::{LayeredGrid, LayeredGridConfig, Strategy};
-    use tikr_venue::{ClientId, OpenOrder, QuoteId, QuoteIntent, Venue, VenueError};
+    use tikr_venue::{ClientId, OpenOrder, OrderState, QuoteId, QuoteIntent, Venue, VenueError};
     use tokio::sync::watch;
 
     fn cap_test_symbol() -> Symbol {
