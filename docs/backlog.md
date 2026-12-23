@@ -1,47 +1,5 @@
 # Backlog
 
-## Write a refactor plan: file sizes, seams and names (asked by the owner, 2026-12-23)
-
-`AGENTS.md` now carries the org-wide rules on file size, seams, splitting and
-naming. Write the plan that brings this repo in line with them, as
-`docs/plan/NN-file-splits.md`, listed in `docs/plan/00-index.md`. No split
-starts before the plan is reviewed.
-
-Past the limits (over 1,500 production or 3,000 test lines), measured at
-`7354213` with inline `#[cfg(test)]` modules counted as tests:
-
-| File                                   | Production | Tests |
-| -------------------------------------- | ---------- | ----- |
-| `crates/tikr-paper/src/bin/compare.rs` | 4,830      | 0     |
-| `crates/tikr-paper/src/runner.rs`      | 3,925      | 1,454 |
-| `apps/tikr/src/tui.rs`                 | 2,502      | 31    |
-| `crates/tikr-binance/src/futs.rs`      | 2,107      | 206   |
-| `apps/tikr/src/config.rs`              | 1,955      | 277   |
-| `crates/tikr-backtest/src/fill_sim.rs` | 1,834      | 829   |
-| `crates/tikr-binance/src/lib.rs`       | 1,738      | 140   |
-
-Between 1,000 and 1,500 production lines, to check for a second responsibility:
-`crates/tikr-strategy/src/wave.rs` (1,166),
-`crates/tikr-binance/src/user_stream.rs` (1,146), `apps/tikr/src/main.rs`
-(1,143), `crates/tikr-backtest/src/replay.rs` (1,138),
-`apps/tikr/src/rampage.rs` (1,123),
-`crates/tikr-strategy/src/spread_scalp/mod.rs` (1,075),
-`crates/tikr-strategy/src/static_grid.rs` (1,038), `apps/tikr/src/state.rs`
-(1,011) and `crates/tikr-hyperliquid/src/exchange.rs` (1,008).
-
-The plan needs:
-
-- **Seams.** Read each file whole and list its responsibilities; name each new
-  module for what it owns. The line counts say where to look, not where to cut.
-- **Long functions** that need cutting at their steps, whatever their file's
-  size (not measured yet).
-- **Names** that break the naming rules, listed from a read of the config keys,
-  environment variables, CLI flags, constants, tests and modules (not checked
-  yet). Existing names that break the rules are renamed too, each in a commit of
-  its own.
-- **Order:** one slice per file, set against the other open plans and branches
-  that touch the same files.
-
 ## Scope PR CI runs to the jobs a change needs (asked by the owner, 2026-11-28)
 
 A pull request runs every CI job, whatever files it touches. Run only the jobs
@@ -64,11 +22,88 @@ whose inputs changed, judged from the PR's changed files. Not started.
 
 ## Live-order safety
 
+Listed worst first. Plan [02](plan/02-refactor.md) "Fixes first" holds the
+trigger, cost, fix and test of each. All were found on 2026-12-23 by reading the
+code, not by running it. The live bot (`apps/tikr`) accepts only
+`futures-testnet` and `futures-mainnet` (`venue::parse_env`), so its bots reach
+no Binance spot path. `bagboy` trades MEXC spot.
+
+- **New orders follow a failed cancel.** Both live dispatch paths in `runner`
+  warn on a `cancel_all` or `cancel` error and go on to the quotes behind it
+  (`spread-scalp` sends `[Cancel, Quote]`). `quote` never sends `reduceOnly`,
+  also for the closes of `risk::build_close`, `rsi-mr`, `hydra` and
+  `spread-scalp`, so an old and a new exit can both fill and flip the position.
+  `reduce_only_limit` is post-only. `rsi-mr` and `liq-fade` clear their state
+  when they emit a close. `micro-mean-reversion` (`config/mmr.usdc.toml`) and
+  `avellaneda-stoikov` (`config.as.usdc.toml`), both mainnet, send `CancelAll`
+  and then quotes. `flatten_with_limit_fallback` also ignores a failed
+  `cancel_all` before its market close, while its limit close, not reduce-only,
+  may still rest.
+- **The 30 s sweep and restarts leave a position with no exit.**
+  `max_open_orders_for` in `build.rs` gives 2 to every strategy it does not
+  list. `ladder-reentry` seeds `levels` orders a side, and `simple-gap` gains an
+  order with each fill, so the sweep cancels all. Neither seeds again. The sweep
+  then reconciles the mirror against the list fetched before the cancel, which
+  imports the cancelled orders back until the next sweep. Every restart also
+  cancels resting exits (`run_once`, and the runner's start), and
+  `micro-mean-reversion`, `rsi-mr` and `liq-fade` build none for an inherited
+  position.
+- **An unknown outcome is treated as "not placed".** REST requests
+  (`new_http_client`) and WS-API requests (`WsOrderClient::request`) time out
+  with `VenueError::Network`, though the order may rest or not yet have landed
+  (`recvWindow`). HTTP 5xx and codes -1006 and -1007 become `Rejected`. A cancel
+  answered "unknown order" returns `Ok`. In `flatten_with_limit_fallback` an
+  error from the limit close goes straight to `market_close`; a limit order that
+  did rest can fill later and open a new position.
+- **A rejected or skipped exit is lost.** Live mode never calls
+  `Strategy::on_quote_rejected`: the recovery loop in
+  `dispatch_post_fill_actions` reads `rejected_intents`, which only that loop
+  fills, and the main dispatch has none. `simple-gap`, `ladder-reentry` and
+  `micro-mean-reversion` post an exit on a fill, and `rsi-mr`, `liq-fade` and
+  `hydra` record it as sent when they emit it, so a rejected one can stay
+  missing. During a rate-limit cooldown both paths drop the whole batch, exits
+  included. `reject_cooldown_ms` of `spread-scalp` does nothing live. Paper mode
+  calls the hook, and the comments say live does too. A close is also dropped by
+  the side lockout (`MAX_FAILS_PER_SIDE`) and the runner's minimum-notional
+  filter, and the adapter enlarges or refuses a small one
+  (`bump_size_for_min_notional`, `validate_qty`).
+- **The replace path ignores rate limits and can add exposure.** After
+  `RateLimited`, `batch_requote` still sends later chunks, and it retries each
+  order of a failed chunk singly whatever the error. `place_side_batches`,
+  `batch_cancel` and both dispatch loops also go on, and the bagger and
+  take-profit orders ignore the cooldown. A replace that finds the order gone
+  places a fresh one, though gone usually means filled. `Venue::requote` returns
+  `()`, so the new `QuoteId` is dropped; a later `cancel` of the old one returns
+  `Ok` for an unknown id, and the mirror forgets an order that still rests. The
+  spot path also places the new order when the cancel failed (not reachable from
+  the live bot).
+- **The live order mirror disagrees with the venue.** In live mode
+  `FillSim::place_or_reject` still applies the paper gates, so an accepted order
+  can be left out, and the rejections are never drained. The main dispatch
+  mirrors a requote the venue refused; `dispatch_post_fill_actions` never
+  mirrors one that succeeded. `reconcile_quotes_for` compares ids only, and a
+  partial fill does not shrink the entry. The strategy can then place a
+  duplicate, or count an order that is not there.
+- **A cancel-all also cancels the take-profit.** `drop_quotes_for` keeps manager
+  orders in the mirror, but the venue cancels them. The next reconcile removes
+  the id, and the take-profit block reads its absence as a fill and sets
+  `tp_taken`. This needs `take_profit_pct` above zero; no tracked config sets
+  it. `parse_user_trades` sets `is_full` on every fill.
+- **Bagger and take-profit orders pile up.** Each bagger trigger places a new
+  reduce-only limit in maker mode without cancelling the last, drops its id,
+  does not mark it as a manager order, and commits its state on placement, not
+  on fill. Take-profit ignores the result of `cancel`, drops the id and places
+  another. `cancel` also returns `Ok` for an order that has just filled, so half
+  the bag is offered again. A live full flatten leaves the grid resting.
+- **Bots leave orders resting on shutdown.** README.md says they cancel them.
+  The runner passes `on_shutdown` actions only to the mirror, and neither the
+  supervisor nor rampage cancels (a comment in rampage says so on purpose).
+  `bagboy` leaves its buys resting and does not count fills made while it was
+  off, so it can pass its hard cap. Its state file holds no last balance.
 - **Some Binance writes skip the mainnet gate.** (2026-12-23.)
   `check_mainnet_gate` is a method of `BinanceClient`, and the free functions in
   `tikr_binance::futs` do not call it. With `env = "futures-mainnet"`, keys and
   no `TIKR_BINANCE_ENABLE_MAINNET=1`, two callers in `apps/tikr` still write.
-  Found by reading the code, not run.
   - `--clear` needs nothing more. The cancel pass of
     `flatten_all_open_positions` cancels all open futures orders, while the
     closes that follow are refused, so positions stay open without their resting
@@ -85,12 +120,25 @@ whose inputs changed, judged from the PR's changed files. Not started.
   `mainnet_writes_refused_without_env_flag` in
   `crates/tikr-hyperliquid/src/exchange.rs` rebuild the condition locally.
   `mainnet_gate_refuses_when_disabled` in `tikr-mexc` calls the real gate.
+- **Bots start with no position cap.** With `order_balance_pct = "0"` (the root
+  `config.toml`), or on a USDC account, `default_order_notional` in
+  `supervisor.rs` gives zero until the first account poll, and a position cap of
+  zero means no cap. It reads `futures_balance("USDT")` whatever the account's
+  margin asset.
+- **Request errors carry secrets.** `network_err` in `futs` and Binance `spot`
+  keeps the text of `reqwest::Error`, which ends with the request URL, signature
+  included. `keepalive_listen_key` does the same with the listen key, which
+  lasts 60 minutes, and its error is logged. MEXC's `network_err` does it with
+  signed URLs, and `bagboy` logs them. Read in the reqwest source.
+- **`--clear --check` deletes the session data.** `main` in `apps/tikr` removes
+  the session directory before it reaches the `--check` exit. The directory
+  holds `bagboy`'s cumulative totals, so its hard cap starts again.
 
 ## Small defects
 
-- **`--clear --check` deletes the session data.** (2026-12-23.) `main` in
-  `apps/tikr` removes the session directory before it reaches the `--check`
-  exit.
+- **-2022 is read as a duplicate client order id.** (2026-12-23.) It is
+  Binance's `REDUCE_ONLY_REJECT`; `parse_binance_error_code` names it wrongly.
+  Plan [02](plan/02-refactor.md) F1 gives it its own result.
 - **README.md shows `[[bots]]`.** (2026-12-23.) The code reads `[[bot]]`
   (`DashboardConfig`).
 - **`.env.example` is out of step with the code.** (2026-12-23.) It lacks
@@ -100,6 +148,33 @@ whose inputs changed, judged from the PR's changed files. Not started.
 - **`config.toml` comments name stale keys.** (2026-12-23.) They say
   `bnb_min_balance_usdc` and `bnb_target_balance_usdc`; the keys in
   `AccountConfig` end in `_usdt`.
+- **Three shipped configs start no bot.** (2026-12-23.)
+  `config/tide.auto.mainnet.toml`, `config/tide.btcusdc.mainnet.toml` and
+  `config/tide.top5-usdt.mainnet.toml` hold only a `[tide_auto]` table, which no
+  code reads and which is ignored without a word. Unknown keys are ignored
+  everywhere outside a few param structs; the `notional` that a comment in
+  `config/hydra.majors.toml` lists under `[bot.hydra]` is another.
+- **README.md's rampage example sets keys the strategy does not have.**
+  (2026-12-23.) `kind = "wave"` with `grid_levels`, `step_bps`, `inner_steps`,
+  `refill_threshold`, `chase` and `chase_to_avg` under `params`: the `Wave`
+  variant of `RampageStrategy` has none of them, so the bot runs on defaults.
+- **`compare` misreads live configs.** (2026-12-23.) `live_config_to_args` turns
+  `-` into `_` and turns back only `flat-mm`, so a multi-word name such as
+  `static-grid` selects no preset. It maps params for `wave` and `flat_mm` only,
+  and looks for `[bot.static_grid]` where the file has `[bot.sg]` (the same for
+  `lg`), so other params are dropped without a word. Found by reading.
+- **`compare` cannot autodetect spot filters.** (2026-12-23.)
+  `autodetect_filters` reads `notional`; the spot `NOTIONAL` filter names it
+  `minNotional`. It then falls back to a zero minimum. Backtest only. Found by
+  reading.
+- **Stale backtest docs and scripts.** (2026-12-23.) The four `scripts/*.sh`
+  call `backtest` or `backtest_rsi_mr`, which do not exist. BACKTEST.md
+  documents a `backtest` binary and `record_binance` under `tikr-backtest` (it
+  is in `tikr-record`). Doc comments in `compare.rs` name
+  `--no-autodetect-filters`; the flag is `--autodetect-filters false`.
+- **`bagboy` can panic on its symbol.** (2026-12-23.) `split_symbol_assets`
+  slices by byte, so a non-ASCII `symbol` panics. No real symbol does that, so
+  it is all but unreachable.
 
 ## CI
 
