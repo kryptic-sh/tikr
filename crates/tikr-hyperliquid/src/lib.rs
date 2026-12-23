@@ -18,6 +18,12 @@
 //! - [`Venue::cancel`] — POST cancel action; idempotent on already-canceled/filled.
 //! - [`Venue::cancel_all`] — POST cancel for all open orders on a symbol.
 //!
+//! # Unknown outcomes
+//!
+//! An action that gets no response, a 5xx or 408, or an answer that does not
+//! say what happened returns [`VenueError::Unknown`]: it may have been carried
+//! out. An order's error names its cloid, for [`Venue::order_status`].
+//!
 //! # Write-side architecture
 //!
 //! Write-side methods require a [`PrivateKeySigner`] provided via
@@ -57,7 +63,7 @@ use futures::stream::BoxStream;
 use tikr_core::{
     Decimal, Fill, MarketEvent, Position, Price, Side, Size, Snapshot, Symbol, TimeInForce,
 };
-use tikr_venue::{OpenOrder, QuoteId, QuoteIntent, Venue, VenueError};
+use tikr_venue::{ClientId, OpenOrder, OrderState, QuoteId, QuoteIntent, Venue, VenueError};
 use tracing::warn;
 
 // ---------------------------------------------------------------------------
@@ -345,6 +351,24 @@ impl Venue for Hyperliquid {
         exchange.cancel_all(coin).await
     }
 
+    /// Look up an order by its cloid, on [`HyperliquidConfig::user_address`].
+    /// The wallet may be an agent's, whose own account has none of the orders.
+    async fn order_status(
+        &self,
+        _symbol: &Symbol,
+        client_id: ClientId,
+    ) -> Result<OrderState, VenueError> {
+        let Some(user) = self.config.user_address.as_deref() else {
+            return Err(VenueError::Rejected {
+                reason: "order_status() requires HyperliquidConfig::user_address".into(),
+            });
+        };
+        let client = client::HyperliquidClient::new(self.config.env);
+        client
+            .order_status(user, &cloid_from_quote_id(client_id.0))
+            .await
+    }
+
     /// Return the currently-resting orders for `symbol`.
     ///
     /// Authoritative source for the runner's open-order reconciliation: because
@@ -418,5 +442,21 @@ mod tests {
         assert_eq!(wire_tif(TimeInForce::PostOnly).unwrap(), "Alo");
         assert_eq!(wire_tif(TimeInForce::GTC).unwrap(), "Gtc");
         assert!(wire_tif(TimeInForce::FOK).is_err());
+    }
+
+    /// A lookup on the wrong account would call a resting order absent.
+    #[tokio::test]
+    async fn an_order_is_not_looked_up_on_a_guessed_account() {
+        let symbol = Symbol {
+            base: tikr_core::Asset::new("BTC"),
+            quote: tikr_core::Asset::new("USDC"),
+            venue: tikr_core::VenueId::new("hyperliquid"),
+            kind: tikr_core::MarketKind::Perp,
+        };
+        let error = Hyperliquid::new()
+            .order_status(&symbol, ClientId(QuoteId::new()))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("user_address"), "{error}");
     }
 }

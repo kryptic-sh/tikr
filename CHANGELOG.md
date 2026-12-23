@@ -19,12 +19,22 @@ All notable changes to this project will be documented in this file. Follows
 - `tikr_paper::RunnerConfig` has a new field, `min_qty`. Set it to the venue's
   smallest order size. At zero, dust left by a close that no order can fill
   keeps new orders held back.
+- `VenueError` has a new variant, `Unknown`: nobody knows whether the venue
+  carried the request out. An exhaustive `match` needs an arm for it, and it
+  must not be read as refused. The Binance and Hyperliquid adapters return it
+  for a request with no response, a 5xx or 408, an answer that does not say what
+  happened, and Binance errors `-1000`, `-1001`, `-1006` and `-1007`. These were
+  `Network`, `Rejected` or `Internal`.
 
 ### Added
 
 - `tikr_paper::close_at_market`, a `market_close` that clears the way when the
   venue refuses it and reports what it cancelled.
 - `tikr_binance::BinanceClient::min_qty`, the smallest order size of a symbol.
+- `Venue::order_status` looks an order up by the client id it was sent with
+  (`ClientId`), and answers an `OrderState`. Binance futures and Hyperliquid
+  implement it; the default refuses. `VenueError::with_client_id` names the
+  order of an `Unknown` placement.
 
 ### Changed
 
@@ -63,6 +73,21 @@ All notable changes to this project will be documented in this file. Follows
   no order on its side. Held orders are not kept across a restart, so check the
   position and open orders after stopping a bot whose log reports a failed
   cancel.
+- Live trading no longer reads an order with no answer as not placed. After a
+  timeout, a lost connection, a 5xx or a Binance `-1006` or `-1007`, the order
+  could rest unseen and be placed again beside itself, and the supervisor's
+  limit flatten was followed at once by a market close. Anyone running a live
+  bot on Binance or Hyperliquid was affected. Such an order is now looked up by
+  its client id, and no order that adds exposure goes out until it is settled.
+  While the lookup goes unanswered too, it is repeated and new orders stay held.
+  If the venue keeps answering it with an error, all orders of the symbol are
+  cancelled and the resting exit is sent again. MEXC and Bybit behave as before.
+  Hyperliquid needs `user_address` for the lookup; nothing else needs setting.
+  Check the open orders of a bot stopped just after such a failure.
+- A take-profit whose cancel failed is no longer forgotten: the cancel is
+  retried, and no new one is placed until it is confirmed.
+- Hyperliquid requests that write now time out, instead of holding the runner
+  for as long as the reply stays away.
 - A close that fails or does not fill completely is sent again until the
   position is flat, and no order that adds exposure goes out meanwhile. It is
   given up when the strategy rests an exit for that side instead, or when what

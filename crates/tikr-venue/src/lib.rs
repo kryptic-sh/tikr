@@ -18,6 +18,10 @@
 //! [`VenueError::RateLimited`]) and **terminal** ([`VenueError::InsufficientBalance`],
 //! [`VenueError::UnknownQuote`], [`VenueError::Rejected`], [`VenueError::Internal`]).
 //! Strategy code should inspect the variant before deciding whether to retry.
+//!
+//! [`VenueError::Unknown`] is neither: a write may or may not have been carried
+//! out. It must never be read as refused. A placement is looked up with
+//! [`Venue::order_status`] before another order is sent in its place.
 
 #![deny(missing_docs)]
 
@@ -82,6 +86,31 @@ pub struct OpenOrder {
 }
 
 // ---------------------------------------------------------------------------
+// Order lookup
+// ---------------------------------------------------------------------------
+
+/// The id an adapter gives an order before sending it, unlike the [`QuoteId`]
+/// the venue answers with. The venue keeps it, so an order whose placement got
+/// no answer can still be found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ClientId(pub QuoteId);
+
+/// What a venue says of an order looked up by its [`ClientId`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderState {
+    /// It rests, in full or in part.
+    Resting(QuoteId),
+    /// It filled in full.
+    Filled(QuoteId),
+    /// It left the book unfilled or partly filled: cancelled, expired or
+    /// rejected.
+    Closed(QuoteId),
+    /// The venue has no such order. Soon after the request was sent, that can
+    /// mean it has not arrived yet.
+    Absent,
+}
+
+// ---------------------------------------------------------------------------
 // VenueError
 // ---------------------------------------------------------------------------
 
@@ -92,6 +121,8 @@ pub struct OpenOrder {
 /// **Terminal**: [`VenueError::InsufficientBalance`], [`VenueError::UnknownQuote`],
 /// [`VenueError::Rejected`], [`VenueError::ReduceOnlyRejected`],
 /// [`VenueError::Internal`].
+///
+/// **Neither**: [`VenueError::Unknown`].
 #[derive(thiserror::Error, Debug)]
 pub enum VenueError {
     /// I/O or transport failure. Retryable with backoff.
@@ -128,9 +159,34 @@ pub enum VenueError {
         /// Human-readable rejection reason from the venue.
         reason: String,
     },
+    /// Nobody knows whether the venue carried the request out: no answer came,
+    /// or the answer did not say.
+    #[error("outcome unknown: {reason}")]
+    Unknown {
+        /// What was heard from the venue, if anything.
+        reason: String,
+        /// The id of the order the request would have placed. `None` for a
+        /// request that places no order with a client id to look up.
+        client_id: Option<ClientId>,
+    },
     /// Unexpected internal error. Terminal.
     #[error("internal: {0}")]
     Internal(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl VenueError {
+    /// Name the order an [`VenueError::Unknown`] placement would have placed.
+    /// Any other error is returned as it is.
+    #[must_use]
+    pub fn with_client_id(self, id: ClientId) -> Self {
+        match self {
+            Self::Unknown { reason, .. } => Self::Unknown {
+                reason,
+                client_id: Some(id),
+            },
+            other => other,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -214,6 +270,21 @@ pub trait Venue: Send + Sync {
 
     /// Cancel all outstanding quotes on `symbol`.
     async fn cancel_all(&self, symbol: &Symbol) -> Result<(), VenueError>;
+
+    /// Look up the order that was sent with `client_id`, to settle a placement
+    /// that answered [`VenueError::Unknown`]. An adapter that finds it resting
+    /// can cancel it by the returned id from then on.
+    ///
+    /// The default is for venues that cannot look orders up.
+    async fn order_status(
+        &self,
+        _symbol: &Symbol,
+        _client_id: ClientId,
+    ) -> Result<OrderState, VenueError> {
+        Err(VenueError::Rejected {
+            reason: "order_status not supported by this venue".to_string(),
+        })
+    }
 
     /// Return the current position for `symbol`. Pull path.
     async fn position(&self, symbol: &Symbol) -> Result<Position, VenueError>;

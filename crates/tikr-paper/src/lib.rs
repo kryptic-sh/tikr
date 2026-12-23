@@ -46,6 +46,7 @@ pub mod report;
 pub mod runner;
 pub mod spawn;
 pub mod state;
+mod unknown;
 
 pub use alerts::{
     Alert, AlertError, AlertSink, MultiSink, Severity, StdoutSink, WebhookFormat, WebhookSink,

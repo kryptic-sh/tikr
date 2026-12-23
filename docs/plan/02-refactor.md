@@ -1,10 +1,10 @@
 # 02 — Refactor: file sizes, seams, names and Rust rules
 
 Status: **in progress**. The owner asked for the plan and approved fixing F1 to
-F13 now (2026-12-23). F0 and F1 are in progress on `fix/live-orders`; nothing
-else is done. The rules are in [AGENTS.md](../../AGENTS.md): "File size",
-"Finding a seam", "Splitting is a move", "Rust" and "Naming". All figures were
-measured at `0dc8a03`.
+F13 now (2026-12-23). F0 and F1 are in progress on `fix/live-orders`, F3 on
+`fix/unknown-outcome`; nothing else is done. The rules are in
+[AGENTS.md](../../AGENTS.md): "File size", "Finding a seam", "Splitting is a
+move", "Rust" and "Naming". All figures were measured at `0dc8a03`.
 
 This code places live orders, so the order of work is fixed:
 
@@ -228,8 +228,8 @@ on a planted change before it counts.
 ## Fixes first
 
 This is the gate before slice 1. The numbers rank the risk, worst first;
-[the backlog](../backlog.md) describes each bug. Build order: F0, F1, F3, F4,
-F2, F5, F6, then F7 to F12; F13 at any time. The `UnknownQuote` part of F5 lands
+[the backlog](../backlog.md) describes each bug. Build order: F0, F1, F4, F2,
+F5, F6, then F7 to F12; F13 at any time. The `UnknownQuote` part of F5 lands
 with F6.
 
 **F0. Test seams.** No behaviour change; the existing tests pass unchanged.
@@ -302,22 +302,6 @@ with F6.
 - Test: C: a seeded ladder survives a sweep; after a forced sweep, and after a
   start with a position, an exit rests.
 
-**F3. An unknown outcome is read as "not placed".**
-
-- Trigger: a slow or lost reply, an HTTP 5xx, or Binance -1006 or -1007.
-- Cost: duplicate or unknown orders; after a flatten, a new position.
-- Fix: these mean "outcome unknown", not `Rejected`. The adapter returns that at
-  once, as waiting inside it would block the runner's loop. The runner resolves
-  it outside the dispatch call: it queries by client id until `recvWindow` has
-  passed (5 s, as is the WebSocket timeout) and adopts an order that rests or
-  has already filled. Inside that window "unknown order", on a query or a
-  cancel, may mean it has not landed yet. While an outcome is open the runner
-  reconciles at once and places nothing that adds exposure; reduce-only closes
-  still go out.
-- Test: R with a listener that answers late, never, with a 503 and with -1007. C
-  for the runner: events are still handled while an outcome is open, and a
-  filled order is adopted.
-
 **F4. A rejected or skipped exit is lost.**
 
 - Trigger: a rejected exit (often a post-only cross), or a fill during a
@@ -373,8 +357,8 @@ with F6.
 
 **F8. Bagger and take-profit orders pile up, and a flatten keeps the grid.**
 
-- Trigger: a second bagger trigger while its order rests; a failed or late
-  take-profit cancel; a live full flatten.
+- Trigger: a second bagger trigger while its order rests; a late take-profit
+  cancel; a live full flatten.
 - Cost: more of the bag is offered than meant, and the resting grid refills a
   bag just closed.
 - Fix: one manager order of each kind, cancelled before it is replaced. Keep the
@@ -607,7 +591,8 @@ slices 13, 14, 16 to 19, 21, 36 to 45 and 47 to 50.
 Plan [01](01-shared-ci-actions.md) changes repository settings only. There were
 no open pull requests on 2026-12-23. The backlog's `ed25519-dalek` 3 move
 touches `sign.rs`, which no slice moves; a polars update touches `replay.rs` and
-can go before or after slice 7. F0 and F1 are in progress on `fix/live-orders`.
+can go before or after slice 7. F0 and F1 are in progress on `fix/live-orders`,
+F3 on `fix/unknown-outcome`.
 
 ## Left alone
 

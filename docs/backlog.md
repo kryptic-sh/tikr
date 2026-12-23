@@ -44,6 +44,27 @@ no Binance spot path. `bagboy` trades MEXC spot.
     orders per second.
   - A partly filled exit through each of `rsi-mr`, `liq-fade`, `hydra`,
     `mantis`, `spread-scalp` and `micro-mean-reversion`.
+  - A reply to a placement cut off, over REST and over the WebSocket: the lookup
+    by `origClientOrderId` finds the order and adopts it, and nothing is placed
+    beside it. How soon `GET /fapi/v1/order` knows a new order, and whether it
+    can answer `-2013` for one that turns up more than `LANDING_WINDOW`
+    (`crates/tikr-paper/src/unknown.rs`) later. Which status it gives a refused
+    post-only order, and whether any status is missing from `parse_order_state`.
+  - On Hyperliquid testnet: `orderStatus` by cloid for a resting, a filled and a
+    cancelled order, and how late a request cut off by the client's timeout can
+    still land.
+- **Unknown outcomes: what is not covered.** (2026-12-23.) MEXC, which `bagboy`
+  trades, and Bybit still report a timeout as `Network` and a 5xx as refused.
+  The `convert` calls (BNB refill, rampage's profit) do not tell an unknown
+  outcome from a failure. Spot has no `order_status`, so an unknown spot
+  placement ends in a cancel-all (the live bot cannot reach spot). The
+  Hyperliquid adapter puts no expiry on its actions, so one may land after
+  `LANDING_WINDOW`, the window taken from Binance's `recvWindow`. Unanswered
+  orders are kept in memory only, and a stopping bot does not wait for them.
+  While one is open, an exit without the reduce-only flag (`simple-gap`,
+  `ladder-reentry`) is withheld like an entry and not sent again (F4). Giving up
+  on a lookup cancels all and sends one exit of the mirror again, so of a ladder
+  of exits one is kept, and the rest of the position has no exit (F2).
 
 - **The 30 s sweep and restarts leave a position with no exit.**
   `max_open_orders_for` in `build.rs` gives 2 to every strategy it does not
@@ -54,13 +75,6 @@ no Binance spot path. `bagboy` trades MEXC spot.
   cancels resting exits (`run_once`, and the runner's start), and
   `micro-mean-reversion`, `rsi-mr` and `liq-fade` build none for an inherited
   position.
-- **An unknown outcome is treated as "not placed".** REST requests
-  (`new_http_client`) and WS-API requests (`WsOrderClient::request`) time out
-  with `VenueError::Network`, though the order may rest or not yet have landed
-  (`recvWindow`). HTTP 5xx and codes -1006 and -1007 become `Rejected`. A cancel
-  answered "unknown order" returns `Ok`. In `flatten_with_limit_fallback` an
-  error from the limit close goes straight to `market_close`; a limit order that
-  did rest can fill later and open a new position.
 - **A rejected or skipped exit is lost.** Live mode never calls
   `Strategy::on_quote_rejected`. The runner sends a refused close or exit again,
   but drops a resting exit emitted during a rate-limit cooldown while nothing is
@@ -77,7 +91,7 @@ no Binance spot path. `bagboy` trades MEXC spot.
   usually means filled. `Venue::requote` returns `()`, so the new `QuoteId` is
   dropped; a later `cancel` of the old one returns `Ok` for an unknown id, and
   the mirror forgets an order that still rests. The spot path also places the
-  new order when the cancel failed (not reachable from the live bot).
+  new order when the cancel was refused (not reachable from the live bot).
 - **The live order mirror disagrees with the venue.** In live mode
   `FillSim::place_or_reject` still applies the paper gates, so an accepted order
   can be left out, and the rejections are never drained. `reconcile_quotes_for`
@@ -91,9 +105,9 @@ no Binance spot path. `bagboy` trades MEXC spot.
 - **Bagger and take-profit orders pile up.** Each bagger trigger places a new
   reduce-only limit in maker mode without cancelling the last, drops its id,
   does not mark it as a manager order, and commits its state on placement, not
-  on fill. Take-profit ignores the result of `cancel`, drops the id and places
-  another. `cancel` also returns `Ok` for an order that has just filled, so half
-  the bag is offered again. A live full flatten leaves the grid resting.
+  on fill. `cancel` returns `Ok` for an order that has just filled, so
+  take-profit offers half the bag again. A live full flatten leaves the grid
+  resting.
 - **Bots leave orders resting on shutdown.** README.md says they cancel them.
   The runner passes `on_shutdown` actions only to the mirror, and neither the
   supervisor nor rampage cancels (a comment in rampage says so on purpose).

@@ -46,6 +46,7 @@ use uuid::Uuid;
 
 use crate::BinanceEnv;
 use crate::errors::parse_binance_error_code;
+use crate::outcome::unknown;
 use crate::sign::{BinanceKeyMaterial, sign_query_ed25519, timestamp_ms};
 use crate::user_stream::session_logon_signed_string;
 
@@ -121,9 +122,17 @@ impl WsOrderClient {
             }
         };
 
+        Self::connect_url(ws_fapi_url(env).to_string(), api_key, signing_key).await
+    }
+
+    /// [`Self::connect`] to the WS-API at `url`.
+    pub(crate) async fn connect_url(
+        url: String,
+        api_key: &str,
+        signing_key: SigningKey,
+    ) -> Result<Self, VenueError> {
         // First connect + logon — surface errors synchronously before spawning.
-        let url = ws_fapi_url(env);
-        let stream = ws_connect_and_logon(url, api_key, &signing_key).await?;
+        let stream = ws_connect_and_logon(&url, api_key, &signing_key).await?;
 
         let (tx, rx) = mpsc::channel::<Cmd>(256);
         tokio::spawn(actor_loop(
@@ -131,7 +140,7 @@ impl WsOrderClient {
             rx,
             api_key.to_string(),
             signing_key,
-            env,
+            url,
         ));
 
         Ok(Self {
@@ -176,9 +185,9 @@ impl WsOrderClient {
             .get("orderId")
             .and_then(serde_json::Value::as_u64)
             .ok_or_else(|| {
-                VenueError::Internal(Box::new(std::io::Error::other(format!(
+                unknown(format!(
                     "ws order.place: missing orderId in result: {result}"
-                ))))
+                ))
             })?;
         Ok(QuoteId::from_uuid(Uuid::from_u128(order_id as u128)))
     }
@@ -248,14 +257,11 @@ impl WsOrderClient {
                 ))
             })?;
 
+        // The actor has the request: it may be sent whatever happens here.
         match tokio::time::timeout(Duration::from_secs(5), reply_rx).await {
             Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(VenueError::Network(std::io::Error::other(
-                "ws order reply channel closed",
-            ))),
-            Err(_) => Err(VenueError::Network(std::io::Error::other(
-                "ws order request timed out",
-            ))),
+            Ok(Err(_)) => Err(unknown("ws order reply channel closed")),
+            Err(_) => Err(unknown("ws order request timed out")),
         }
     }
 }
@@ -393,7 +399,7 @@ async fn actor_loop(
     mut rx: mpsc::Receiver<Cmd>,
     api_key: String,
     signing_key: SigningKey,
-    env: BinanceEnv,
+    url: String,
 ) {
     let reconnect_min_ms: u64 = 500;
     let reconnect_max_ms: u64 = 4_000;
@@ -411,8 +417,7 @@ async fn actor_loop(
                 loop {
                     warn!(backoff_ms, "ws order: reconnecting");
                     tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                    let url = ws_fapi_url(env);
-                    match ws_connect_and_logon(url, &api_key, &signing_key).await {
+                    match ws_connect_and_logon(&url, &api_key, &signing_key).await {
                         Ok(s) => {
                             backoff_ms = reconnect_min_ms;
                             break s;
@@ -501,14 +506,12 @@ async fn actor_loop(
     }
 }
 
-/// Fail all pending requests with a Network error.
+/// Every request in flight may have reached Binance: its outcome is unknown.
 fn drain_pending(
     pending: &mut HashMap<u64, oneshot::Sender<Result<serde_json::Value, VenueError>>>,
 ) {
     for (_, reply_tx) in pending.drain() {
-        let _ = reply_tx.send(Err(VenueError::Network(std::io::Error::other(
-            "ws order connection dropped",
-        ))));
+        let _ = reply_tx.send(Err(unknown("ws order connection dropped")));
     }
 }
 
@@ -519,6 +522,7 @@ fn drain_pending(
 /// Map a Binance WS-API response JSON to `Ok(result)` or `Err(VenueError)`.
 ///
 /// Success: `{"status": 200, "result": {...}}` → `Ok(result)`.
+/// Unknown: a 5xx or 408 status, or no error code.
 /// Error:   `{"status": <N>, "error": {"code": <i64>, "msg": "<str>"}}` → `Err(...)`.
 fn interpret_response(v: serde_json::Value) -> Result<serde_json::Value, VenueError> {
     let status = v
@@ -528,20 +532,22 @@ fn interpret_response(v: serde_json::Value) -> Result<serde_json::Value, VenueEr
     if status == 200 {
         return Ok(v.get("result").cloned().unwrap_or(serde_json::Value::Null));
     }
-    // Default to 0 (generic rejection) when the error frame lacks a numeric
-    // code — a benign default like -5027 ("no need to modify") would make
-    // malformed error replies read as successful no-op requotes.
     let code = v
         .get("error")
         .and_then(|e| e.get("code"))
-        .and_then(serde_json::Value::as_i64)
-        .unwrap_or(0) as i32;
+        .and_then(serde_json::Value::as_i64);
     let msg = v
         .get("error")
         .and_then(|e| e.get("msg"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or("unknown WS-API error");
-    Err(parse_binance_error_code(code, msg))
+    // As over REST, a 5xx or 408 does not say what became of the request
+    // (overload, -1008, among them: nothing here confirms it was never carried
+    // out). Neither does a reply with no error code.
+    let Some(code) = code.filter(|_| status < 500 && status != 408) else {
+        return Err(unknown(format!("ws status {status}, code {code:?}: {msg}")));
+    };
+    Err(parse_binance_error_code(code as i32, msg))
 }
 
 // ---------------------------------------------------------------------------
@@ -829,6 +835,13 @@ mod tests {
             matches!(err, VenueError::Rejected { .. }),
             "code -1013 must map to Rejected; got: {err:?}"
         );
+    }
+
+    #[test]
+    fn interpret_response_without_an_error_code_is_unknown() {
+        let v = serde_json::json!({ "id": 5, "status": 400 });
+        let err = interpret_response(v).unwrap_err();
+        assert!(matches!(err, VenueError::Unknown { .. }), "got: {err:?}");
     }
 
     // -----------------------------------------------------------------------

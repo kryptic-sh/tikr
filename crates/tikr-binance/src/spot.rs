@@ -18,6 +18,7 @@ use uuid::Uuid;
 use crate::errors::{is_cancel_idempotent, parse_binance_error_code};
 use crate::exchange_info::ExchangeInfoResponse;
 use crate::http::{read_json, read_typed};
+use crate::outcome::{send_err, unknown};
 use crate::sign::{BinanceKeyMaterial, append_auth_dispatch};
 
 // ---------------------------------------------------------------------------
@@ -100,7 +101,7 @@ pub async fn place_order(
         .header("X-MBX-APIKEY", api_key)
         .send()
         .await
-        .map_err(network_err)?;
+        .map_err(send_err)?;
 
     let body: Value = read_json(resp).await?;
     if let Some(e) = try_parse_error(&body) {
@@ -108,9 +109,9 @@ pub async fn place_order(
     }
 
     let order_id = body.get("orderId").and_then(Value::as_u64).ok_or_else(|| {
-        VenueError::Internal(Box::new(std::io::Error::other(format!(
+        unknown(format!(
             "spot place_order: missing orderId in response: {body}"
-        ))))
+        ))
     })?;
 
     info!(order_id, symbol, "spot: order placed");
@@ -140,7 +141,7 @@ pub async fn cancel_order(
         .header("X-MBX-APIKEY", api_key)
         .send()
         .await
-        .map_err(network_err)?;
+        .map_err(send_err)?;
 
     let body: Value = match read_json(resp).await {
         Ok(b) => b,
@@ -179,7 +180,7 @@ pub async fn cancel_all_orders(
         .header("X-MBX-APIKEY", api_key)
         .send()
         .await
-        .map_err(network_err)?;
+        .map_err(send_err)?;
 
     let body: Value = match read_json(resp).await {
         Ok(b) => b,

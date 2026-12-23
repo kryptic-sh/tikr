@@ -3,8 +3,9 @@
 //! Binance REST API errors are returned as JSON:
 //! `{"code": -1121, "msg": "Invalid symbol."}`.
 //!
-//! We map known codes to appropriate [`VenueError`] variants. Unknown codes
-//! fall through to [`VenueError::Rejected`] with the raw message.
+//! We map known codes to appropriate [`VenueError`] variants. Codes that leave
+//! the outcome of a request open become [`VenueError::Unknown`]; codes not
+//! listed fall through to [`VenueError::Rejected`] with the raw message.
 //!
 //! ## Cancel idempotency
 //!
@@ -44,6 +45,14 @@ pub fn parse_binance_error_code(code: i32, msg: &str) -> VenueError {
         // Post-only crossed / would have matched (GTX rejected).
         -1013 => VenueError::Rejected {
             reason: format!("post-only order would have crossed (code {code}): {msg}"),
+        },
+
+        // The request reached Binance, which cannot say what became of it:
+        // -1000 unknown, -1001 disconnected, -1006 unexpected response, -1007
+        // backend timeout.
+        -1000 | -1001 | -1006 | -1007 => VenueError::Unknown {
+            reason: format!("binance error (code {code}): {msg}"),
+            client_id: None,
         },
 
         // Rate-limit hit. -1003 = too many requests (weight); -1015 = too many
@@ -143,6 +152,18 @@ mod tests {
                 check(
                     |e| matches!(e, VenueError::Rejected { reason } if reason.contains("post-only")),
                 ),
+            ),
+            (
+                -1006,
+                "An unexpected response was received from the message bus.",
+                "Unknown",
+                check(|e| matches!(e, VenueError::Unknown { .. })),
+            ),
+            (
+                -1007,
+                "Timeout waiting for response from backend server.",
+                "Unknown",
+                check(|e| matches!(e, VenueError::Unknown { .. })),
             ),
             (
                 -9999,

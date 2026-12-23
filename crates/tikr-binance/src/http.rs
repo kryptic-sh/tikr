@@ -12,8 +12,9 @@
 //!
 //! [`read_body`] is the single choke point: it checks the status generally,
 //! maps every throttling status (429 / 418 / 403) to [`VenueError::RateLimited`]
-//! honoring the real `Retry-After` header, surfaces any other non-2xx as a
-//! clear [`VenueError::Rejected`] (never a decode error), and records the
+//! honoring the real `Retry-After` header, a 5xx or 408 to
+//! [`VenueError::Unknown`] (the request may have been carried out), surfaces any
+//! other non-2xx as a clear error (never a decode error), and records the
 //! `X-MBX-USED-WEIGHT-1M` header so the orchestrator can watch how close it is
 //! to the IP weight cap (USD-M futures: 2400/min).
 
@@ -25,7 +26,7 @@ use serde_json::Value;
 use tikr_venue::VenueError;
 
 use crate::errors::parse_binance_error_code;
-use crate::futs::network_err;
+use crate::outcome::unknown;
 
 /// Last observed `X-MBX-USED-WEIGHT-1M` (request weight consumed in the current
 /// rolling minute), updated on every REST response. `0` until the first call.
@@ -49,6 +50,8 @@ const DEFAULT_IP_BAN_MS: u64 = 60_000;
 /// non-JSON error body can never reach a JSON parser:
 /// - **429 / 418 / 403** → [`VenueError::RateLimited`] honoring `Retry-After`
 ///   (403 = CloudFront block; treated as a throttle so callers back off).
+/// - **5xx / 408**, or a body that cannot be read on anything but a 4xx →
+///   [`VenueError::Unknown`], whatever the body says.
 /// - any other **non-2xx** → [`VenueError::Rejected`] carrying the status +
 ///   a body snippet (or Binance's `{code,msg}` if the body parses).
 ///
@@ -74,7 +77,17 @@ pub(crate) async fn read_body(resp: Response) -> Result<String, VenueError> {
         .and_then(|s| s.trim().parse::<u64>().ok())
         .map(|secs| secs.saturating_mul(1000));
 
-    let text = resp.text().await.map_err(network_err)?;
+    let text = match resp.text().await {
+        Ok(text) => text,
+        // The status alone says a 4xx was refused.
+        Err(_) if status.is_client_error() => String::new(),
+        Err(e) => {
+            return Err(unknown(format!(
+                "binance HTTP {code}: body unreadable: {:?}",
+                e.without_url()
+            )));
+        }
+    };
 
     if status.is_success() {
         return Ok(text);
@@ -93,6 +106,14 @@ pub(crate) async fn read_body(resp: Response) -> Result<String, VenueError> {
         });
     }
 
+    // Binance documents the execution status of a 5xx as unknown; 408 is its
+    // gateway giving up on the backend. Overload (-1008) comes with a 503:
+    // nothing here confirms it was never carried out, so it is unknown too.
+    if status.is_server_error() || code == 408 {
+        let snippet: String = text.chars().take(200).collect();
+        return Err(unknown(format!("binance HTTP {code}: {snippet}")));
+    }
+
     // Other non-2xx: prefer Binance's structured `{code,msg}` error if the
     // body happens to be JSON; otherwise a clear HTTP-status error with a
     // truncated snippet — never a raw JSON-decode error.
@@ -107,10 +128,11 @@ pub(crate) async fn read_body(resp: Response) -> Result<String, VenueError> {
     })
 }
 
-/// [`read_body`] + parse the success body as a [`serde_json::Value`].
+/// [`read_body`] + parse the success body as a [`serde_json::Value`]. A 2xx body
+/// that is not JSON leaves the outcome unknown.
 pub(crate) async fn read_json(resp: Response) -> Result<Value, VenueError> {
     let text = read_body(resp).await?;
-    serde_json::from_str(&text).map_err(json_err)
+    serde_json::from_str(&text).map_err(|e| unknown(format!("unreadable response: {e}")))
 }
 
 /// [`read_body`] + deserialize the success body into `T`.

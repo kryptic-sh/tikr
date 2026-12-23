@@ -57,9 +57,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tikr_core::{Asset, Decimal, Fill, Notional, Price, QuoteId, Size, Timestamp};
-use tikr_venue::VenueError;
+use tikr_venue::{ClientId, VenueError};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -136,7 +136,12 @@ impl ExchangeClient {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
 
-        let http = HttpClient::new();
+        // Without a timeout a lost reply would hold the caller for ever.
+        let http = HttpClient::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(internal_err)?;
         let (asset_index, sz_decimals) = fetch_meta(&http, &info_url).await?;
 
         Ok(Self {
@@ -281,7 +286,7 @@ impl ExchangeClient {
             .json(&body)
             .send()
             .await
-            .map_err(network_err)?;
+            .map_err(send_err)?;
 
         let status = resp.status();
         if status.as_u16() == 429 {
@@ -289,9 +294,19 @@ impl ExchangeClient {
                 retry_after_ms: 1000,
             });
         }
+        // A server error or gateway timeout does not say what became of the
+        // action.
+        if status.is_server_error() || status.as_u16() == 408 {
+            return Err(unknown(format!("HTTP {status}")));
+        }
 
-        let json_resp: Value = resp.json().await.map_err(internal_err)?;
-        Ok(json_resp)
+        match resp.json().await {
+            Ok(json_resp) => Ok(json_resp),
+            Err(_) if status.is_client_error() => Err(VenueError::Rejected {
+                reason: format!("HTTP {status}"),
+            }),
+            Err(e) => Err(unknown(format!("HTTP {status}: unreadable response: {e}"))),
+        }
     }
 
     // -------------------------------------------------------------------
@@ -355,8 +370,10 @@ impl ExchangeClient {
             "placing order"
         );
 
-        let resp = self.post_action(action, nonce).await?;
-        parse_order_response(&resp)
+        self.post_action(action, nonce)
+            .await
+            .and_then(|resp| parse_order_response(&resp))
+            .map_err(|e| e.with_client_id(ClientId(quote_id)))
     }
 
     /// Cancel an order by `oid` (extracted from `QuoteId`).
@@ -743,17 +760,15 @@ fn parse_order_response(resp: &Value) -> Result<u64, VenueError> {
             .to_string();
         return classify_rejection(reason);
     }
-    let status = resp.pointer("/response/data/statuses/0").ok_or_else(|| {
-        VenueError::Internal(Box::new(std::io::Error::other(format!(
-            "unexpected order response shape: {}",
-            resp
-        ))))
-    })?;
+    // An answer of another shape does not say the order was not placed.
+    let status = resp
+        .pointer("/response/data/statuses/0")
+        .ok_or_else(|| unknown(format!("unexpected order response shape: {resp}")))?;
     if let Some(resting) = status.get("resting") {
         let oid = resting
             .get("oid")
             .and_then(Value::as_u64)
-            .ok_or_else(|| VenueError::Internal(Box::new(std::io::Error::other("missing oid"))))?;
+            .ok_or_else(|| unknown("missing oid"))?;
         info!(oid, "order placed");
         return Ok(oid);
     }
@@ -764,14 +779,13 @@ fn parse_order_response(resp: &Value) -> Result<u64, VenueError> {
     // A missing oid must be an error, not a silent 0: QuoteId(0) breaks all
     // subsequent cancel/fill correlation for the order.
     if let Some(filled) = status.get("filled") {
-        let oid = filled.get("oid").and_then(Value::as_u64).ok_or_else(|| {
-            VenueError::Internal(Box::new(std::io::Error::other("filled status missing oid")))
-        })?;
+        let oid = filled
+            .get("oid")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| unknown("filled status missing oid"))?;
         return Ok(oid);
     }
-    Err(VenueError::Internal(Box::new(std::io::Error::other(
-        format!("unexpected order status: {}", status),
-    ))))
+    Err(unknown(format!("unexpected order status: {status}")))
 }
 
 fn parse_cancel_response(resp: &Value) -> Result<(), VenueError> {
@@ -788,19 +802,26 @@ fn parse_cancel_response(resp: &Value) -> Result<(), VenueError> {
             reason: reason.to_string(),
         });
     }
-    // Per-order statuses in bulk cancel.
-    if let Some(statuses) = resp
+    // Per-order statuses in bulk cancel, each `"success"` or `{"error": ...}`.
+    // Any other shape does not say whether the orders still rest.
+    let unexpected = || unknown(format!("unexpected cancel response: {resp}"));
+    let statuses = resp
         .pointer("/response/data/statuses")
         .and_then(Value::as_array)
-    {
-        for s in statuses {
-            if let Some(err) = s.get("error").and_then(Value::as_str)
-                && !is_idempotent_cancel(err)
-            {
-                return Err(VenueError::Rejected {
-                    reason: err.to_string(),
-                });
-            }
+        .filter(|_| resp.get("status").and_then(Value::as_str) == Some("ok"))
+        .ok_or_else(unexpected)?;
+    for s in statuses {
+        if s.as_str() == Some("success") {
+            continue;
+        }
+        let err = s
+            .get("error")
+            .and_then(Value::as_str)
+            .ok_or_else(unexpected)?;
+        if !is_idempotent_cancel(err) {
+            return Err(VenueError::Rejected {
+                reason: err.to_string(),
+            });
         }
     }
     Ok(())
@@ -932,6 +953,24 @@ pub fn oid_from_quote_id(id: QuoteId) -> u64 {
 
 pub(crate) fn network_err(e: reqwest::Error) -> VenueError {
     VenueError::Network(std::io::Error::other(e.to_string()))
+}
+
+/// A request that may or may not have been carried out.
+fn unknown(reason: impl std::fmt::Display) -> VenueError {
+    VenueError::Unknown {
+        reason: reason.to_string(),
+        client_id: None,
+    }
+}
+
+/// The error of an action that got no response. Only a connection that was
+/// never made shows that the venue did not get it.
+fn send_err(e: reqwest::Error) -> VenueError {
+    if e.is_connect() || e.is_builder() {
+        network_err(e)
+    } else {
+        unknown(format!("no response: {e:?}"))
+    }
 }
 
 pub(crate) fn internal_err(e: reqwest::Error) -> VenueError {
@@ -1248,3 +1287,6 @@ mod tests {
         assert_eq!(json["t"]["limit"]["tif"], "Alo");
     }
 }
+
+#[cfg(test)]
+pub(crate) mod unknown_tests;

@@ -4,12 +4,13 @@
 //! to a single endpoint with a `type` discriminator.
 
 use crate::HyperliquidEnv;
+use crate::exchange::quote_id_from_oid;
 use crate::mapping::*;
 use crate::messages::*;
 use reqwest::Client as HttpClient;
-use serde_json::json;
+use serde_json::{Value, json};
 use tikr_core::{Fill, Position, Snapshot, Symbol};
-use tikr_venue::{OpenOrder, VenueError};
+use tikr_venue::{OpenOrder, OrderState, VenueError};
 
 pub(crate) struct HyperliquidClient {
     http: HttpClient,
@@ -82,6 +83,47 @@ impl HyperliquidClient {
             .collect())
     }
 
+    /// Look an order up by the cloid it was sent with (`orderStatus`).
+    pub(crate) async fn order_status(
+        &self,
+        user: &str,
+        cloid: &str,
+    ) -> Result<OrderState, VenueError> {
+        let body = json!({ "type": "orderStatus", "user": user, "oid": cloid });
+        let resp = self
+            .http
+            .post(&self.info_url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(network_err)?;
+        let status = resp.status();
+        if status.as_u16() == 429 {
+            return Err(VenueError::RateLimited {
+                retry_after_ms: 1000,
+            });
+        }
+        // Only a refusal is an answer: the runner asks again, for as long as
+        // it takes, for anything that is not.
+        if status.is_client_error() && status.as_u16() != 408 {
+            return Err(VenueError::Rejected {
+                reason: format!("orderStatus: HTTP {status}"),
+            });
+        }
+        let unanswered = |reason: String| VenueError::Unknown {
+            reason,
+            client_id: None,
+        };
+        if !status.is_success() {
+            return Err(unanswered(format!("orderStatus: HTTP {status}")));
+        }
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| unanswered(format!("orderStatus: {e}")))?;
+        parse_order_status(&body)
+    }
+
     /// Fetch the user's currently-resting orders for `symbol`.
     ///
     /// Queries the account-wide `openOrders` list and filters to the requested
@@ -110,10 +152,91 @@ impl HyperliquidClient {
     }
 }
 
+fn parse_order_status(body: &Value) -> Result<OrderState, VenueError> {
+    let unexpected = || {
+        VenueError::Internal(Box::new(std::io::Error::other(format!(
+            "unexpected orderStatus response: {body}"
+        ))))
+    };
+    match body.get("status").and_then(Value::as_str) {
+        Some("unknownOid") => Ok(OrderState::Absent),
+        Some("order") => {
+            let oid = body.pointer("/order/order/oid").and_then(Value::as_u64);
+            let status = body.pointer("/order/status").and_then(Value::as_str);
+            let (Some(oid), Some(status)) = (oid, status) else {
+                return Err(unexpected());
+            };
+            let id = quote_id_from_oid(oid);
+            // Every status but these two is final: `canceled`, `rejected` and
+            // their variants.
+            Ok(match status {
+                "open" | "triggered" => OrderState::Resting(id),
+                "filled" => OrderState::Filled(id),
+                _ => OrderState::Closed(id),
+            })
+        }
+        _ => Err(unexpected()),
+    }
+}
+
 fn network_err(e: reqwest::Error) -> VenueError {
     VenueError::Network(std::io::Error::other(e.to_string()))
 }
 
 fn internal_err(e: reqwest::Error) -> VenueError {
     VenueError::Internal(Box::new(e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exchange::unknown_tests::{Reply, listener};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_lookup_with_no_answer_is_told_from_a_refused_one() {
+        let ask = async |reply: Reply| {
+            let client = HyperliquidClient {
+                http: HttpClient::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(5))
+                    .build()
+                    .unwrap(),
+                info_url: listener(reply).await,
+            };
+            client.order_status("0x0", "0x1").await.unwrap_err()
+        };
+        for reply in [
+            Reply::Answer("502 Bad Gateway", ""),
+            Reply::Answer("200 OK", "not json"),
+        ] {
+            let error = ask(reply).await;
+            assert!(
+                matches!(error, VenueError::Unknown { .. }),
+                "{reply:?}: {error:?}"
+            );
+        }
+        let error = ask(Reply::Answer("400 Bad Request", "")).await;
+        assert!(matches!(error, VenueError::Rejected { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn an_order_status_answer_says_where_the_order_is() {
+        let status = |status: &str| {
+            let body = json!({
+                "status": "order",
+                "order": { "order": { "oid": 42 }, "status": status },
+            });
+            parse_order_status(&body).unwrap()
+        };
+        let id = quote_id_from_oid(42);
+        assert_eq!(status("open"), OrderState::Resting(id));
+        assert_eq!(status("filled"), OrderState::Filled(id));
+        assert_eq!(status("canceled"), OrderState::Closed(id));
+        assert_eq!(
+            parse_order_status(&json!({ "status": "unknownOid" })).unwrap(),
+            OrderState::Absent
+        );
+        assert!(parse_order_status(&json!({ "status": "other" })).is_err());
+    }
 }

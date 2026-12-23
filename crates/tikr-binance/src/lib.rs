@@ -20,6 +20,12 @@
 //! `TIKR_BINANCE_ENABLE_MAINNET=1`. Without it every write call returns
 //! `VenueError::Rejected { reason: "mainnet writes disabled..." }`.
 //!
+//! ## Unknown outcomes
+//!
+//! A write that gets no response, a 5xx or 408, or error -1000, -1001, -1006 or
+//! -1007 returns `VenueError::Unknown`: it may have been carried out. A limit
+//! order's error names its `clientOrderId`, for `Venue::order_status`.
+//!
 //! ## Signing
 //!
 //! HMAC-SHA256 (hex) or Ed25519 (base64) over the query string;
@@ -52,6 +58,7 @@ pub mod futs;
 pub mod http;
 pub mod liquidation_stream;
 pub mod mark_price_stream;
+mod outcome;
 pub mod sign;
 pub mod spot;
 pub mod trade_stream;
@@ -74,7 +81,7 @@ use std::sync::{Arc, Mutex};
 use tikr_core::{
     Fill, MarketEvent, Position, Price, Side, SignedSize, Size, Snapshot, Symbol, Timestamp,
 };
-use tikr_venue::{QuoteId, QuoteIntent, Venue, VenueError};
+use tikr_venue::{ClientId, OrderState, QuoteId, QuoteIntent, Venue, VenueError};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -252,6 +259,9 @@ pub async fn symbol_filters(
 pub struct BinanceClient {
     env: BinanceEnv,
     http: HttpClient,
+    /// Base of every REST call the client makes: [`BinanceEnv::rest_base_url`],
+    /// or a local listener in tests.
+    rest_url: String,
     api_key: String,
     key_material: BinanceKeyMaterial,
     mainnet_writes_enabled: bool,
@@ -313,7 +323,7 @@ impl BinanceClient {
             return Ok(crate::futs::FuturesPositionRisk::default());
         }
         let sym_str = binance_symbol(symbol);
-        let base_url = self.env.rest_base_url();
+        let base_url = &self.rest_url;
         crate::futs::get_position_risk(
             &self.http,
             base_url,
@@ -430,6 +440,7 @@ impl BinanceClient {
         let client = Self {
             env,
             http,
+            rest_url: base_url.to_string(),
             api_key,
             key_material,
             mainnet_writes_enabled,
@@ -529,7 +540,7 @@ impl BinanceClient {
         }
         crate::futs::get_balance(
             &self.http,
-            self.env.rest_base_url(),
+            &self.rest_url,
             &self.api_key,
             &self.key_material,
             asset,
@@ -626,8 +637,13 @@ impl BinanceClient {
                 .await;
                 match placed {
                     Ok(per) => {
-                        for (&pi, res) in chunk.iter().zip(per) {
+                        let mut per = per.into_iter();
+                        for &pi in chunk {
                             let (orig_idx, prep) = (prepped[pi].0, &prepped[pi].1);
+                            let res = per
+                                .next()
+                                .unwrap_or_else(|| Err(outcome::unknown("no answer for this leg")))
+                                .map_err(|e| e.with_client_id(prep.client_id));
                             if let Ok(venue_qid) = &res
                                 && let Ok(mut map) = self.quote_symbols.lock()
                             {
@@ -643,7 +659,9 @@ impl BinanceClient {
                         // cooldown arms no matter which result it inspects.
                         let reason = format!("batch place request failed: {e:?}");
                         for &pi in chunk {
-                            out.push((prepped[pi].0, Err(clone_batch_err(&e, &reason))));
+                            let (orig_idx, prep) = (prepped[pi].0, &prepped[pi].1);
+                            let error = clone_batch_err(&e, &reason).with_client_id(prep.client_id);
+                            out.push((orig_idx, Err(error)));
                         }
                     }
                 }
@@ -659,8 +677,8 @@ impl BinanceClient {
 
 /// Reconstruct a faithful per-element error from a request-level batch failure.
 /// `VenueError` isn't `Clone`, so we rebuild the variants the caller acts on —
-/// `RateLimited` (arms the runner's cooldown) and `UnknownQuote` (idempotent) —
-/// and fall back to a string-cloned `Rejected` for everything else.
+/// `RateLimited` (arms the runner's cooldown), `UnknownQuote` (idempotent), `Unknown`
+/// (never read as refused). Everything else falls back to a string-cloned `Rejected`.
 /// `-5027 "No need to modify the order"` — Binance refuses a no-op modify whose
 /// new price+qty are identical to the resting order (common after tick-rounding
 /// turns a sub-tick price change into the same wire price). The order is already
@@ -675,6 +693,7 @@ fn clone_batch_err(e: &VenueError, reason: &str) -> VenueError {
             retry_after_ms: *retry_after_ms,
         },
         VenueError::UnknownQuote => VenueError::UnknownQuote,
+        VenueError::Unknown { .. } => outcome::unknown(reason),
         VenueError::ReduceOnlyRejected { .. } => VenueError::ReduceOnlyRejected {
             reason: reason.to_string(),
         },
@@ -692,6 +711,8 @@ struct PreppedOrder {
     price: String,
     size: String,
     coid: String,
+    /// The order `coid` names.
+    client_id: ClientId,
     side: Side,
     tif: tikr_core::TimeInForce,
     reduce_only: bool,
@@ -716,7 +737,7 @@ impl Venue for BinanceClient {
     /// flatten without paying for a full 20-level fetch.
     async fn snapshot(&self, symbol: &Symbol) -> Result<Snapshot, VenueError> {
         let sym_str = binance_symbol(symbol);
-        let base_url = self.env.rest_base_url();
+        let base_url = self.rest_url.as_str();
         let path = if self.env.is_futures() {
             "fapi/v1/depth"
         } else {
@@ -812,9 +833,9 @@ impl Venue for BinanceClient {
         let coid = Self::client_order_id(placement_qid);
         let price_str = Self::format_decimal(price.0);
         let size_str = Self::format_decimal(size.0);
-        let base_url = self.env.rest_base_url();
+        let base_url = self.rest_url.as_str();
 
-        let venue_qid = if let Some(ws) = &self.ws_order {
+        let placed = if let Some(ws) = &self.ws_order {
             // WS-API order.place (futures + Ed25519). Same coid → same
             // orderId-derived QuoteId, so the map recording below is unchanged.
             ws.place(
@@ -826,7 +847,7 @@ impl Venue for BinanceClient {
                 intent.tif,
                 intent.reduce_only,
             )
-            .await?
+            .await
         } else if self.env.is_futures() {
             crate::futs::place_order(
                 &self.http,
@@ -841,7 +862,7 @@ impl Venue for BinanceClient {
                 intent.tif,
                 intent.reduce_only,
             )
-            .await?
+            .await
         } else {
             // Spot holds no position to flip, so it takes no `reduce_only`.
             crate::spot::place_order(
@@ -855,8 +876,9 @@ impl Venue for BinanceClient {
                 &size_str,
                 &coid,
             )
-            .await?
+            .await
         };
+        let venue_qid = placed.map_err(|e| e.with_client_id(ClientId(placement_qid)))?;
 
         // Record (venue_qid → (symbol, clientOrderId)) so `cancel(venue_qid)`
         // can find both the symbol AND the original clientOrderId the venue
@@ -891,7 +913,7 @@ impl Venue for BinanceClient {
         let size_str = Self::format_decimal(size.0);
         let venue_qid = crate::futs::place_reduce_only_limit(
             &self.http,
-            self.env.rest_base_url(),
+            &self.rest_url,
             &self.api_key,
             &self.key_material,
             &sym_str,
@@ -900,7 +922,8 @@ impl Venue for BinanceClient {
             &size_str,
             &coid,
         )
-        .await?;
+        .await
+        .map_err(|e| e.with_client_id(ClientId(placement_qid)))?;
         if let Ok(mut map) = self.quote_symbols.lock() {
             map.insert(venue_qid, (sym_str.clone(), coid));
         }
@@ -912,7 +935,7 @@ impl Venue for BinanceClient {
         let sym_str = binance_symbol(symbol);
         let size = round_size(&self.exchange_info_cache, &sym_str, qty)?;
         let size_str = Self::format_decimal(size.0);
-        let base_url = self.env.rest_base_url();
+        let base_url = self.rest_url.as_str();
         if self.env.is_futures() {
             crate::futs::place_market_order(
                 &self.http,
@@ -950,7 +973,7 @@ impl Venue for BinanceClient {
         self.check_mainnet_gate()?;
 
         let sym_str = binance_symbol(&intent.symbol);
-        let base_url = self.env.rest_base_url();
+        let base_url = self.rest_url.as_str();
 
         if self.env.is_futures() {
             // Recover the venue orderId from the QuoteId. QuoteId is
@@ -1048,6 +1071,8 @@ impl Venue for BinanceClient {
                         map.remove(&id);
                     }
                 }
+                // It may rest still: a second order could double it.
+                Err(e @ VenueError::Unknown { .. }) => return Err(e),
                 Err(e) => {
                     warn!(error = ?e, "requote (spot): cancel failed; proceeding with new quote");
                 }
@@ -1077,7 +1102,7 @@ impl Venue for BinanceClient {
             );
             return Ok(());
         };
-        let base_url = self.env.rest_base_url();
+        let base_url = self.rest_url.as_str();
         let result = if let Some(ws) = &self.ws_order {
             // WS-API order.cancel by origClientOrderId (idempotent on -2011/-2013).
             ws.cancel(&sym_str, &coid).await
@@ -1131,7 +1156,7 @@ impl Venue for BinanceClient {
         if self.ws_order.is_some() {
             return futures::future::join_all(intents.into_iter().map(|i| self.quote(i))).await;
         }
-        let base_url = self.env.rest_base_url();
+        let base_url = self.rest_url.as_str();
         let mut results: Vec<Option<Result<QuoteId, VenueError>>> =
             (0..intents.len()).map(|_| None).collect();
         // Prep each intent; keep the owned wire strings alive for the borrow.
@@ -1145,13 +1170,15 @@ impl Venue for BinanceClient {
                     continue;
                 }
             };
+            let placement_qid = QuoteId::new();
             prepped.push((
                 idx,
                 PreppedOrder {
                     sym: sym_str,
                     price: Self::format_decimal(price.0),
                     size: Self::format_decimal(size.0),
-                    coid: Self::client_order_id(QuoteId::new()),
+                    coid: Self::client_order_id(placement_qid),
+                    client_id: ClientId(placement_qid),
                     side: intent.side,
                     tif: intent.tif,
                     reduce_only: intent.reduce_only,
@@ -1207,7 +1234,7 @@ impl Venue for BinanceClient {
         if self.ws_order.is_some() {
             return futures::future::join_all(ids.into_iter().map(|id| self.cancel(id))).await;
         }
-        let base_url = self.env.rest_base_url();
+        let base_url = self.rest_url.as_str();
         let mut results: Vec<Option<Result<(), VenueError>>> =
             (0..ids.len()).map(|_| None).collect();
         // Resolve each id → (symbol, coid). A miss = already gone → Ok.
@@ -1239,7 +1266,11 @@ impl Venue for BinanceClient {
                 .await;
                 match cancelled {
                     Ok(per) => {
-                        for (&ri, res) in chunk.iter().zip(per) {
+                        let mut per = per.into_iter();
+                        for &ri in chunk {
+                            let res = per
+                                .next()
+                                .unwrap_or_else(|| Err(outcome::unknown("no answer for this leg")));
                             let (orig_idx, id) = (resolved[ri].0, ids[resolved[ri].0]);
                             if res.is_ok()
                                 && let Ok(mut map) = self.quote_symbols.lock()
@@ -1292,7 +1323,7 @@ impl Venue for BinanceClient {
             )
             .await;
         }
-        let base_url = self.env.rest_base_url();
+        let base_url = self.rest_url.as_str();
         let n = items.len();
         let mut results: Vec<Option<Result<(), VenueError>>> = (0..n).map(|_| None).collect();
 
@@ -1367,7 +1398,11 @@ impl Venue for BinanceClient {
                 .await;
                 match batch_res {
                     Ok(per_el) => {
-                        for (&pi, el_res) in chunk.iter().zip(per_el) {
+                        let mut per_el = per_el.into_iter();
+                        for &pi in chunk {
+                            let el_res = per_el
+                                .next()
+                                .unwrap_or_else(|| Err(outcome::unknown("no answer for this leg")));
                             let p = &prepped[pi];
                             let orig_idx = p.orig_idx;
                             match el_res {
@@ -1407,6 +1442,14 @@ impl Venue for BinanceClient {
                             }
                         }
                     }
+                    // Amending one by one could find an order gone because this
+                    // request amended it and it filled, and place it again.
+                    Err(e @ VenueError::Unknown { .. }) => {
+                        let reason = format!("batch modify request: {e}");
+                        for &pi in chunk {
+                            results[prepped[pi].orig_idx] = Some(Err(outcome::unknown(&reason)));
+                        }
+                    }
                     Err(_e) => {
                         // Request-level failure (e.g. one malformed element
                         // rejects the whole chunk). Retry each element on its own
@@ -1428,7 +1471,7 @@ impl Venue for BinanceClient {
 
     async fn open_orders(&self, symbol: &Symbol) -> Result<Vec<tikr_venue::OpenOrder>, VenueError> {
         let sym_str = binance_symbol(symbol);
-        let base_url = self.env.rest_base_url();
+        let base_url = self.rest_url.as_str();
         if !self.env.is_futures() {
             // Spot path not implemented yet — fall through to empty so
             // the runner's reconciliation simply does nothing on spot.
@@ -1486,7 +1529,7 @@ impl Venue for BinanceClient {
         self.check_mainnet_gate()?;
 
         let sym_str = binance_symbol(symbol);
-        let base_url = self.env.rest_base_url();
+        let base_url = self.rest_url.as_str();
 
         if self.env.is_futures() {
             crate::futs::cancel_all_orders(
@@ -1509,6 +1552,37 @@ impl Venue for BinanceClient {
         }
     }
 
+    /// Futures only: `GET /fapi/v1/order` by the `clientOrderId` sent.
+    async fn order_status(
+        &self,
+        symbol: &Symbol,
+        client_id: ClientId,
+    ) -> Result<OrderState, VenueError> {
+        if !self.env.is_futures() {
+            return Err(VenueError::Rejected {
+                reason: "order_status only supported on futures".to_string(),
+            });
+        }
+        let sym_str = binance_symbol(symbol);
+        let coid = Self::client_order_id(client_id.0);
+        let state = outcome::order_status(
+            &self.http,
+            &self.rest_url,
+            &self.api_key,
+            &self.key_material,
+            &sym_str,
+            &coid,
+        )
+        .await?;
+        // So that `cancel` can name an order whose placement got no answer.
+        if let OrderState::Resting(id) = state
+            && let Ok(mut map) = self.quote_symbols.lock()
+        {
+            map.insert(id, (sym_str, coid));
+        }
+        Ok(state)
+    }
+
     /// Return the current position for a symbol.
     ///
     /// Futures: REST call to `/fapi/v3/positionRisk` returns signed
@@ -1523,7 +1597,7 @@ impl Venue for BinanceClient {
         use tikr_core::Notional;
         if self.env.is_futures() {
             let sym_str = binance_symbol(symbol);
-            let base_url = self.env.rest_base_url();
+            let base_url = self.rest_url.as_str();
             let pr = crate::futs::get_position_risk(
                 &self.http,
                 base_url,
@@ -1558,7 +1632,7 @@ impl Venue for BinanceClient {
             return Ok(Vec::new());
         }
         let sym_str = binance_symbol(symbol);
-        let base_url = self.env.rest_base_url();
+        let base_url = self.rest_url.as_str();
         // Trait carries nanoseconds; Binance `startTime` is milliseconds.
         let start_ms = since_ts / 1_000_000;
         crate::futs::get_user_trades(

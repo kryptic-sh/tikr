@@ -30,7 +30,7 @@ use tikr_core::{
 };
 use tikr_risk::{RiskContext, RiskDecision, RiskGate};
 use tikr_strategy::{Strategy, StrategyContext};
-use tikr_venue::{QuoteId, QuoteIntent, Venue};
+use tikr_venue::{OrderState, QuoteId, QuoteIntent, Venue};
 use tokio::sync::{mpsc, watch};
 // Tokio's clock, not the standard one: a test with paused time can move it past
 // the cooldowns.
@@ -40,6 +40,7 @@ use uuid::Uuid;
 
 use crate::dispatch::{LiveDispatch, Market};
 use crate::held_exit::close_at_market;
+use crate::unknown::Origin;
 
 /// REST `userTrades` reconciliation look-back overlap. Each reconciliation
 /// tick re-fetches trades back to `last_seen − this` and relies on the
@@ -888,6 +889,8 @@ where
     // can take profit again. Tracked alongside the position sign for the reset.
     let mut tp_taken = false;
     let mut tp_last_sign: i32 = 0;
+    // What to commit if a maker flatten that got no answer turns out placed.
+    let mut unanswered_flatten: Option<crate::bagger::FlattenCommit> = None;
 
     // Bagger: runner-level inventory-risk flatten. Runs in both live + backtest.
     let bagger_cfg = config.bagger;
@@ -1082,6 +1085,11 @@ where
         // reproducible. The watch/timer branches are only briefly ready (just
         // after a fill / once a second), never perpetually, so they cannot
         // starve the event stream — safe for live too.
+        //
+        // An order the runner looked up left the book: reconcile now.
+        if !live.cooling() && live.unknown.take_reread() {
+            recon_tick.reset_immediately();
+        }
         tokio::select! {
             biased;
             // Shutdown FIRST: `biased` polls top-to-bottom, so this must precede
@@ -1385,6 +1393,14 @@ where
                 // resting grid so the strategy re-seeds clean at the current
                 // touch this same tick (mirrors the liquidation path). Active in
                 // both live and backtest.
+                for (state, _) in live.unknown.take_settled(Origin::Bagger) {
+                    if matches!(state, OrderState::Resting(_) | OrderState::Filled(_))
+                        && let Some(commit) = unanswered_flatten.take()
+                    {
+                        bagger_flattens = bagger_flattens.saturating_add(1);
+                        bagger_state.commit(commit);
+                    }
+                }
                 if bagger_enabled && last_mark.0 > Decimal::ZERO {
                     let pos_now = tracker.snapshot();
                     let size = pos_now.size.0;
@@ -1454,6 +1470,8 @@ where
                             // buying-power cut, wallet bracket) can't re-fire every
                             // tick. Live also needs it for async fill latency.
                             if qty > Decimal::ZERO
+                                // A stop waits for no maker order.
+                                && (d.taker || !live.unknown.holds(Origin::Bagger))
                                 && ts.0.saturating_sub(last_bagger_flatten_ns)
                                     >= BAGGER_FLATTEN_COOLDOWN_NS
                                 && let Some(px) = touch.filter(|p| *p > Decimal::ZERO)
@@ -1555,14 +1573,43 @@ where
                                                 "bagger flatten (live)"
                                             );
                                         }
-                                        Err(e) => warn!(
-                                            reason = d.reason,
-                                            side = ?d.side,
-                                            qty = %qty,
-                                            taker = d.taker,
-                                            error = ?e,
-                                            "bagger flatten (live) FAILED"
-                                        ),
+                                        Err(e) => {
+                                            warn!(
+                                                reason = d.reason,
+                                                side = ?d.side,
+                                                qty = %qty,
+                                                taker = d.taker,
+                                                error = ?e,
+                                                "bagger flatten (live) FAILED"
+                                            );
+                                            // A taker close never rests, and is
+                                            // evaluated again after the cooldown.
+                                            if !d.taker {
+                                                let intent = QuoteIntent {
+                                                    symbol: symbol.clone(),
+                                                    side: d.side,
+                                                    price: Price(px),
+                                                    size: tikr_core::Size(qty),
+                                                    tif: tikr_core::TimeInForce::PostOnly,
+                                                    kind: tikr_core::QuoteKind::Point,
+                                                    reduce_only: true,
+                                                };
+                                                if live.unknown.track_if_unknown(
+                                                    &e,
+                                                    &intent,
+                                                    Origin::Bagger,
+                                                ) {
+                                                    unanswered_flatten = Some(d.commit);
+                                                }
+                                            } else if matches!(
+                                                e,
+                                                tikr_venue::VenueError::Unknown { .. }
+                                            ) {
+                                                // It may have filled: read the
+                                                // position before trimming again.
+                                                live.unknown.ask_reread();
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -2340,6 +2387,18 @@ where
                         tp_last_sign = sign;
                     }
 
+                    // A take-profit that got no answer, now looked up.
+                    for (state, intent) in live.unknown.take_settled(Origin::TakeProfit) {
+                        match state {
+                            OrderState::Resting(id) => {
+                                tp_quote_id = Some(id);
+                                tp_price = Some(intent.price.0);
+                            }
+                            OrderState::Filled(_) => tp_taken = true,
+                            OrderState::Closed(_) | OrderState::Absent => {}
+                        }
+                    }
+
                     // Clear a resolved order (gone from the mirror). If we still
                     // held its id (we didn't cancel it ourselves — the re-peg /
                     // reversal paths below null it explicitly), it FILLED → latch
@@ -2374,7 +2433,16 @@ where
                             _ => false,
                         };
                         if unrealized < threshold || drifted {
-                            let _ = venue.cancel(id).await;
+                            match venue.cancel(id).await {
+                                Ok(()) | Err(tikr_venue::VenueError::UnknownQuote) => {}
+                                // It may still rest: owed like any other cancel,
+                                // and no new one goes out until it is confirmed.
+                                Err(e) => {
+                                    warn!(error = ?e, "take-profit: cancel failed — retrying");
+                                    live.note_rate_limit(&e);
+                                    live.owe_cancel(id);
+                                }
+                            }
                             fill_sim.drop_quote(id);
                             fill_sim.unmark_manager(id);
                             tp_quote_id = None;
@@ -2393,6 +2461,8 @@ where
                     // nothing is currently resting. Reduce-only maker at the touch.
                     if tp_quote_id.is_none()
                         && !tp_taken
+                        && !live.owes_cancel()
+                        && !live.unknown.holds(Origin::TakeProfit)
                         && threshold > Decimal::ZERO
                         && unrealized >= threshold
                         && size != Decimal::ZERO
@@ -2402,25 +2472,22 @@ where
                             && let Some(px) = touch
                             && px > Decimal::ZERO
                         {
+                            let intent = QuoteIntent {
+                                symbol: symbol.clone(),
+                                side: tp_side,
+                                price: Price(px),
+                                size: tikr_core::Size(half),
+                                tif: tikr_core::TimeInForce::PostOnly,
+                                kind: tikr_core::QuoteKind::Point,
+                                reduce_only: true,
+                            };
                             match venue
                                 .reduce_only_limit(&symbol, tp_side, Price(px), tikr_core::Size(half))
                                 .await
                             {
                                 Ok(id) => {
                                     let now_ts = last_event_ts.unwrap_or(Timestamp(0));
-                                    fill_sim.enqueue_place_with_id(
-                                        QuoteIntent {
-                                            symbol: symbol.clone(),
-                                            side: tp_side,
-                                            price: Price(px),
-                                            size: tikr_core::Size(half),
-                                            tif: tikr_core::TimeInForce::PostOnly,
-                                            kind: tikr_core::QuoteKind::Point,
-                                            reduce_only: false,
-                                        },
-                                        now_ts,
-                                        id,
-                                    );
+                                    fill_sim.enqueue_place_with_id(intent, now_ts, id);
                                     // Hide this reduce-only order from the
                                     // strategy so it can't re-quote against or
                                     // cancel the manager's profit-lock.
@@ -2436,7 +2503,12 @@ where
                                     );
                                 }
                                 Err(e) => {
-                                    warn!(error = ?e, "take-profit: reduce_only_limit failed")
+                                    warn!(error = ?e, "take-profit: reduce_only_limit failed");
+                                    live.unknown.track_if_unknown(
+                                        &e,
+                                        &intent,
+                                        Origin::TakeProfit,
+                                    );
                                 }
                             }
                         }
@@ -2584,8 +2656,12 @@ where
                                 venue_pos.avg_entry,
                             );
                         }
+                        live.unknown.reread_done();
                     }
-                    Err(e) => warn!(error = ?e, "position drift check: venue.position failed"),
+                    Err(e) => {
+                        warn!(error = ?e, "position drift check: venue.position failed");
+                        live.unknown.reread_failed();
+                    }
                 }
                 // Order reconciliation: ground-truth via venue.open_orders.
                 // Drop any FillSim ghosts (silent cancel / expiry / lost WS
@@ -2614,12 +2690,14 @@ where
                                 manager_orders,
                                 "order reconciliation: open count > max_expected, cancelling all"
                             );
+                            let sent = Instant::now();
                             if let Err(e) = venue.cancel_all(&symbol).await {
                                 warn!(error = ?e, "orphan sweep: cancel_all failed");
                                 live.note_rate_limit(&e);
                                 live.owe_cancel_all();
                             } else {
                                 fill_sim.drop_quotes_for(&symbol);
+                                live.unknown.cancel_all_confirmed(sent);
                             }
                         }
                         let (removed, added) = fill_sim.reconcile_quotes_for(&symbol, &orders);
@@ -3403,6 +3481,7 @@ pub(crate) mod tests {
     }
 
     use crate::multi::{MultiSymbolRun, run_multi};
+    use crate::unknown::tests::unanswered;
     use async_trait::async_trait;
     use futures::stream::{self, BoxStream};
     use std::future::Future;
@@ -3412,7 +3491,7 @@ pub(crate) mod tests {
     use tikr_backtest::fill_sim::{FillSim, FillSimConfig, VenueFees};
     use tikr_core::{Asset, Level, MarketKind, Notional, Size, VenueId};
     use tikr_strategy::{LayeredGrid, LayeredGridConfig, Strategy};
-    use tikr_venue::{OpenOrder, QuoteId, QuoteIntent, Venue, VenueError};
+    use tikr_venue::{ClientId, OpenOrder, QuoteId, QuoteIntent, Venue, VenueError};
     use tokio::sync::watch;
 
     fn cap_test_symbol() -> Symbol {
@@ -3782,7 +3861,8 @@ pub(crate) mod tests {
         assert_eq!(quote_size(&out[0]), Decimal::new(1000, 3)); // untouched
     }
 
-    /// A write the runner asked of the venue, logged whether or not it failed.
+    /// A write or an order lookup the runner asked of the venue, logged whether
+    /// or not it failed.
     #[derive(Debug, Clone)]
     pub(crate) enum Call {
         Quote(QuoteIntent),
@@ -3791,6 +3871,7 @@ pub(crate) mod tests {
         CancelAll,
         ReduceOnlyLimit,
         MarketClose(Side, Decimal),
+        Lookup(ClientId),
     }
 
     /// The venue methods a test can script to fail.
@@ -3803,6 +3884,8 @@ pub(crate) mod tests {
         MarketClose,
         Position,
         OpenOrders,
+        Status,
+        ReduceOnlyLimit,
     }
 
     pub(crate) struct MockVenue {
@@ -3817,13 +3900,17 @@ pub(crate) mod tests {
         /// Every write, in the order it arrived.
         pub(crate) log: Arc<Mutex<Vec<Call>>>,
         /// Errors the next calls of a method answer with, oldest first.
-        errors: Arc<Mutex<HashMap<Op, VecDeque<VenueError>>>>,
+        pub(crate) errors: Arc<Mutex<HashMap<Op, VecDeque<VenueError>>>>,
         /// The event stream stays open after its last event.
         quiet: bool,
         /// Signed position size `position` answers with.
         pub(crate) position: Mutex<Decimal>,
         /// What `open_orders` answers with; cancels remove from it.
         pub(crate) resting: Arc<Mutex<Vec<OpenOrder>>>,
+        /// What `order_status` answers with.
+        pub(crate) status: Arc<Mutex<OrderState>>,
+        /// How often `fills_since` was asked: once per reconciliation.
+        reconciles: Arc<Mutex<u32>>,
     }
 
     impl MockVenue {
@@ -3838,6 +3925,8 @@ pub(crate) mod tests {
                 quiet: false,
                 position: Mutex::new(Decimal::ZERO),
                 resting: Arc::new(Mutex::new(Vec::new())),
+                status: Arc::new(Mutex::new(OrderState::Absent)),
+                reconciles: Arc::new(Mutex::new(0)),
             }
         }
         fn infinite_heartbeats() -> Self {
@@ -3946,11 +4035,25 @@ pub(crate) mod tests {
             _: Size,
         ) -> Result<QuoteId, VenueError> {
             self.record(Call::ReduceOnlyLimit);
+            self.scripted(Op::ReduceOnlyLimit)?;
             Ok(QuoteId::new())
         }
         async fn market_close(&self, _: &Symbol, side: Side, qty: Size) -> Result<(), VenueError> {
             self.record(Call::MarketClose(side, qty.0));
             self.scripted(Op::MarketClose)
+        }
+        async fn order_status(
+            &self,
+            _: &Symbol,
+            client_id: ClientId,
+        ) -> Result<OrderState, VenueError> {
+            self.record(Call::Lookup(client_id));
+            self.scripted(Op::Status)?;
+            Ok(*self.status.lock().unwrap())
+        }
+        async fn fills_since(&self, _: &Symbol, _: u64) -> Result<Vec<Fill>, VenueError> {
+            *self.reconciles.lock().unwrap() += 1;
+            Ok(Vec::new())
         }
     }
 
@@ -5022,6 +5125,252 @@ pub(crate) mod tests {
                 .all(|call| !matches!(call, Call::Quote(q) if !q.reduce_only)),
             "{log:?}"
         );
+    }
+
+    /// Bids once on every book update, or never.
+    struct Bidder(bool);
+
+    impl Strategy for Bidder {
+        type Config = ();
+
+        fn new((): ()) -> Self {
+            Self(true)
+        }
+
+        fn name(&self) -> &str {
+            "bidder"
+        }
+
+        fn on_event(
+            &mut self,
+            ctx: &StrategyContext<'_>,
+            event: &MarketEvent,
+        ) -> Vec<tikr_strategy::Action> {
+            if !self.0 || !matches!(event, MarketEvent::BookUpdate { .. }) {
+                return Vec::new();
+            }
+            vec![tikr_strategy::Action::Quote(QuoteIntent {
+                symbol: ctx.symbol.clone(),
+                side: Side::Bid,
+                price: Price(Decimal::from(100)),
+                size: Size(Decimal::ONE),
+                tif: tikr_core::TimeInForce::PostOnly,
+                kind: tikr_core::QuoteKind::Point,
+                reduce_only: false,
+            })]
+        }
+    }
+
+    /// Run a quiet `venue` through a live runner for `seconds`.
+    async fn run_live_for(
+        venue: MockVenue,
+        strategy: Bidder,
+        tune: impl FnOnce(&mut RunnerConfig),
+        seconds: u64,
+    ) -> Vec<Call> {
+        let temp = TempDir::new().unwrap();
+        let log = venue.log.clone();
+        let (_fill_tx, fill_rx) = mpsc::unbounded_channel::<Fill>();
+        let (tx, rx) = watch::channel(false);
+        let mut config = test_config(temp.path().into());
+        tune(&mut config);
+        let run = run_with_resume(
+            venue,
+            strategy,
+            fill_sim(),
+            make_symbol(),
+            rx,
+            config,
+            None,
+            None,
+            None,
+            Some(fill_rx),
+            None,
+        );
+        let stop = async {
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+            tx.send(true).unwrap();
+        };
+        tokio::join!(run, stop);
+        log.lock().unwrap().clone()
+    }
+
+    fn quiet_venue(events: Vec<MarketEvent>) -> MockVenue {
+        let mut venue = MockVenue::finite(events);
+        venue.quiet = true;
+        venue
+    }
+
+    /// A long position of two, bought at `avg_entry`.
+    fn long_two(avg_entry: i64) -> Position {
+        Position {
+            symbol: make_symbol(),
+            size: SignedSize(Decimal::from(2)),
+            avg_entry: Price(Decimal::from(avg_entry)),
+            realized_pnl: Notional(Decimal::ZERO),
+        }
+    }
+
+    fn placements(log: &[Call], wanted: fn(&Call) -> bool) -> usize {
+        log.iter().filter(|call| wanted(call)).count()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_order_that_filled_is_reconciled_at_once() {
+        let venue = quiet_venue(vec![book_event(1_000), book_event(2_000)]);
+        venue.fail(Op::Quote, unanswered());
+        *venue.status.lock().unwrap() = OrderState::Filled(QuoteId::new());
+        let reconciles = venue.reconciles.clone();
+        let log = run_live_for(venue, Bidder(true), |_| {}, 5).await;
+        // The second book update was handled, and its bid withheld.
+        assert_eq!(
+            placements(&log, |c| matches!(c, Call::Quote(_))),
+            1,
+            "{log:?}"
+        );
+        assert_eq!(
+            placements(&log, |c| matches!(c, Call::Lookup(_))),
+            1,
+            "{log:?}"
+        );
+        // Long before the next regular one.
+        assert_eq!(*reconciles.lock().unwrap(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_take_profit_with_no_answer_is_not_placed_twice() {
+        let venue = quiet_venue(vec![book_event(1_000)]);
+        venue.fail(Op::ReduceOnlyLimit, unanswered());
+        *venue.status.lock().unwrap() = OrderState::Resting(QuoteId::new());
+        let (_wallet, wallet_rx) = watch::channel(Decimal::from(1_000));
+        let tune = |config: &mut RunnerConfig| {
+            config.seed_position = Some(long_two(50));
+            config.wallet_rx = Some(wallet_rx);
+            config.take_profit_pct = Decimal::ONE;
+        };
+        let log = run_live_for(venue, Bidder(false), tune, 5).await;
+        assert_eq!(
+            placements(&log, |c| matches!(c, Call::ReduceOnlyLimit)),
+            1,
+            "{log:?}"
+        );
+        assert_eq!(
+            placements(&log, |c| matches!(c, Call::Lookup(_))),
+            1,
+            "{log:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_new_take_profit_follows_an_unconfirmed_cancel_of_the_old() {
+        let venue = quiet_venue(vec![book_event(1_000)]);
+        for _ in 0..3 {
+            venue.fail(
+                Op::Cancel,
+                VenueError::Network(std::io::Error::other("down")),
+            );
+        }
+        let (wallet, wallet_rx) = watch::channel(Decimal::from(1_000));
+        let tune = |config: &mut RunnerConfig| {
+            config.seed_position = Some(long_two(50));
+            config.wallet_rx = Some(wallet_rx);
+            config.take_profit_pct = Decimal::ONE;
+        };
+        // Under the threshold for a second, so the take-profit is cancelled,
+        // then over it again.
+        let swing = async {
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+            wallet.send(Decimal::from(1_000_000)).unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            wallet.send(Decimal::from(1_000)).unwrap();
+        };
+        let (log, ()) = tokio::join!(run_live_for(venue, Bidder(false), tune, 6), swing);
+        assert_eq!(
+            placements(&log, |c| matches!(c, Call::ReduceOnlyLimit)),
+            1,
+            "{log:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_maker_flatten_with_no_answer_is_not_placed_twice() {
+        // The second update is due a flatten, and so is the third.
+        let venue = quiet_venue(vec![
+            book_event(10_000_000_000),
+            book_event(12_000_000_000),
+            book_event(30_000_000_000),
+        ]);
+        venue.fail(Op::ReduceOnlyLimit, unanswered());
+        *venue.status.lock().unwrap() = OrderState::Resting(QuoteId::new());
+        let tune = |config: &mut RunnerConfig| {
+            config.seed_position = Some(long_two(100));
+            config.bagger.periodic_flatten_secs = 1;
+            config.bagger.exit_taker = false;
+        };
+        let log = run_live_for(venue, Bidder(false), tune, 5).await;
+        assert_eq!(
+            placements(&log, |c| matches!(c, Call::ReduceOnlyLimit)),
+            1,
+            "{log:?}"
+        );
+        assert_eq!(
+            placements(&log, |c| matches!(c, Call::Lookup(_))),
+            1,
+            "{log:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_maker_flatten_does_not_hold_back_a_taker_one() {
+        // The avg take-profit fires on the first update, the periodic flatten
+        // on the second.
+        let venue = quiet_venue(vec![book_event(10_000_000_000), book_event(30_000_000_000)]);
+        venue.fail(Op::ReduceOnlyLimit, unanswered());
+        let tune = |config: &mut RunnerConfig| {
+            config.seed_position = Some(long_two(100));
+            config.bagger.avg_tp_bps = Decimal::from(10);
+            config.bagger.periodic_flatten_secs = 15;
+        };
+        let log = run_live_for(venue, Bidder(false), tune, 5).await;
+        assert_eq!(
+            placements(&log, |c| matches!(c, Call::ReduceOnlyLimit)),
+            1,
+            "{log:?}"
+        );
+        assert_eq!(
+            placements(&log, |c| matches!(c, Call::MarketClose(..))),
+            1,
+            "{log:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_taker_flatten_has_the_position_read_at_once() {
+        let venue = quiet_venue(vec![book_event(10_000_000_000), book_event(12_000_000_000)]);
+        venue.fail(Op::MarketClose, unanswered());
+        let reconciles = venue.reconciles.clone();
+        let tune = |config: &mut RunnerConfig| {
+            config.seed_position = Some(long_two(100));
+            config.bagger.periodic_flatten_secs = 1;
+        };
+        run_live_for(venue, Bidder(false), tune, 5).await;
+        // Long before the next regular one.
+        assert_eq!(*reconciles.lock().unwrap(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_position_read_that_failed_is_made_again_at_once() {
+        let venue = quiet_venue(vec![book_event(1_000)]);
+        venue.fail(Op::Quote, unanswered());
+        venue.fail(
+            Op::Position,
+            VenueError::Network(std::io::Error::other("down")),
+        );
+        *venue.status.lock().unwrap() = OrderState::Filled(QuoteId::new());
+        let reconciles = venue.reconciles.clone();
+        run_live_for(venue, Bidder(true), |_| {}, 5).await;
+        // Both long before the next regular one.
+        assert_eq!(*reconciles.lock().unwrap(), 2);
     }
 
     fn book_event(ts: u64) -> MarketEvent {

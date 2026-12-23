@@ -21,6 +21,12 @@
 //! | a try is taken                  | -                 | `Clear` / `Empty` | `Clear` / `Empty`  | `Clear` / `Empty`  | `Clear` / `Empty` |
 //! | a try fails                     | -                 | `Failed`          | `Failed`           | `Failed`           | `Failed`          |
 //! | a try is refused reduce-only    | -                 | `Refused`         | `Refused`          | `Refused`          | `Refused`         |
+//! | a try gets no answer            | -                 | `Failed`          | `Failed`           | `Failed`           | `Failed`          |
+//! | resting: looked up and rests    | `Empty`           | `Empty`           | `Empty`            | `Empty`            | `Empty`           |
+//! | resting: rests, cancel-all owed | `Empty`           | `Clear`           | `Clear`            | `Clear`            | `Clear`           |
+//! | resting: looked up, gone        | `Empty`           | `Failed`          | `Failed`           | `Failed`           | `Failed`          |
+//! | resting: looked up and absent   | `Empty`           | `Failed`          | `Failed`           | `Failed`           | `Failed`          |
+//! | resting: lookup given up        | `Empty`           | `Failed`          | `Failed`           | `Failed`           | `Failed`          |
 //! | the venue is flat, and says so  | -                 | `Flat` / `Refused`| `Flat` / `Refused` | `Flat`             | `Flat`            |
 //! | the tracker moves, same side    | `Empty`           | `Clear`           | `Failed`           | `Refused`          | `Clear` / `Empty` |
 //! | the tracker is flat or flips    | `Empty`           | `Empty`           | `Empty`            | `Empty`            | `Empty`           |
@@ -41,6 +47,16 @@
 //!   It is emptied once the venue takes it, unless a cancel-all is still owed.
 //!   The strategy's `CancelAll` withdraws it: `Empty` to the runner until
 //!   emitted again, when its state and wait come back.
+//! - A try that gets no answer may have been carried out. A resting exit is
+//!   then looked up by its client id ([`crate::unknown`]), and no other is
+//!   tried until that is settled, nor until the position has been read again if
+//!   the order is gone: filled or closed. The rows about a lookup follow such a
+//!   try, whatever the state before it; from `Empty` there is nothing to try.
+//!   Giving up cancels all, and an empty slot then takes the mirror's order on
+//!   the reducing side, so that it is sent again. A close is not looked up: it
+//!   never rests, and a second reduce-only close cannot flip the position, so
+//!   waiting would be the worse mistake. It is sent again like after any failed
+//!   try.
 //! - An exit that would not reduce the position is not held. It is sent, once
 //!   per `RETRY_FIRST` at most, and the venue decides.
 //!
@@ -54,6 +70,7 @@ use tikr_venue::{QuoteId, QuoteIntent, Venue, VenueError};
 use tracing::{debug, error, info, warn};
 
 use crate::dispatch::{Backoff, LiveDispatch, Market, RETRY_MAX, clamp_to_position};
+use crate::unknown::Origin;
 
 /// Where a held exit stands with the venue.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -551,7 +568,9 @@ impl LiveDispatch {
         let Some(mut intent) = slot.live(market.position).cloned() else {
             return;
         };
-        if !slot.due() {
+        // An exit that got no answer may rest, and one that left the book may
+        // have filled: no other goes out until that is known.
+        if !slot.due() || self.unknown.exit_open(intent.side) || self.unknown.position_stale() {
             return;
         }
         slot.arm();
@@ -617,6 +636,7 @@ impl LiveDispatch {
             Err(e) => {
                 warn!(error = ?e, side = ?side, "live: held exit not accepted");
                 self.note_rate_limit(&e);
+                self.unknown.track_if_unknown(&e, &intent, Origin::Strategy);
                 self.exits.maker.failed(&e);
             }
         }
@@ -628,6 +648,9 @@ mod tests {
     use super::*;
     use crate::dispatch::tests::{Bench, network, refused};
     use crate::runner::tests::Op;
+    use crate::unknown::tests::unanswered;
+    use crate::unknown::{LANDING_WINDOW, LOOKUP_TRIES};
+    use tikr_venue::OrderState;
 
     /// `None` is `Empty`: nothing the runner would send.
     type State = Option<Standing>;
@@ -652,6 +675,12 @@ mod tests {
         RestingExit,
         TooSmall,
         ListsOrder,
+        NoAnswer,
+        LookedUpResting,
+        RestsCancelOwed,
+        LookedUpGone,
+        GivenUp,
+        LookedUpAbsent,
     }
 
     /// The state after an event, for each state before it, in this order.
@@ -663,6 +692,7 @@ mod tests {
         (Event::Taken, [EMPTY, CLEAR, CLEAR, CLEAR, CLEAR]),
         (Event::Fails, [EMPTY, FAILED, FAILED, FAILED, FAILED]),
         (Event::Refuses, [EMPTY, REFUSED, REFUSED, REFUSED, REFUSED]),
+        (Event::NoAnswer, [EMPTY, FAILED, FAILED, FAILED, FAILED]),
         (Event::VenueFlat, [EMPTY, FLAT, FLAT, FLAT, FLAT]),
         (Event::Moves, [EMPTY, CLEAR, FAILED, REFUSED, CLEAR]),
         (Event::GoesFlat, [EMPTY; 5]),
@@ -683,6 +713,15 @@ mod tests {
         (Event::Flips, [EMPTY; 5]),
         (Event::CancelAll, [EMPTY; 5]),
         (Event::ListsOrder, [EMPTY; 5]),
+        (Event::NoAnswer, [EMPTY, FAILED, FAILED, FAILED, FAILED]),
+        (Event::LookedUpResting, [EMPTY; 5]),
+        (Event::RestsCancelOwed, [EMPTY, CLEAR, CLEAR, CLEAR, CLEAR]),
+        (Event::LookedUpGone, [EMPTY, FAILED, FAILED, FAILED, FAILED]),
+        (
+            Event::LookedUpAbsent,
+            [EMPTY, FAILED, FAILED, FAILED, FAILED],
+        ),
+        (Event::GivenUp, [EMPTY, FAILED, FAILED, FAILED, FAILED]),
     ];
 
     fn slot(exits: &mut HeldExits, close: bool) -> &mut Slot {
@@ -773,6 +812,56 @@ mod tests {
             Event::ListsOrder => {
                 bench.rest_exit();
                 when_due(bench).await;
+            }
+            Event::NoAnswer => {
+                bench.venue.fail(Op::Quote, unanswered());
+                when_due(bench).await;
+            }
+            Event::LookedUpResting => {
+                bench.venue.fail(Op::Quote, unanswered());
+                when_due(bench).await;
+                *bench.venue.status.lock().unwrap() = OrderState::Resting(QuoteId::new());
+                tokio::time::advance(LANDING_WINDOW).await;
+                bench.run(Vec::new()).await;
+            }
+            Event::RestsCancelOwed => {
+                for _ in 0..4 {
+                    bench.venue.fail(Op::CancelAll, network());
+                }
+                bench.live.owe_cancel_all();
+                bench.venue.fail(Op::Quote, unanswered());
+                when_due(bench).await;
+                *bench.venue.status.lock().unwrap() = OrderState::Resting(QuoteId::new());
+                tokio::time::advance(LANDING_WINDOW).await;
+                bench.run(Vec::new()).await;
+            }
+            Event::LookedUpGone => {
+                bench.venue.fail(Op::Quote, unanswered());
+                when_due(bench).await;
+                *bench.venue.status.lock().unwrap() = OrderState::Closed(QuoteId::new());
+                tokio::time::advance(LANDING_WINDOW).await;
+                bench.run(Vec::new()).await;
+            }
+            Event::GivenUp => {
+                bench.venue.fail(Op::Quote, unanswered());
+                when_due(bench).await;
+                for _ in 0..LOOKUP_TRIES {
+                    bench.venue.fail(
+                        Op::Status,
+                        VenueError::Rejected {
+                            reason: "bad request".into(),
+                        },
+                    );
+                }
+                for _ in 0..LOOKUP_TRIES {
+                    when_due(bench).await;
+                }
+            }
+            Event::LookedUpAbsent => {
+                bench.venue.fail(Op::Quote, unanswered());
+                when_due(bench).await;
+                tokio::time::advance(LANDING_WINDOW).await;
+                bench.run(Vec::new()).await;
             }
         }
     }

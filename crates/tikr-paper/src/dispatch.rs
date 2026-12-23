@@ -4,12 +4,14 @@
 //! [`LiveDispatch::dispatch`], so a cancel the venue did not confirm holds back
 //! new orders on either of them:
 //!
-//! - A failed or skipped cancel is owed and retried. While one is, or while a
-//!   close is held, no order that can add exposure goes out.
+//! - A failed or skipped cancel is owed and retried. While one is, while a
+//!   close is held, or while a placement is unanswered, no order that can add
+//!   exposure goes out.
 //! - A reduce-only close (IOC or FOK) goes out anyway.
 //! - A reduce-only resting exit waits for the cancel.
 //!
-//! Exits that have to be tried again are in [`crate::held_exit`].
+//! Exits that have to be tried again are in [`crate::held_exit`], placements the
+//! venue did not answer for in [`crate::unknown`].
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -22,6 +24,7 @@ use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use crate::held_exit::{HeldExits, Standing, is_close, reducing_side};
+use crate::unknown::{Origin, UnknownOrders};
 
 /// Max consecutive venue rejections per side before switching to single-sided quoting.
 /// When one side hits this threshold, that side is skipped in subsequent quote rounds
@@ -114,6 +117,7 @@ pub(crate) struct LiveDispatch {
     /// An order may have been placed since the last confirmed cancel-all.
     pub(crate) sent_since_cancel_all: bool,
     pub(crate) exits: HeldExits,
+    pub(crate) unknown: UnknownOrders,
 }
 
 impl LiveDispatch {
@@ -129,6 +133,7 @@ impl LiveDispatch {
             },
             sent_since_cancel_all: true,
             exits: HeldExits::default(),
+            unknown: UnknownOrders::default(),
         }
     }
 
@@ -162,9 +167,11 @@ impl LiveDispatch {
     pub(crate) fn owe_cancel_all(&mut self) {
         self.start_retry_clock();
         self.owed.all = true;
+        self.unknown.cancelled_all();
     }
 
-    fn owe_cancel(&mut self, id: QuoteId) {
+    /// A cancel of one order failed or could not be sent.
+    pub(crate) fn owe_cancel(&mut self, id: QuoteId) {
         self.start_retry_clock();
         if !self.owed.ids.contains(&id) {
             self.owed.ids.push(id);
@@ -255,6 +262,8 @@ impl LiveDispatch {
             self.retry_cancels(venue, fill_sim, market).await;
         }
         self.retry_maker_exit(venue, fill_sim, market).await;
+        // Last: a lookup only reads, and no close or cancel waits for one.
+        self.look_up_unknown(venue, fill_sim, market).await;
     }
 
     /// Why no order that adds exposure may go out now, if anything.
@@ -263,6 +272,8 @@ impl LiveDispatch {
             Some("cancel unconfirmed")
         } else if self.exits.close.live(market.position).is_some() {
             Some("close not yet filled")
+        } else if self.unknown.withholds() {
+            Some("order outcome unknown")
         } else {
             None
         }
@@ -275,6 +286,7 @@ impl LiveDispatch {
         market: &Market<'_>,
     ) {
         self.side_fails.remove(market.symbol.base.0.as_ref());
+        self.unknown.cancelled_all();
         // The strategy starts over: what it wants resting follows this action.
         self.exits.maker.withdraw();
         if self.owed.all {
@@ -291,11 +303,14 @@ impl LiveDispatch {
             self.owe_cancel_all();
             return;
         }
+        let sent = Instant::now();
         match venue.cancel_all(market.symbol).await {
             Ok(()) | Err(VenueError::UnknownQuote) => {
                 fill_sim.drop_quotes_for(market.symbol);
                 self.owed.ids.clear();
                 self.sent_since_cancel_all = false;
+                self.unknown.cancel_all_confirmed(sent);
+                self.unknown.cancels_confirmed();
             }
             Err(e) => {
                 warn!(error = ?e, "live: venue.cancel_all failed — holding new orders until it succeeds");
@@ -342,12 +357,15 @@ impl LiveDispatch {
         }
         self.owed.retry.arm();
         if self.owed.all {
+            let sent = Instant::now();
             match venue.cancel_all(market.symbol).await {
                 Ok(()) | Err(VenueError::UnknownQuote) => {
                     fill_sim.drop_quotes_for(market.symbol);
                     self.owed.all = false;
                     self.owed.ids.clear();
                     self.sent_since_cancel_all = false;
+                    // Including any sent since the cancel-all was first owed.
+                    self.unknown.cancel_all_confirmed(sent);
                 }
                 Err(e) => {
                     warn!(error = ?e, "live: venue.cancel_all failed again — new orders still held");
@@ -372,6 +390,7 @@ impl LiveDispatch {
         }
         if !self.owes_cancel() {
             info!("live: owed cancel confirmed — resuming new orders");
+            self.unknown.cancels_confirmed();
             self.exits.maker.release();
         }
     }
@@ -414,6 +433,25 @@ impl LiveDispatch {
                 Err(e) => {
                     warn!(error = ?e, "live: venue.requote failed");
                     self.note_rate_limit(&e);
+                    if let VenueError::Unknown { client_id, .. } = &e {
+                        match client_id {
+                            // The old order was gone, and the one placed for it
+                            // may rest.
+                            Some(_) => {
+                                fill_sim.drop_quote(id);
+                                self.unknown.track_if_unknown(&e, &intent, Origin::Strategy);
+                            }
+                            // The old order rests, at the old price and size
+                            // or the new, or has filled: cancel it.
+                            None => {
+                                self.owe_cancel(id);
+                                self.unknown.replace_unanswered();
+                            }
+                        }
+                        if intent.reduce_only && !is_close(&intent) {
+                            self.exits.maker.put(intent);
+                        }
+                    }
                 }
             }
         }
@@ -443,13 +481,19 @@ impl LiveDispatch {
                         continue;
                     }
                 } else if !reduces {
-                    if self.owes_cancel() || self.cooling() || !self.exits.maker.due() {
+                    if self.owes_cancel()
+                        || self.cooling()
+                        || !self.exits.maker.due()
+                        || self.unknown.exit_open(intent.side)
+                    {
                         continue;
                     }
                 } else if self.owes_cancel() {
                     self.exits.maker.hold(intent);
                     continue;
-                } else if self.exits.maker.standing() != Standing::Clear {
+                } else if self.exits.maker.standing() != Standing::Clear
+                    || self.unknown.exit_open(intent.side)
+                {
                     self.exits.maker.put(intent);
                     continue;
                 } else if self.cooling() {
@@ -518,6 +562,9 @@ impl LiveDispatch {
                     Err(e) => {
                         warn!(error = ?e, "live: exit with nothing to reduce not accepted");
                         self.note_rate_limit(&e);
+                        if !close {
+                            self.unknown.track_if_unknown(&e, &intent, Origin::Strategy);
+                        }
                     }
                 }
                 continue;
@@ -550,10 +597,16 @@ impl LiveDispatch {
                         refused_close |= matches!(e, VenueError::ReduceOnlyRejected { .. });
                         continue;
                     }
+                    // It may rest all the same: it is looked up, and not
+                    // counted against its side.
+                    let unanswered = self.unknown.track_if_unknown(&e, &intent, Origin::Strategy);
                     if intent.reduce_only {
                         self.exits.maker.put(intent);
                         self.exits.maker.failed(&e);
                         self.exits.maker.restart_clock();
+                        continue;
+                    }
+                    if unanswered {
                         continue;
                     }
                     let msg = format!("{e:?}");
@@ -612,7 +665,7 @@ pub(crate) mod tests {
     /// A runner's live side: one unit long, unless a test says otherwise.
     pub(crate) struct Bench {
         pub(crate) venue: MockVenue,
-        sim: FillSim,
+        pub(crate) sim: FillSim,
         pub(crate) live: LiveDispatch,
         symbol: Symbol,
         book: Snapshot,
@@ -659,6 +712,7 @@ pub(crate) mod tests {
             Call::CancelAll => "cancel_all".into(),
             Call::ReduceOnlyLimit => "reduce_only_limit".into(),
             Call::MarketClose(side, qty) => format!("market_close {side:?} {qty}"),
+            Call::Lookup(_) => "lookup".into(),
         }
     }
 
@@ -707,7 +761,7 @@ pub(crate) mod tests {
             Action::Quote(self.intent(Side::Ask, price, TimeInForce::PostOnly, true))
         }
 
-        fn entry(&self) -> Action {
+        pub(crate) fn entry(&self) -> Action {
             Action::Quote(self.intent(Side::Bid, 99, TimeInForce::PostOnly, false))
         }
 
@@ -751,7 +805,7 @@ pub(crate) mod tests {
                 .collect()
         }
 
-        async fn after(&mut self, seconds: u64) -> Vec<String> {
+        pub(crate) async fn after(&mut self, seconds: u64) -> Vec<String> {
             tokio::time::advance(Duration::from_secs(seconds)).await;
             self.run(Vec::new()).await;
             self.sent()

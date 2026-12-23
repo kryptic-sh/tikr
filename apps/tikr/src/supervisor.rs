@@ -527,8 +527,8 @@ const CLOSE_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Close with a reduce-only market order, trying a few times. Returns `false`
 /// if the position may still be open.
-async fn close_position(
-    venue: &BinanceClient,
+async fn close_position<V: Venue>(
+    venue: &V,
     symbol: &tikr_core::Symbol,
     side: tikr_core::Side,
     qty: tikr_core::Size,
@@ -557,16 +557,15 @@ async fn close_position(
 /// Returns `true` only if the position is confirmed closed (or the close
 /// order was accepted without a follow-up failure); `false` if any close
 /// attempt errored and the position may still be open.
-async fn flatten_with_limit_fallback(
-    venue: &BinanceClient,
+async fn flatten_with_limit_fallback<V: Venue>(
+    venue: &V,
     symbol: &tikr_core::Symbol,
     side: tikr_core::Side,
     qty: tikr_core::Size,
 ) -> bool {
     use std::time::Duration;
     use tikr_core::{Price, QuoteKind, Size, TimeInForce};
-    use tikr_venue::QuoteIntent;
-    use tikr_venue::Venue;
+    use tikr_venue::{QuoteIntent, VenueError};
     use tracing::info;
 
     let limit_price = match venue.snapshot(symbol).await {
@@ -613,7 +612,9 @@ async fn flatten_with_limit_fallback(
     };
 
     match venue.quote(intent).await {
-        Ok(_) => {
+        // With no answer the limit may rest: it gets its time, and is then
+        // cancelled, like one that does.
+        Ok(_) | Err(VenueError::Unknown { .. }) => {
             tokio::time::sleep(Duration::from_secs(10)).await;
 
             match venue.position(symbol).await {
@@ -646,3 +647,6 @@ async fn flatten_with_limit_fallback(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
