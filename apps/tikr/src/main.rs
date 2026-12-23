@@ -33,6 +33,8 @@ use clap::Parser;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use tikr_binance::BinanceClient;
+use tikr_binance::futs::AssetBalance;
+use tikr_paper::PositionCap;
 use tikr_venue::Venue;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
@@ -321,7 +323,8 @@ fn auto_scale_plan(
 struct AccountPollerConfig {
     shared_state: SharedBotState,
     notional_tx: watch::Sender<Decimal>,
-    max_position_tx: watch::Sender<Decimal>,
+    /// [`PositionCap::Unread`] until a poll has read the balances.
+    max_position_tx: watch::Sender<PositionCap>,
     wallet_tx: watch::Sender<Decimal>,
     /// Active-bot-count target, derived from the wallet when `auto_scale` is on.
     /// Rampage reads this instead of the static `top_n`. When `auto_scale` is
@@ -483,10 +486,134 @@ fn asset_usd_value(
     Some(amount * (*bid + *ask) / Decimal::from(2))
 }
 
+/// The wallet's USD value over every margin asset, and the assets left out for
+/// lack of a price. `None` when the rest is worth nothing and some were left
+/// out: that is not an empty wallet.
+fn wallet_value(
+    balances: &[AssetBalance],
+    tickers: &std::collections::HashMap<String, (Decimal, Decimal)>,
+) -> (Option<Decimal>, Vec<String>) {
+    let mut total = Decimal::ZERO;
+    let mut unpriced = Vec::new();
+    for b in balances {
+        match asset_usd_value(&b.asset, b.wallet_balance, tickers) {
+            Some(v) => total += v,
+            None => unpriced.push(b.asset.clone()),
+        }
+    }
+    let value = (unpriced.is_empty() || total > Decimal::ZERO).then_some(total);
+    (value, unpriced)
+}
+
+/// The cap on each bot's position for a wallet worth `wallet_usd`. An empty one
+/// allows nothing; otherwise `max_position_pct = 0` wants no cap.
+fn account_cap(wallet_usd: Decimal, max_position_pct: Decimal) -> PositionCap {
+    if wallet_usd <= Decimal::ZERO {
+        PositionCap::Limit(Decimal::ZERO)
+    } else if max_position_pct <= Decimal::ZERO {
+        PositionCap::Off
+    } else {
+        PositionCap::Limit(wallet_usd * max_position_pct / Decimal::from(100))
+    }
+}
+
+/// Tell the bots and the dashboard what a poll read of the balances. An empty
+/// wallet, which a reply with no rows reads as, is told to the cap alone: the
+/// bot count, the order size and the bagger's thresholds keep the last figures
+/// rather than take zero from one such reply.
+fn publish_balances(
+    cfg: &AccountPollerConfig,
+    balances: &[AssetBalance],
+    tickers: &std::collections::HashMap<String, (Decimal, Decimal)>,
+) {
+    // WALLET = USD value of EVERY asset (the multi-asset total).
+    let (wallet_usd, unpriced) = wallet_value(balances, tickers);
+    let Some(wallet_usd) = wallet_usd else {
+        tracing::warn!(
+            ?unpriced,
+            "wallet: no {{ASSET}}USDT price for what it holds — not read, so a flat bot waits"
+        );
+        return;
+    };
+    if wallet_usd > Decimal::ZERO {
+        // AVAILABLE + cross-unrealized are ACCOUNT-LEVEL: in multi-asset
+        // margin Binance reports the cross available (already crediting
+        // other assets' collateral) on the margin-asset row, so taking
+        // that row directly is correct — summing per-asset would
+        // double-count the shared collateral.
+        let primary = balances.iter().find(|b| b.asset == cfg.wallet_asset);
+        let avail_usd = primary
+            .and_then(|b| asset_usd_value(&b.asset, b.available_balance, tickers))
+            .unwrap_or(Decimal::ZERO);
+        let cross_usd = primary
+            .and_then(|b| asset_usd_value(&b.asset, b.cross_unrealized_pnl, tickers))
+            .unwrap_or(Decimal::ZERO);
+        if !unpriced.is_empty() {
+            tracing::warn!(
+                ?unpriced,
+                "wallet: assets excluded from USD total (no {{ASSET}}USDT price)"
+            );
+        }
+
+        cfg.shared_state.set_api_account(ApiAccountSnapshot {
+            asset: cfg.wallet_asset.clone(),
+            wallet_balance: wallet_usd,
+            available_balance: avail_usd,
+            cross_unrealized_pnl: cross_usd,
+            fetched_at_ms: current_time_ms(),
+        });
+
+        // Wallet-aware auto-scaling: derive the active bot count + per-bot
+        // order notional from the live wallet (margin gate + slice split),
+        // so total order flow stays ≈ `wallet × pct` as bots fan out. Off →
+        // legacy behavior: every bot orders `wallet × pct`, count = top_n.
+        let (active_bots, notional) = auto_scale_plan(
+            wallet_usd,
+            cfg.min_bot_capital,
+            cfg.top_n,
+            cfg.order_balance_pct,
+            cfg.auto_scale,
+            cfg.fixed_notional,
+        );
+        if active_bots != *cfg.active_bots_tx.borrow() {
+            let _ = cfg.active_bots_tx.send(active_bots);
+        }
+        // The venue min-notional floor is applied downstream at order
+        // placement; leverage only affects the venue margin call.
+        if notional != *cfg.notional_tx.borrow() {
+            let _ = cfg.notional_tx.send(notional);
+        }
+        // Wallet base for the take-profit threshold (`take_profit_pct`).
+        if wallet_usd != *cfg.wallet_tx.borrow() {
+            let _ = cfg.wallet_tx.send(wallet_usd);
+        }
+        let breakdown: Vec<String> = balances
+            .iter()
+            .map(|b| format!("{}={}", b.asset, b.wallet_balance.normalize()))
+            .collect();
+        tracing::info!(
+            wallet_usd = %wallet_usd.round_dp(2),
+            assets = balances.len(),
+            breakdown = ?breakdown,
+            "account balance poll (multi-asset USD total)"
+        );
+    }
+    // Last: a bot that waits for the cap reads the other figures.
+    let cap = account_cap(wallet_usd, cfg.max_position_pct);
+    let changed = cfg
+        .max_position_tx
+        .send_if_modified(|sent| std::mem::replace(sent, cap) != cap);
+    if changed && wallet_usd <= Decimal::ZERO {
+        tracing::error!(
+            "wallet is empty — no order that adds exposure goes out until it is funded"
+        );
+    }
+}
+
 fn spawn_account_balance_poller(cfg: AccountPollerConfig) {
     tokio::spawn(async move {
         let http = reqwest::Client::new();
-        let mut shutdown = cfg.shutdown;
+        let mut shutdown = cfg.shutdown.clone();
         let key_material = match cfg.key_material.as_ref() {
             tikr_binance::BinanceKeyMaterial::Hmac { secret } => {
                 tikr_binance::BinanceKeyMaterial::Hmac {
@@ -570,14 +697,16 @@ fn spawn_account_balance_poller(cfg: AccountPollerConfig) {
                 cfg.env.rest_base_url(),
                 &cfg.api_key,
                 &key_material,
+                &cfg.wallet_asset,
             )
             .await
             {
-                Ok(b) => b,
+                // Empty for an empty wallet: zero rows are dropped.
+                Ok(b) => Some(b),
                 Err(e) => {
                     limited = limited.or_else(|| rate_limit_backoff(&e));
                     tracing::warn!(error = ?e, "account balance poll failed");
-                    Vec::new()
+                    None
                 }
             };
             let tickers = match tikr_binance::futs::get_all_book_tickers(
@@ -598,6 +727,7 @@ fn spawn_account_balance_poller(cfg: AccountPollerConfig) {
             if bnb_fee_enabled {
                 let bnb_balance = balances
                     .iter()
+                    .flatten()
                     .find(|b| b.asset == "BNB")
                     .map(|b| b.wallet_balance)
                     .unwrap_or(Decimal::ZERO);
@@ -615,81 +745,8 @@ fn spawn_account_balance_poller(cfg: AccountPollerConfig) {
                 }
             }
 
-            if !balances.is_empty() {
-                // WALLET = USD value of EVERY asset (the multi-asset total).
-                let mut wallet_usd = Decimal::ZERO;
-                let mut unpriced: Vec<String> = Vec::new();
-                for b in &balances {
-                    match asset_usd_value(&b.asset, b.wallet_balance, &tickers) {
-                        Some(v) => wallet_usd += v,
-                        None => unpriced.push(b.asset.clone()),
-                    }
-                }
-                // AVAILABLE + cross-unrealized are ACCOUNT-LEVEL: in multi-asset
-                // margin Binance reports the cross available (already crediting
-                // other assets' collateral) on the margin-asset row, so taking
-                // that row directly is correct — summing per-asset would
-                // double-count the shared collateral.
-                let primary = balances.iter().find(|b| b.asset == cfg.wallet_asset);
-                let avail_usd = primary
-                    .and_then(|b| asset_usd_value(&b.asset, b.available_balance, &tickers))
-                    .unwrap_or(Decimal::ZERO);
-                let cross_usd = primary
-                    .and_then(|b| asset_usd_value(&b.asset, b.cross_unrealized_pnl, &tickers))
-                    .unwrap_or(Decimal::ZERO);
-                if !unpriced.is_empty() {
-                    tracing::warn!(
-                        ?unpriced,
-                        "wallet: assets excluded from USD total (no {{ASSET}}USDT price)"
-                    );
-                }
-
-                cfg.shared_state.set_api_account(ApiAccountSnapshot {
-                    asset: cfg.wallet_asset.clone(),
-                    wallet_balance: wallet_usd,
-                    available_balance: avail_usd,
-                    cross_unrealized_pnl: cross_usd,
-                    fetched_at_ms: current_time_ms(),
-                });
-
-                // Wallet-aware auto-scaling: derive the active bot count + per-bot
-                // order notional from the live wallet (margin gate + slice split),
-                // so total order flow stays ≈ `wallet × pct` as bots fan out. Off →
-                // legacy behavior: every bot orders `wallet × pct`, count = top_n.
-                let (active_bots, notional) = auto_scale_plan(
-                    wallet_usd,
-                    cfg.min_bot_capital,
-                    cfg.top_n,
-                    cfg.order_balance_pct,
-                    cfg.auto_scale,
-                    cfg.fixed_notional,
-                );
-                if active_bots != *cfg.active_bots_tx.borrow() {
-                    let _ = cfg.active_bots_tx.send(active_bots);
-                }
-                // The venue min-notional floor is applied downstream at order
-                // placement; leverage only affects the venue margin call.
-                if notional != *cfg.notional_tx.borrow() {
-                    let _ = cfg.notional_tx.send(notional);
-                }
-                let max_position = wallet_usd * cfg.max_position_pct / Decimal::from(100);
-                if max_position != *cfg.max_position_tx.borrow() {
-                    let _ = cfg.max_position_tx.send(max_position);
-                }
-                // Wallet base for the take-profit threshold (`take_profit_pct`).
-                if wallet_usd != *cfg.wallet_tx.borrow() {
-                    let _ = cfg.wallet_tx.send(wallet_usd);
-                }
-                let breakdown: Vec<String> = balances
-                    .iter()
-                    .map(|b| format!("{}={}", b.asset, b.wallet_balance.normalize()))
-                    .collect();
-                tracing::info!(
-                    wallet_usd = %wallet_usd.round_dp(2),
-                    assets = balances.len(),
-                    breakdown = ?breakdown,
-                    "account balance poll (multi-asset USD total)"
-                );
+            if let Some(balances) = &balances {
+                publish_balances(&cfg, balances, &tickers);
             }
 
             let symbols = cfg.shared_state.symbols();
@@ -906,7 +963,7 @@ async fn run(args: Args, config_path: PathBuf, base_state_dir: PathBuf) -> anyho
     // Global shutdown channel — TUI flips it on `q`; supervisors observe.
     let (global_shutdown_tx, global_shutdown_rx) = watch::channel(false);
     let (notional_tx, notional_rx) = watch::channel(Decimal::ZERO);
-    let (max_position_tx, max_position_rx) = watch::channel(Decimal::ZERO);
+    let (max_position_tx, max_position_rx) = watch::channel(PositionCap::Unread);
     // Wallet-derived active-bot-count target (auto-scale). Seeded at top_n so the
     // legacy path and the first pre-poll spawn behave exactly as before.
     let rampage_top_n = cfg
@@ -1027,9 +1084,7 @@ async fn run(args: Args, config_path: PathBuf, base_state_dir: PathBuf) -> anyho
                 api_key: api_key.clone(),
                 key_material: key_material.clone(),
                 base_state_dir: base_state_dir.clone(),
-                order_balance_pct: cfg.account.order_balance_pct,
                 leverage: cfg.account.leverage,
-                max_position_pct: cfg.account.max_position_pct,
                 inventory_boost: cfg.account.inventory_boost(),
                 notional_rx: notional_rx.clone(),
                 max_position_rx: max_position_rx.clone(),
@@ -1055,9 +1110,7 @@ async fn run(args: Args, config_path: PathBuf, base_state_dir: PathBuf) -> anyho
                 api_key: api_key.clone(),
                 key_material: key_material.clone(),
                 base_state_dir: base_state_dir.clone(),
-                order_balance_pct: cfg.account.order_balance_pct,
                 leverage: cfg.account.leverage,
-                max_position_pct: cfg.account.max_position_pct,
                 inventory_boost: cfg.account.inventory_boost(),
                 notional_rx: notional_rx.clone(),
                 max_position_rx: max_position_rx.clone(),
@@ -1298,5 +1351,92 @@ mod auto_scale_tests {
             per_bot * Decimal::from(n),
             Decimal::from(2_000) * pct / Decimal::from(100)
         );
+    }
+}
+
+#[cfg(test)]
+mod account_cap_tests {
+    use super::{
+        AccountPollerConfig, AssetBalance, PositionCap, SharedBotState, account_cap,
+        publish_balances, wallet_value,
+    };
+    use rust_decimal::Decimal;
+    use tokio::sync::watch;
+
+    #[test]
+    fn an_empty_wallet_allows_nothing_whatever_the_percent() {
+        let cap = |wallet: i64, pct: i64| account_cap(Decimal::from(wallet), Decimal::from(pct));
+        assert_eq!(cap(0, 0), PositionCap::Limit(Decimal::ZERO));
+        assert_eq!(cap(0, 80), PositionCap::Limit(Decimal::ZERO));
+        assert_eq!(cap(100, 0), PositionCap::Off);
+        assert_eq!(cap(100, 80), PositionCap::Limit(Decimal::from(80)));
+    }
+
+    #[test]
+    fn a_wallet_nothing_can_price_is_not_an_empty_one() {
+        let bnb = AssetBalance {
+            asset: "BNB".to_string(),
+            wallet_balance: Decimal::ONE,
+            available_balance: Decimal::ONE,
+            cross_unrealized_pnl: Decimal::ZERO,
+        };
+        let no_prices = std::collections::HashMap::new();
+        assert_eq!(wallet_value(&[bnb], &no_prices).0, None);
+        // The venue lists no row for an asset with nothing in it.
+        assert_eq!(wallet_value(&[], &no_prices).0, Some(Decimal::ZERO));
+    }
+
+    #[test]
+    fn an_empty_reply_is_told_to_the_cap_alone() {
+        let (notional_tx, notional) = watch::channel(Decimal::ZERO);
+        let (max_position_tx, cap) = watch::channel(PositionCap::Unread);
+        let (wallet_tx, wallet) = watch::channel(Decimal::ZERO);
+        let (active_bots_tx, active_bots) = watch::channel(4);
+        let cfg = AccountPollerConfig {
+            shared_state: SharedBotState::new(),
+            notional_tx,
+            max_position_tx,
+            wallet_tx,
+            active_bots_tx,
+            auto_scale: true,
+            min_bot_capital: Decimal::from(250),
+            top_n: 4,
+            max_position_pct: Decimal::from(80),
+            env: tikr_binance::BinanceEnv::FuturesTestnet,
+            api_key: String::new(),
+            key_material: std::sync::Arc::new(tikr_binance::BinanceKeyMaterial::Hmac {
+                secret: String::new(),
+            }),
+            symbols: Vec::new(),
+            order_balance_pct: Decimal::ONE,
+            fixed_notional: None,
+            wallet_asset: "USDT".to_string(),
+            shutdown: watch::channel(false).1,
+            bnb_price_tx: watch::channel(Decimal::ZERO).0,
+        };
+        let usdt = AssetBalance {
+            asset: "USDT".to_string(),
+            wallet_balance: Decimal::from(1_000),
+            available_balance: Decimal::from(1_000),
+            cross_unrealized_pnl: Decimal::ZERO,
+        };
+        let no_prices = std::collections::HashMap::new();
+        let told = || {
+            let account = cfg.shared_state.api_account().map(|a| a.wallet_balance);
+            (
+                *notional.borrow(),
+                *wallet.borrow(),
+                *active_bots.borrow(),
+                account,
+            )
+        };
+
+        publish_balances(&cfg, &[usdt], &no_prices);
+        let funded = told();
+        assert_eq!(funded.1, Decimal::from(1_000));
+        publish_balances(&cfg, &[], &no_prices);
+
+        assert_eq!(told(), funded);
+        assert_eq!(*cap.borrow(), PositionCap::Limit(Decimal::ZERO));
     }
 }

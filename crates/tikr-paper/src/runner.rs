@@ -13,6 +13,7 @@
 
 use crate::alerts::{Alert, AlertSink};
 use crate::live::LiveSnapshot;
+use crate::position_cap::PositionCap;
 use crate::report::{PaperReport, SCHEMA_VERSION};
 use crate::state;
 use futures::StreamExt;
@@ -137,8 +138,10 @@ pub struct RunnerConfig {
     /// Optional live per-bot position-cap updates derived from the same
     /// wallet poll as `notional_rx`. Strategies that gate adds against
     /// `max_position_usdt` update their config via `on_max_position_updated`.
-    /// `None` (default) = static cap (set once at spawn).
-    pub max_position_rx: Option<watch::Receiver<Decimal>>,
+    /// `None` (default) = static cap (set once at spawn), and nothing held back
+    /// for it. Live, no order that adds exposure goes out while the channel
+    /// says [`PositionCap::Unread`], or a limit of zero or less.
+    pub max_position_rx: Option<watch::Receiver<PositionCap>>,
     /// Optional live account wallet balance (same poll as `notional_rx`).
     /// Drives the take-profit threshold (`take_profit_pct` of this). `None` =
     /// take-profit disabled regardless of `take_profit_pct`.
@@ -855,7 +858,7 @@ where
         let (ntx, nrx) = watch::channel(init_notional);
         notional_rx = Some(nrx);
         let mtx_opt = if max_position_pct > Decimal::ZERO {
-            let (mtx, mrx) = watch::channel(init_maxpos);
+            let (mtx, mrx) = watch::channel(PositionCap::Limit(init_maxpos));
             max_position_rx = Some(mrx);
             Some(mtx)
         } else {
@@ -870,11 +873,16 @@ where
     // so it binds for ANY algo — strategies with no inventory logic (SimpleGap,
     // MMR) otherwise run to the venue margin backstop. Seeded from the initial
     // `max_position_rx` value, refreshed whenever that channel ticks. `0` =
-    // disabled (no cap configured).
-    let mut current_max_position = max_position_rx
+    // no figure to cap by: none is wanted, or it is unread or zero, which
+    // `live` holds the adding orders back for.
+    let mut account_cap = max_position_rx
         .as_ref()
-        .map(|rx| *rx.borrow())
-        .unwrap_or(Decimal::ZERO);
+        .map_or(PositionCap::Off, |rx| *rx.borrow());
+    let mut current_max_position = account_cap.limit().unwrap_or(Decimal::ZERO);
+    if live_mode {
+        PositionCap::Off.log_change(account_cap);
+        live.cap = account_cap;
+    }
     // Fixed-notional / non-compounding mode (`order_balance_pct = 0`):
     // `max_position_rx` isn't wired, so derive the cap from
     // `max_position_pct × wallet`. Seeded at the session-start wallet here, then
@@ -1166,11 +1174,19 @@ where
                     // Same livelock guard as the notional arm above.
                     max_position_rx = None;
                 }
-                if changed
-                    && let Some(rx) = max_position_rx.as_ref()
-                {
-                    let next_max_pos = *rx.borrow();
-                    current_max_position = next_max_pos;
+                let next = max_position_rx
+                    .as_ref()
+                    .filter(|_| changed)
+                    .map(|rx| *rx.borrow());
+                if let Some(next) = next {
+                    current_max_position = next.limit().unwrap_or(Decimal::ZERO);
+                    if live_mode {
+                        account_cap.log_change(next);
+                        account_cap = next;
+                        live.cap = next;
+                    }
+                }
+                if let Some(next_max_pos) = next.and_then(PositionCap::limit) {
                     let pos = tracker.snapshot();
                     let open_quotes = fill_sim.live_quotes_for(&symbol);
                     let liqs = liq_window.observe(last_event_ts.unwrap_or(Timestamp(0)).0);
@@ -1418,12 +1434,13 @@ where
                         // Equity basis for the percent thresholds: live wallet,
                         // else backtest running balance (initial + realized − fees).
                         let balance = if live_mode {
+                            // Zero until the account poll has published it.
                             wallet_rx
                                 .as_ref()
                                 .map(|rx| *rx.borrow())
-                                .unwrap_or(Decimal::ZERO)
+                                .filter(|wallet| !wallet.is_zero())
                         } else {
-                            initial_balance + tracker.realized().0 - tracker.fees().0
+                            Some(initial_balance + tracker.realized().0 - tracker.fees().0)
                         };
                         // Per-order notional for the `pnl_flat_pct` denominator
                         // — the live sizing channel (compounding/account-driven).
@@ -1755,11 +1772,11 @@ where
                                 let new_maxpos =
                                     (balance * max_position_pct / Decimal::from(100))
                                         .max(Decimal::ZERO);
-                                let cur = *mtx.borrow();
+                                let cur = mtx.borrow().limit().unwrap_or(Decimal::ZERO);
                                 if (new_maxpos - cur).abs()
                                     > Decimal::from_str_exact("0.01").unwrap()
                                 {
-                                    let _ = mtx.send(new_maxpos);
+                                    let _ = mtx.send(PositionCap::Limit(new_maxpos));
                                 }
                             }
                         }

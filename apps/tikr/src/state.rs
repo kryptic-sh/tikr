@@ -48,6 +48,8 @@ pub struct ApiPositionSnapshot {
 pub enum BotStatus {
     /// Supervisor is initializing — building venue, subscribing fills.
     Starting,
+    /// Flat, and not started until the account balances have been read.
+    Waiting,
     /// Bot task is running; live PnL flows through the snapshot tap.
     Running,
     /// Bot task is done; carries a reason string.
@@ -65,6 +67,7 @@ impl BotStatus {
     pub fn tag(&self) -> &'static str {
         match self {
             Self::Starting => "starting",
+            Self::Waiting => "waiting",
             Self::Running => "on",
             Self::Crashed(_) => "off",
             Self::Restarting(_) => "restarting",
@@ -989,7 +992,7 @@ impl AccountAggregate {
                 BotStatus::Running => a.running_count += 1,
                 BotStatus::Crashed(_) => a.crashed_count += 1,
                 BotStatus::Restarting(_) => a.restarting_count += 1,
-                BotStatus::Starting => a.starting_count += 1,
+                BotStatus::Starting | BotStatus::Waiting => a.starting_count += 1,
                 BotStatus::Rotated => a.rotated_count += 1,
             }
             // Banked views are already in `retired` (seeded above) — their

@@ -19,7 +19,7 @@ use reqwest::Client as HttpClient;
 use serde_json::Value;
 use tikr_core::{QuoteId, Side, TimeInForce};
 use tikr_venue::VenueError;
-use tracing::info;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::amend::still_resting;
@@ -1897,14 +1897,20 @@ pub struct AssetBalance {
 /// Endpoint: `GET /fapi/v3/balance`. Multi-asset-margin accounts can hold
 /// several assets (USDT, USDC, BNB, …); callers value each in USD (stables ≈ 1,
 /// others via `{ASSET}USDT`) and sum for wallet-relative sizing. Zero-balance
-/// rows are dropped.
+/// rows are dropped. So is, with a warning, a row that cannot be read, unless
+/// it is `wallet_asset`'s: a figure that cannot be read is not zero.
+///
+/// # Errors
+///
+/// When the request fails, the reply is no list, a figure of `wallet_asset`'s
+/// row cannot be read, or rows are left out and none is left.
 pub async fn get_all_balances(
     http: &HttpClient,
     base_url: &str,
     api_key: &str,
     key_material: &BinanceKeyMaterial,
+    wallet_asset: &str,
 ) -> Result<Vec<AssetBalance>, VenueError> {
-    use std::str::FromStr;
     let signed = append_auth_dispatch("", key_material);
     let url = format!("{base_url}/fapi/v3/balance?{signed}");
     let resp = http
@@ -1917,30 +1923,60 @@ pub async fn get_all_balances(
     if let Some(err) = try_parse_error(&body) {
         return Err(err);
     }
-    let arr = body.as_array().ok_or_else(|| {
-        VenueError::Internal(Box::new(std::io::Error::other("balance: expected array")))
-    })?;
-    let dec = |row: &Value, field: &str| -> tikr_core::Decimal {
-        row.get(field)
-            .and_then(Value::as_str)
-            .and_then(|s| tikr_core::Decimal::from_str(s).ok())
-            .unwrap_or(tikr_core::Decimal::ZERO)
+    parse_balances(&body, wallet_asset)
+}
+
+/// The rows of a `/fapi/v3/balance` reply, as [`get_all_balances`] gives them.
+fn parse_balances(body: &Value, wallet_asset: &str) -> Result<Vec<AssetBalance>, VenueError> {
+    use std::str::FromStr;
+    let unreadable = |what: String| {
+        let why = format!("balance: cannot read {what}");
+        VenueError::Internal(Box::new(std::io::Error::other(why)))
     };
+    let arr = body
+        .as_array()
+        .ok_or_else(|| unreadable("a reply that is no list".to_string()))?;
     let mut out = Vec::new();
+    let mut left_out = false;
     for row in arr {
         let Some(asset) = row.get("asset").and_then(Value::as_str) else {
+            warn!("balance: a row with no asset left out");
+            left_out = true;
             continue;
         };
-        let wallet_balance = dec(row, "balance");
+        let dec = |field: &str| {
+            row.get(field)
+                .and_then(Value::as_str)
+                .and_then(|s| tikr_core::Decimal::from_str(s).ok())
+                .ok_or_else(|| unreadable(format!("{asset} {field}")))
+        };
+        let wallet_balance = match dec("balance") {
+            Ok(balance) => balance,
+            Err(e) if asset == wallet_asset => return Err(e),
+            Err(e) => {
+                warn!(error = %e, "balance: {asset} left out");
+                left_out = true;
+                continue;
+            }
+        };
         if wallet_balance.is_zero() {
             continue;
         }
+        // The free margin and the PnL are read off the wallet asset's row alone.
+        let of_wallet_asset = |field: &str| match dec(field) {
+            Err(_) if asset != wallet_asset => Ok(tikr_core::Decimal::ZERO),
+            read => read,
+        };
         out.push(AssetBalance {
             asset: asset.to_string(),
             wallet_balance,
-            available_balance: dec(row, "availableBalance"),
-            cross_unrealized_pnl: dec(row, "crossUnPnl"),
+            available_balance: of_wallet_asset("availableBalance")?,
+            cross_unrealized_pnl: of_wallet_asset("crossUnPnl")?,
         });
+    }
+    // Nothing left of a reply with a bad row is not an empty wallet.
+    if left_out && out.is_empty() {
+        return Err(unreadable("any row of the reply".to_string()));
     }
     Ok(out)
 }
@@ -2419,5 +2455,45 @@ mod batch_tests {
             parse_modify_element(&other_err),
             Err(VenueError::InsufficientBalance { .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod balance_tests {
+    use super::parse_balances;
+    use serde_json::{Value, json};
+
+    fn row(asset: &str, balance: &str, available: &str) -> Value {
+        json!({
+            "asset": asset,
+            "balance": balance,
+            "availableBalance": available,
+            "crossUnPnl": "0",
+        })
+    }
+
+    #[test]
+    fn a_balance_figure_that_cannot_be_read_fails_the_poll() {
+        let read = |rows: Value| parse_balances(&rows, "USDT");
+        assert!(read(json!([row("USDT", "", "1")])).is_err());
+        assert!(read(json!([row("USDT", "2", "n/a")])).is_err());
+        // Nothing else to show for it, so not an empty wallet either.
+        assert!(read(json!([row("BNB", "n/a", "1")])).is_err());
+        assert!(read(json!([{}, row("USDT", "0", "0")])).is_err());
+        assert!(read(json!({})).is_err());
+    }
+
+    #[test]
+    fn one_bad_row_among_good_ones_is_left_out() {
+        let rows = json!([
+            row("USDT", "2", "1"),
+            row("BNB", "n/a", "1"),
+            row("USDC", "3", "n/a"),
+            row("BTC", "0", "0"),
+            {},
+        ]);
+        let read = parse_balances(&rows, "USDT").unwrap();
+        let assets: Vec<&str> = read.iter().map(|b| b.asset.as_str()).collect();
+        assert_eq!(assets, ["USDT", "USDC"]);
     }
 }

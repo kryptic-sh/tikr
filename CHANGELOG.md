@@ -56,6 +56,14 @@ All notable changes to this project will be documented in this file. Follows
   default. The live runner calls it, instead of `on_event`, for a fill of its
   own take-profit or bagger order: bring anything sized to the position up to
   date there, and return nothing if there is nothing.
+- `tikr_paper::RunnerConfig::max_position_rx` carries the new
+  `tikr_paper::PositionCap` in place of a `Decimal`. A live runner sends no
+  order that adds exposure while it says `Unread`, or a `Limit` of zero, which
+  no longer turns the cap off there.
+- `tikr_paper::bagger::GuardInput::balance` is an `Option`, `None` while the
+  balance is not known.
+- `tikr_binance::futs::get_all_balances` takes the margin asset of the wallet,
+  whose row must be readable. Another row that is not is left out.
 
 ### Added
 
@@ -128,6 +136,25 @@ All notable changes to this project will be documented in this file. Follows
 
 ### Fixed
 
+- A bot could trade with no position cap: from its start until the first account
+  poll with `order_balance_pct = "0"` or on a USDC account, for as long as the
+  polls failed, and again once the wallet read empty. A flat bot now shows
+  "waiting for account" and places nothing until a poll has read the balances. A
+  bot with a position starts at once, so that its exits and stops go out, and
+  adds nothing until then. An empty wallet allows no order that adds exposure,
+  with `max_position_pct = "0"` and a strategy's own `max_position_usdt` too,
+  and is logged as an error. Such a wallet, or a reply with no rows, changes
+  only that cap: the bot count, the order size and the dashboard keep the last
+  figures. A figure of the margin asset that cannot be read now fails the poll
+  instead of counting as zero; another asset whose balance cannot be read is
+  left out with a warning. An account that holds no priced funds, only assets
+  with no `{ASSET}USDT` ticker, is never read, so its flat bots wait for good;
+  the warning names the assets.
+- The bagger measured against a wallet of zero until the first account poll, on
+  a bot with a position: `size_gate_pct` armed every bag, `cap_pct` trimmed all
+  of it and `sl_pct` closed it, and the equity and lock baselines were taken
+  from unrealized P&L alone. Those mechanisms now wait until the wallet has been
+  read.
 - On `futures-mainnet` without `TIKR_BINANCE_ENABLE_MAINNET=1`, `--clear` still
   cancelled every open order, leaving the positions, which it could not close,
   without their resting exits, and the BNB auto-refill still converted funds.

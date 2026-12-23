@@ -12,12 +12,14 @@ use tikr_core::{
     Asset, Level, MarketEvent, MarketKind, Notional, Position, Price, Side, SignedSize, Size,
     Snapshot, Symbol, Timestamp, VenueId,
 };
-use tikr_paper::{BotHandle, OwnOrders};
+use tikr_paper::{BotHandle, OwnOrders, PositionCap};
 use tikr_strategy::{Action, Strategy, StrategyContext};
 use tikr_venue::{QuoteId, QuoteIntent, Venue, VenueError};
 use tokio::sync::{mpsc, watch};
 
-use super::{SpawnedBot, flatten_with_limit_fallback, ready_symbol, stop_and_cancel, supervise};
+use super::{
+    SpawnedBot, flatten_with_limit_fallback, ready_bot, ready_symbol, stop_and_cancel, supervise,
+};
 use crate::state::SharedBotState;
 
 /// Answers no placement, and is flat by the time it is asked, unless told
@@ -31,6 +33,10 @@ struct Silent {
     refuses_closes: bool,
     /// Whether the position cannot be read.
     unreadable: bool,
+    /// Whether it is long from the second read of its position on.
+    opens: bool,
+    /// Whether the second read of its position hits a rate limit.
+    limited: bool,
 }
 
 fn refused() -> VenueError {
@@ -42,6 +48,12 @@ fn refused() -> VenueError {
 impl Silent {
     fn called(&self, what: &'static str) {
         self.calls.lock().unwrap().push(what);
+    }
+
+    /// How often its position was read.
+    fn reads(&self) -> usize {
+        let calls = self.calls.lock().unwrap();
+        calls.iter().filter(|call| **call == "position").count()
     }
 }
 
@@ -105,9 +117,16 @@ impl Venue for Silent {
         if self.unreadable {
             return Err(refused());
         }
+        let reads = self.reads();
+        if self.limited && reads == 2 {
+            return Err(VenueError::RateLimited {
+                retry_after_ms: 60_000,
+            });
+        }
+        let opened = self.opens && reads > 1;
         Ok(Position {
             symbol: symbol.clone(),
-            size: SignedSize(self.held),
+            size: SignedSize(if opened { Decimal::ONE } else { self.held }),
             avg_entry: Price(Decimal::from(101)),
             realized_pnl: Notional(Decimal::ZERO),
         })
@@ -443,4 +462,148 @@ async fn a_respawn_does_not_reset_the_symbol_again() {
 
     assert_eq!(*resets.lock().unwrap(), [true, true, false]);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// How often [`ready`] said it waits, and subscribed.
+#[derive(Default)]
+struct Waited {
+    said: AtomicUsize,
+    subscribed: AtomicUsize,
+    state: SharedBotState,
+}
+
+impl Waited {
+    fn counts(&self) -> (usize, usize) {
+        (
+            self.said.load(Ordering::Relaxed),
+            self.subscribed.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// [`ready_bot`] on `venue`, noting what it did in `waited`.
+async fn ready(
+    venue: &Silent,
+    account: &mut watch::Receiver<PositionCap>,
+    stop: &mut watch::Receiver<bool>,
+    waited: &Waited,
+) -> anyhow::Result<Option<Position>> {
+    let waiting = || {
+        waited.said.fetch_add(1, Ordering::Relaxed);
+    };
+    let subscribe = || {
+        waited.subscribed.fetch_add(1, Ordering::Relaxed);
+        async { Ok(()) }
+    };
+    let symbol = btc();
+    let state = &waited.state;
+    let ready = ready_bot(
+        venue, &symbol, false, None, account, stop, state, waiting, subscribe,
+    );
+    ready.await.map(|((), position)| position)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_flat_bot_is_not_ready_before_the_account_is_read() {
+    let venue = Silent::default();
+    let (cap, mut account) = watch::channel(PositionCap::Unread);
+    let (_stop_tx, mut stop) = watch::channel(false);
+    let waited = Waited::default();
+    let started = tokio::time::Instant::now();
+    let read = async {
+        tokio::time::sleep(Duration::from_secs(100)).await;
+        cap.send(PositionCap::Limit(Decimal::ZERO)).unwrap();
+    };
+
+    let (position, ()) = tokio::join!(ready(&venue, &mut account, &mut stop, &waited), read);
+
+    assert!(position.unwrap().is_none());
+    assert!(started.elapsed() >= Duration::from_secs(100));
+    // Said once, and subscribed anew after the wait.
+    assert_eq!(waited.counts(), (1, 2));
+    assert!(!venue.calls.lock().unwrap().contains(&"quote"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bot_with_a_position_does_not_wait_for_the_account() {
+    let venue = Silent {
+        held: Decimal::ONE,
+        ..Silent::default()
+    };
+    let (_cap, mut account) = watch::channel(PositionCap::Unread);
+    let (_stop_tx, mut stop) = watch::channel(false);
+    let waited = Waited::default();
+
+    let position = ready(&venue, &mut account, &mut stop, &waited).await;
+
+    assert_eq!(position.unwrap().unwrap().size.0, Decimal::ONE);
+    assert_eq!(waited.counts(), (0, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_position_opened_during_the_wait_ends_it() {
+    let venue = Silent {
+        opens: true,
+        ..Silent::default()
+    };
+    let (_cap, mut account) = watch::channel(PositionCap::Unread);
+    let (_stop_tx, mut stop) = watch::channel(false);
+    let waited = Waited::default();
+
+    let position = ready(&venue, &mut account, &mut stop, &waited).await;
+
+    assert_eq!(position.unwrap().unwrap().size.0, Decimal::ONE);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_ends_the_wait_for_the_account() {
+    let venue = Silent::default();
+    let (_cap, mut account) = watch::channel(PositionCap::Unread);
+    let (stop_tx, mut stop) = watch::channel(false);
+    let waited = Waited::default();
+    let stopping = async {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        stop_tx.send(true).unwrap();
+    };
+
+    let (position, ()) = tokio::join!(ready(&venue, &mut account, &mut stop, &waited), stopping);
+
+    assert!(position.is_err());
+}
+
+/// Wait out a flat bot on `venue` for an account read after `secs`.
+async fn read_after(venue: &Silent, waited: &Waited, secs: u64) {
+    let (cap, mut account) = watch::channel(PositionCap::Unread);
+    let (_stop_tx, mut stop) = watch::channel(false);
+    let read = async {
+        tokio::time::sleep(Duration::from_secs(secs)).await;
+        cap.send(PositionCap::Off).unwrap();
+    };
+    let (position, ()) = tokio::join!(ready(venue, &mut account, &mut stop, waited), read);
+    assert!(position.unwrap().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waiting_bot_reads_no_position_in_a_rate_limit() {
+    let venue = Silent::default();
+    let waited = Waited::default();
+    waited.state.note_rate_limit(600_000);
+
+    read_after(&venue, &waited, 100).await;
+
+    // Before the wait and after it, and not in it.
+    assert_eq!(venue.reads(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rate_limit_met_while_waiting_is_published() {
+    let venue = Silent {
+        limited: true,
+        ..Silent::default()
+    };
+    let waited = Waited::default();
+
+    read_after(&venue, &waited, 40).await;
+
+    assert!(waited.state.rate_limit_remaining_ms() > 0);
 }

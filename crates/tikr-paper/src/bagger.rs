@@ -311,7 +311,9 @@ pub struct GuardInput {
     /// Signed unrealized P&L in quote currency (>0 = winning).
     pub unrealized: Decimal,
     /// Realized-settled equity basis (live wallet, or backtest running balance).
-    pub balance: Decimal,
+    /// `None` while it is not known: then the mechanisms that measure against
+    /// it, the size-gated ones among them, neither fire nor take a baseline.
+    pub balance: Option<Decimal>,
     /// Account leverage (e.g. `30`). Buying power = `balance × leverage`; used by
     /// `bp_flat_pct`. `1` when unknown (that mechanism then treats it as wallet).
     pub leverage: Decimal,
@@ -445,15 +447,21 @@ impl BaggerState {
             self.last_sign = sign;
         }
 
+        // Unrealized P&L alone is no equity: a baseline taken from it would fire
+        // on the first real balance.
+        let mtm_equity = balance.map(|b| b + unrealized);
+
         // Session MTM equity high-water (tracked even while flat).
-        let mtm_equity = balance + unrealized;
-        if mtm_equity > self.equity_high_water {
+        if let Some(mtm_equity) = mtm_equity
+            && mtm_equity > self.equity_high_water
+        {
             self.equity_high_water = mtm_equity;
         }
         // Lock-ratchet baseline (shared by profit lock + loss lock): seed once
         // from the first observed equity (tracked while flat so it starts at the
         // opening balance, not after the first bag is already winning/losing).
-        if (cfg.profit_lock_pct > Decimal::ZERO || cfg.loss_lock_pct > Decimal::ZERO)
+        if let Some(mtm_equity) = mtm_equity
+            && (cfg.profit_lock_pct > Decimal::ZERO || cfg.loss_lock_pct > Decimal::ZERO)
             && self.lock_snapshot == Decimal::ZERO
             && mtm_equity > Decimal::ZERO
         {
@@ -508,7 +516,10 @@ impl BaggerState {
         // big-winner take-profit that locks the gain while leaving underwater
         // bags to the grid (no crystallizing recoverable losses). When unset it
         // is the unconditional liquidation circuit-breaker (any P&L).
-        if cfg.inv_flat_wallet_pct > Decimal::ZERO && balance > Decimal::ZERO {
+        if let Some(balance) = balance
+            && cfg.inv_flat_wallet_pct > Decimal::ZERO
+            && balance > Decimal::ZERO
+        {
             let limit = balance * cfg.inv_flat_wallet_pct / Decimal::from(100);
             let profit_ok = !cfg.inv_flat_require_profit || unrealized > Decimal::ZERO;
             if pos_notional >= limit && profit_ok {
@@ -531,7 +542,11 @@ impl BaggerState {
         // cut half at 30% of max position). Leverage-relative position cap;
         // ungated, P&L-blind. Trims the bag back from the margin wall on a
         // schedule of size, not price.
-        if cfg.bp_flat_pct > Decimal::ZERO && balance > Decimal::ZERO && leverage > Decimal::ZERO {
+        if let Some(balance) = balance
+            && cfg.bp_flat_pct > Decimal::ZERO
+            && balance > Decimal::ZERO
+            && leverage > Decimal::ZERO
+        {
             let limit = balance * leverage * cfg.bp_flat_pct / Decimal::from(100);
             if pos_notional >= limit {
                 let qty = (full * cfg.bp_flat_frac).min(full);
@@ -595,7 +610,10 @@ impl BaggerState {
         // --- Wallet bracket: ungated 2-sided cut. Reduce by `wallet_flat_frac`
         // when unrealized hits +`wallet_tp_pct`% (take a slice of profit) or
         // −`wallet_sl_pct`% (cut a slice of loss) of the wallet.
-        if balance > Decimal::ZERO && cfg.wallet_flat_frac > Decimal::ZERO {
+        if let Some(balance) = balance
+            && balance > Decimal::ZERO
+            && cfg.wallet_flat_frac > Decimal::ZERO
+        {
             let qty = (full * cfg.wallet_flat_frac).min(full);
             if qty > Decimal::ZERO {
                 if cfg.wallet_tp_pct > Decimal::ZERO
@@ -624,7 +642,8 @@ impl BaggerState {
         }
 
         // --- Equity giveback: global, no size gate. Risk-reducing → checked first.
-        if cfg.equity_giveback_pct > Decimal::ZERO
+        if let Some(mtm_equity) = mtm_equity
+            && cfg.equity_giveback_pct > Decimal::ZERO
             && self.equity_high_water > Decimal::ZERO
             && mtm_equity
                 <= self.equity_high_water
@@ -646,7 +665,8 @@ impl BaggerState {
         // once equity has fallen `−loss_lock_pct%` below the snapshot, then
         // re-snapshot at the new (lower) equity. Risk-reducing → checked before
         // profit lock. Shares `lock_snapshot` with profit lock.
-        if cfg.loss_lock_pct > Decimal::ZERO
+        if let Some(mtm_equity) = mtm_equity
+            && cfg.loss_lock_pct > Decimal::ZERO
             && self.lock_snapshot > Decimal::ZERO
             && mtm_equity
                 <= self.lock_snapshot * (Decimal::ONE - cfg.loss_lock_pct / Decimal::from(100))
@@ -665,7 +685,8 @@ impl BaggerState {
         // (higher) equity so the next +pct is measured from here. Global, no size
         // gate. The re-snapshot uses current `mtm_equity`, which is what equity
         // becomes after the flatten realizes the open P&L.
-        if cfg.profit_lock_pct > Decimal::ZERO
+        if let Some(mtm_equity) = mtm_equity
+            && cfg.profit_lock_pct > Decimal::ZERO
             && self.lock_snapshot > Decimal::ZERO
             && mtm_equity
                 >= self.lock_snapshot * (Decimal::ONE + cfg.profit_lock_pct / Decimal::from(100))
@@ -680,6 +701,8 @@ impl BaggerState {
         }
 
         // All remaining mechanisms are size-gated: only big bags are guarded.
+        // The gate is a share of the balance.
+        let balance = balance?;
         let gate = balance * cfg.size_gate_pct / Decimal::from(100);
         if !(cfg.size_gate_pct > Decimal::ZERO && pos_notional >= gate) {
             return None;
@@ -784,7 +807,7 @@ mod tests {
             pos_size: dec("2"), // 2 units @ price 100
             pos_notional: dec("200"),
             unrealized: dec(unrealized),
-            balance: dec("1000"),
+            balance: Some(dec("1000")),
             leverage: dec("1"),
             avg_price: dec("100"),
             mark_price: dec("100"),
@@ -1193,5 +1216,77 @@ mod tests {
             ..long_input("5", 2)
         };
         assert!(st.evaluate(&cfg, short).is_none(), "flip resets peak");
+    }
+
+    /// Show `cfg` ticks of unrealized P&L while the balance is not known: none
+    /// may fire, nor leave a baseline for the first balance read, at `then`, to
+    /// fire on.
+    fn holds_without_a_balance(cfg: &BaggerConfig, ticks: &[&str], then: &str) {
+        let mut st = BaggerState::default();
+        for (now_ns, unrealized) in (0..).zip(ticks) {
+            let input = GuardInput {
+                balance: None,
+                ..long_input(unrealized, now_ns)
+            };
+            let decision = st.evaluate(cfg, input);
+            assert!(decision.is_none(), "unread: {decision:?}");
+        }
+        let decision = st.evaluate(cfg, long_input(then, 9));
+        assert!(decision.is_none(), "once read: {decision:?}");
+    }
+
+    #[test]
+    fn the_equity_giveback_waits_for_a_balance() {
+        let cfg = BaggerConfig {
+            equity_giveback_pct: dec("10"),
+            ..Default::default()
+        };
+        holds_without_a_balance(&cfg, &["50", "0"], "0");
+    }
+
+    #[test]
+    fn the_profit_lock_waits_for_a_balance() {
+        let cfg = BaggerConfig {
+            profit_lock_pct: dec("2"),
+            ..Default::default()
+        };
+        holds_without_a_balance(&cfg, &["1", "2"], "0");
+    }
+
+    #[test]
+    fn the_loss_lock_waits_for_a_balance() {
+        let cfg = BaggerConfig {
+            loss_lock_pct: dec("2"),
+            ..Default::default()
+        };
+        holds_without_a_balance(&cfg, &["50", "40"], "0");
+    }
+
+    #[test]
+    fn the_size_cap_waits_for_a_balance() {
+        let mut cfg = gated("15");
+        cfg.cap_pct = dec("25");
+        holds_without_a_balance(&cfg, &["0"], "0");
+    }
+
+    #[test]
+    fn the_stop_loss_waits_for_a_balance() {
+        let mut cfg = gated("15");
+        cfg.sl_pct = dec("3");
+        holds_without_a_balance(&cfg, &["-1"], "0");
+    }
+
+    #[test]
+    fn the_fixed_take_profit_waits_for_a_balance() {
+        let mut cfg = gated("15");
+        cfg.fixed_tp_pct = dec("2");
+        holds_without_a_balance(&cfg, &["1"], "0");
+    }
+
+    #[test]
+    fn the_trailing_take_profit_waits_for_a_balance() {
+        let mut cfg = gated("15");
+        cfg.trail_pct = dec("30");
+        holds_without_a_balance(&cfg, &["50", "0"], "50");
     }
 }

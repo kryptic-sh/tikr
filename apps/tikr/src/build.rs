@@ -8,7 +8,7 @@ use std::str::FromStr;
 use tikr_backtest::fill_sim::{FillSim, FillSimConfig, VenueFees};
 use tikr_binance::BinanceClient;
 use tikr_core::Symbol;
-use tikr_paper::{BotSpec, InventoryBoostConfig, RunnerConfig, StrategyChoice};
+use tikr_paper::{BotSpec, InventoryBoostConfig, PositionCap, RunnerConfig, StrategyChoice};
 use tikr_strategy::{
     AvellanedaStoikovConfig, EwmaConfig, FlatMmConfig, GlftConfig, HydraConfig, JokerConfig,
     LadderReentryConfig, LayeredGridConfig, LiqFadeConfig, MantisConfig, MicroMeanReversionConfig,
@@ -31,7 +31,7 @@ pub fn to_spec(
     base_state_dir: &std::path::Path,
     default_notional: Decimal,
     notional_rx: Option<watch::Receiver<Decimal>>,
-    max_position_rx: Option<watch::Receiver<Decimal>>,
+    max_position_rx: Option<watch::Receiver<PositionCap>>,
     max_position_usdt_default: Decimal,
     inventory_boost: Option<InventoryBoostConfig>,
     wallet_rx: Option<watch::Receiver<Decimal>>,
@@ -116,13 +116,13 @@ pub fn to_spec(
         },
         // Cap rescaling tracks the same default-vs-explicit semantics
         // as notional: when the bot defines its own `max_position_usdt`
-        // in TOML the live channel is suppressed (operator intent
+        // in TOML the account's limit is left out (operator intent
         // wins). When the bot inherits the account-level default, the
         // strategy receives live updates as wallet grows.
         max_position_rx: if strategy_max_position(cfg)?.is_none() {
             max_position_rx
         } else {
-            None
+            max_position_rx.map(without_account_limit)
         },
         // LiqFade is the only consumer; other strategies leave the
         // buffer empty regardless of this value.
@@ -275,6 +275,33 @@ fn strategy_max_position(cfg: &BotConfig) -> Result<Option<Decimal>> {
         other => return Err(anyhow::anyhow!("unknown strategy '{other}'")),
     };
     Ok(cap.filter(|v| *v > Decimal::ZERO))
+}
+
+/// The cap channel of a bot with a cap of its own: what `account` says, with no
+/// limit in place of one above zero. Such a bot still adds nothing while the
+/// account is unread or its wallet empty.
+fn without_account_limit(
+    mut account: watch::Receiver<PositionCap>,
+) -> watch::Receiver<PositionCap> {
+    let own = |cap: PositionCap| match cap {
+        PositionCap::Limit(limit) if limit > Decimal::ZERO => PositionCap::Off,
+        other => other,
+    };
+    let (tx, rx) = watch::channel(own(*account.borrow()));
+    tokio::spawn(async move {
+        loop {
+            let changed = tokio::select! {
+                changed = account.changed() => changed,
+                () = tx.closed() => return,
+            };
+            if changed.is_err() {
+                return;
+            }
+            let next = own(*account.borrow_and_update());
+            tx.send_if_modified(|sent| std::mem::replace(sent, next) != next);
+        }
+    });
+    rx
 }
 
 fn per_bot_state_dir(base: &std::path::Path, symbol: &str) -> PathBuf {

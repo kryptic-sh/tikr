@@ -6,8 +6,8 @@ F13 now (2026-12-23). F0 and F1 are in progress on `fix/live-orders`, F3 on
 `fix/replace-path`, F6 on `fix/order-mirror`, F14 on `fix/amend-quantity`, F7 on
 `fix/cancel-all-exit`, F15 on `fix/runner-order-fills`, F8 on
 `fix/bagger-orders`, F9 on `fix/shutdown-orders`, F10 and F13 on
-`fix/mainnet-gate`; nothing else is done. The rules are in
-[AGENTS.md](../../AGENTS.md): "File size", "Finding a seam", "Splitting is a
+`fix/mainnet-gate`, F11 on `fix/start-cap`; nothing else is done. The rules are
+in [AGENTS.md](../../AGENTS.md): "File size", "Finding a seam", "Splitting is a
 move", "Rust" and "Naming". All figures were measured at `0dc8a03`.
 
 This code places live orders, so the order of work is fixed:
@@ -231,8 +231,7 @@ on a planted change before it counts.
 ## Fixes first
 
 This is the gate before slice 1. The numbers rank the risk, worst first;
-[the backlog](../backlog.md) describes each bug. Build order: F0, F1, then F11
-and F12.
+[the backlog](../backlog.md) describes each bug. Build order: F0, F1, then F12.
 
 **F0. Test seams.** No behaviour change; the existing tests pass unchanged.
 
@@ -288,15 +287,6 @@ and F12.
   exposure follows. A dust close goes out with its side locked. With a resting
   exit, a failed cancel and a -2022 reply, the log shows the cancel and then the
   stop, in that order. A flat position sends nothing more.
-
-**F11. Bots start with no position cap.**
-
-- Trigger: `order_balance_pct = "0"` (the root `config.toml`) on any asset, or
-  automatic sizing on a USDC account; until the first account poll.
-- Cost: orders go out with the cap off.
-- Fix: a bot waits for the first account poll to arrive, not for a non-zero
-  value. The cold-start read, `default_order_notional`, is then deleted.
-- Test: no order is logged before a poll.
 
 **F12. Errors carry secrets into the logs.**
 
@@ -480,7 +470,7 @@ F3 on `fix/unknown-outcome`, F4 on `fix/rejected-exit`, F2 on `fix/sweep-exit`,
 F5 on `fix/replace-path`, F6 on `fix/order-mirror`, F14 on `fix/amend-quantity`,
 F7 on `fix/cancel-all-exit`, F15 on `fix/runner-order-fills`, F8 on
 `fix/bagger-orders`, F9 on `fix/shutdown-orders`, F10 and F13 on
-`fix/mainnet-gate`.
+`fix/mainnet-gate`, F11 on `fix/start-cap`.
 
 ## Left alone
 

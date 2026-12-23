@@ -26,6 +26,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use rust_decimal::Decimal;
 use tikr_binance::{BinanceClient, BinanceEnv, BinanceKeyMaterial};
+use tikr_paper::PositionCap;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -53,12 +54,10 @@ pub struct RampageAccountCtx {
     pub api_key: String,
     pub key_material: Arc<BinanceKeyMaterial>,
     pub base_state_dir: std::path::PathBuf,
-    pub order_balance_pct: Decimal,
     pub leverage: u32,
-    pub max_position_pct: Decimal,
     pub inventory_boost: Option<tikr_paper::InventoryBoostConfig>,
     pub notional_rx: watch::Receiver<Decimal>,
-    pub max_position_rx: watch::Receiver<Decimal>,
+    pub max_position_rx: watch::Receiver<PositionCap>,
     pub wallet_rx: watch::Receiver<Decimal>,
     /// Wallet-derived active-bot-count target (auto-scale). The account poller
     /// updates it from the live wallet; rampage uses it as the live cap instead
@@ -1113,9 +1112,7 @@ fn spawn_one_bot(
             api_key: account.api_key.clone(),
             key_material: account.key_material.clone(),
             base_state_dir: account.base_state_dir.clone(),
-            order_balance_pct: account.order_balance_pct,
             leverage: account.leverage,
-            max_position_pct: account.max_position_pct,
             inventory_boost: account.inventory_boost,
             notional_rx: account.notional_rx.clone(),
             max_position_rx: account.max_position_rx.clone(),

@@ -4,6 +4,9 @@
 //! (either clean shutdown or crash), the supervisor decides whether to
 //! restart with exponential backoff or stay down (if global shutdown
 //! requested).
+//!
+//! A flat bot is not started before the account has been read. One with a
+//! position is, so that its exits and stops go out.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,7 +16,8 @@ use rust_decimal::Decimal;
 use tikr_binance::BinanceClient;
 use tikr_core::Position;
 use tikr_paper::{
-    BotHandle, CANCEL_BUDGET, InventoryBoostConfig, OwnOrders, PaperReport, close_at_market,
+    BotHandle, CANCEL_BUDGET, InventoryBoostConfig, OwnOrders, PaperReport, PositionCap,
+    close_at_market,
 };
 use tikr_venue::Venue;
 use tokio::sync::watch;
@@ -33,6 +37,9 @@ pub(crate) const STOP_BUDGET: Duration = BOT_STOP_WAIT
     .saturating_add(CANCEL_BUDGET)
     .saturating_add(Duration::from_secs(1));
 
+/// How often a flat bot that waits for the account looks for a position.
+const POSITION_RECHECK: Duration = Duration::from_secs(30);
+
 /// Inputs needed to (re)build a bot incarnation.
 pub struct SupervisorCtx {
     /// User-supplied bot config (parsed from TOML).
@@ -45,14 +52,8 @@ pub struct SupervisorCtx {
     pub key_material: Arc<tikr_binance::BinanceKeyMaterial>,
     /// Base on-disk state directory; per-bot subdirs hang off this.
     pub base_state_dir: std::path::PathBuf,
-    /// Wallet percent allocated to all bot order sizes.
-    pub order_balance_pct: Decimal,
     /// Per-symbol Binance leverage, sent at venue build time.
     pub leverage: u32,
-    /// Wallet percent for the per-bot peak-position cap (per-bot, NOT split).
-    /// Drives `max_position_usdt` defaults handed to strategies that don't set
-    /// their own cap in TOML.
-    pub max_position_pct: Decimal,
     /// Optional account-level inventory-aware order-size boost, forwarded to
     /// every bot's `RunnerConfig`. `None` = disabled.
     pub inventory_boost: Option<InventoryBoostConfig>,
@@ -61,8 +62,8 @@ pub struct SupervisorCtx {
     /// Live per-bot position-cap updates from the account balance poller.
     /// Recomputed every 5s alongside `notional_rx` so the strategy's
     /// `max_position_usdt` tracks compounded wallet growth, not just
-    /// per-order size.
-    pub max_position_rx: watch::Receiver<Decimal>,
+    /// per-order size. [`PositionCap::Unread`] until the first poll.
+    pub max_position_rx: watch::Receiver<PositionCap>,
     /// Live account wallet balance from the poller — drives the take-profit
     /// threshold (`take_profit_pct` of this).
     pub wallet_rx: watch::Receiver<Decimal>,
@@ -98,9 +99,10 @@ pub fn spawn_supervisor(
     let span = tracing::info_span!("bot", symbol = %symbol_str);
     let reset = ctx.clear_on_start;
     let ctx = Arc::new(ctx);
+    let (state, stop) = (shared_state.clone(), global_shutdown.clone());
     let spawn = move |reset| {
-        let ctx = Arc::clone(&ctx);
-        async move { run_once(&ctx, reset).await }
+        let (ctx, state, stop) = (Arc::clone(&ctx), state.clone(), stop.clone());
+        async move { run_once(&ctx, reset, &state, stop).await }
     };
     let supervisor = supervise(symbol_str, shared_state, global_shutdown, reset, spawn);
     tokio::spawn(supervisor.instrument(span))
@@ -243,6 +245,10 @@ async fn supervise<V, F, Fut>(
                 }
             }
             Err(e) => {
+                // A stop ends the wait for the account with an error.
+                if *global_shutdown.borrow() {
+                    break;
+                }
                 warn!("bot spawn failed: {e:#}");
                 // Find a venue RateLimited anywhere in the error chain.
                 rate_limit_delay_ms =
@@ -399,8 +405,83 @@ where
     ))
 }
 
+/// [`ready_symbol`], for a flat symbol only once the account has been read: a
+/// flat bot has nothing to manage, and without a cap it may place nothing. With
+/// a position it returns at once, so that the exits and stops go out, and the
+/// runner holds back what would add to it. `waiting` is called before a wait,
+/// whose looks for a position keep to the rate limit in `shared_state`.
+///
+/// # Errors
+///
+/// As [`ready_symbol`]; when `stop` says so during the wait; and when nothing
+/// is left to read the account.
+#[expect(clippy::too_many_arguments, reason = "the parts of one start")]
+async fn ready_bot<V, T, Fut>(
+    venue: &V,
+    symbol: &tikr_core::Symbol,
+    reset: bool,
+    min_notional: Option<Decimal>,
+    account: &mut watch::Receiver<PositionCap>,
+    stop: &mut watch::Receiver<bool>,
+    shared_state: &SharedBotState,
+    waiting: impl FnOnce(),
+    mut subscribe: impl FnMut() -> Fut,
+) -> Result<(T, Option<Position>)>
+where
+    V: Venue,
+    Fut: Future<Output = Result<T>>,
+{
+    let ready = ready_symbol(venue, symbol, reset, min_notional, &mut subscribe).await?;
+    if ready.1.is_some() || *account.borrow() != PositionCap::Unread {
+        return Ok(ready);
+    }
+    // Not kept over the wait, in which the stream could drop.
+    drop(ready);
+    waiting();
+    loop {
+        // Each block lets go of the channel's lock before anything is awaited.
+        let read = async {
+            account
+                .wait_for(|cap| *cap != PositionCap::Unread)
+                .await
+                .map(|_| ())
+        };
+        let stopped = async {
+            let _ = stop.wait_for(|stop| *stop).await;
+        };
+        tokio::select! {
+            outcome = read => {
+                outcome.context("nothing is left to read the account")?;
+                break;
+            }
+            () = stopped => anyhow::bail!("stopped while waiting for the account"),
+            () = tokio::time::sleep(POSITION_RECHECK) => {}
+        }
+        if shared_state.rate_limit_remaining_ms() > 0 {
+            continue;
+        }
+        // One opened meanwhile must not wait for its stop.
+        match venue.position(symbol).await {
+            Ok(position) if position.size.0 != Decimal::ZERO => break,
+            Ok(_) => {}
+            Err(e) => {
+                if let tikr_venue::VenueError::RateLimited { retry_after_ms } = &e {
+                    shared_state.note_rate_limit(*retry_after_ms);
+                }
+                warn!(error = ?e, "position lookup failed while waiting");
+            }
+        }
+    }
+    ready_symbol(venue, symbol, false, min_notional, subscribe).await
+}
+
 /// One spawn cycle: build venue, clear the symbol, subscribe fills, spawn bot.
-async fn run_once(ctx: &SupervisorCtx, reset: bool) -> Result<SpawnedBot> {
+async fn run_once(
+    ctx: &SupervisorCtx,
+    reset: bool,
+    shared_state: &SharedBotState,
+    mut stop: watch::Receiver<bool>,
+) -> Result<SpawnedBot> {
     let symbol = venue::perp_symbol(&ctx.cfg.symbol);
 
     info!("building venue for runner");
@@ -413,40 +494,43 @@ async fn run_once(ctx: &SupervisorCtx, reset: bool) -> Result<SpawnedBot> {
     )
     .await?;
 
-    let (us_shutdown_tx, us_shutdown_rx) = watch::channel(false);
     let min_notional = venue_for_run.min_notional(&symbol);
-    let (fill_rx, position) = ready_symbol(&venue_for_run, &symbol, reset, min_notional, || {
-        venue::subscribe_fills(
-            ctx.env,
-            &ctx.api_key,
-            ctx.key_material.clone(),
-            &symbol,
-            us_shutdown_rx,
-            Some(ctx.bnb_price_rx.clone()),
-        )
-    })
+    let ((fill_rx, us_shutdown_tx), position) = ready_bot(
+        &venue_for_run,
+        &symbol,
+        reset,
+        min_notional,
+        &mut ctx.max_position_rx.clone(),
+        &mut stop,
+        shared_state,
+        || {
+            warn!("flat, and the account is not read yet — placing nothing until it is");
+            shared_state.set_status(&ctx.cfg.symbol, BotStatus::Waiting);
+        },
+        // Dropping the sender ends the stream's tasks.
+        || {
+            let (us_shutdown_tx, us_shutdown_rx) = watch::channel(false);
+            let subscribed = venue::subscribe_fills(
+                ctx.env,
+                &ctx.api_key,
+                ctx.key_material.clone(),
+                &symbol,
+                us_shutdown_rx,
+                Some(ctx.bnb_price_rx.clone()),
+            );
+            async move { Ok::<_, anyhow::Error>((subscribed.await?, us_shutdown_tx)) }
+        },
+    )
     .await?;
 
-    // Seed the bot's order size from the live poller value (which is sized off
-    // the all-asset USD wallet) when it has already reported. Only fall back to
-    // a direct USDT-only fetch on cold start, before the first poll lands — a
-    // USDT-only seed under-sizes first orders in a multi-asset wallet.
-    let live_notional = *ctx.notional_rx.borrow();
-    let default_notional = if live_notional > Decimal::ZERO {
-        live_notional
-    } else {
-        default_order_notional(&venue_for_run, ctx).await?
-    };
-    // Derive max_pos from the same wallet source: prefer the live poller value,
-    // else mirror default_notional via the pct ratio.
-    let live_max_pos = *ctx.max_position_rx.borrow();
-    let max_pos_default = if live_max_pos > Decimal::ZERO {
-        live_max_pos
-    } else if ctx.order_balance_pct > Decimal::ZERO {
-        default_notional * ctx.max_position_pct / ctx.order_balance_pct
-    } else {
-        Decimal::ZERO
-    };
+    // Zero and no cap for a bot with a position that starts before the account
+    // is read: the runner updates both.
+    let default_notional = *ctx.notional_rx.borrow();
+    let max_pos_default = ctx
+        .max_position_rx
+        .borrow()
+        .limit()
+        .unwrap_or(Decimal::ZERO);
     let mut spec = to_spec(
         &ctx.cfg,
         symbol.clone(),
@@ -514,13 +598,6 @@ async fn run_once(ctx: &SupervisorCtx, reset: bool) -> Result<SpawnedBot> {
         own,
         canceller,
     })
-}
-
-async fn default_order_notional(venue: &BinanceClient, ctx: &SupervisorCtx) -> Result<Decimal> {
-    let balance = venue.futures_balance("USDT").await?;
-    // Per-bot, NOT split across bots — 1% means each bot orders 1% of wallet,
-    // mirroring max_position_pct. Leverage only sets the margin backstop.
-    Ok(balance.wallet_balance * ctx.order_balance_pct / Decimal::from(100))
 }
 
 /// Cancel resting orders and close any open position for `symbol`, one under

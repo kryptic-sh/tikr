@@ -47,6 +47,9 @@ no Binance spot path. `bagboy` trades MEXC spot.
   - An exit refused as post-only, and one emitted during a rate limit, from
     `simple-gap`, `ladder-reentry` and `mantis`: with no other order resting on
     that side, one reduce-only order follows, and no second one.
+  - A start while the account poll fails: a flat bot shows "waiting for account"
+    and places nothing; one with a position sends its exits and stops and no
+    order that adds exposure.
   - A restart with a position open on each of `ladder-reentry`,
     `micro-mean-reversion`, `rsi-mr`, `liq-fade` and `hydra`, and a forced sweep
     on those that keep one: one reduce-only exit rests on the reducing side,
@@ -358,11 +361,21 @@ no Binance spot path. `bagboy` trades MEXC spot.
   skipped; if the positions cannot be listed, the flatten is; a failed cancel or
   close leaves what it was for. Each is a warning and the bots start, a fixed
   bot trying its own symbol once more.
-- **Bots start with no position cap.** With `order_balance_pct = "0"` (the root
-  `config.toml`), or on a USDC account, `default_order_notional` in
-  `supervisor.rs` gives zero until the first account poll, and a position cap of
-  zero means no cap. It reads `futures_balance("USDT")` whatever the account's
-  margin asset.
+- **Position cap: what is not covered.** (2026-12-24.) Read.
+  - Rampage's first discovery can run before the first account poll, and
+    `active_bots_tx` starts at `top_n`, so with `auto_scale` it can start more
+    bots than the wallet allows.
+  - `apply_bot_inventory_cap` passes every `Requote`, and no resting order is
+    cancelled when the cap shrinks. An unread or empty account holds requotes
+    back, but an adding order that already rests stays.
+  - A bot with a position that starts before the account is read adds nothing
+    until then. An order it sends only once, as a ladder seed, is not sent
+    later, and its wallet-relative orders are the venue's minimum until the
+    first notional update.
+  - The same while running: an order withheld by a zero cap is not sent later.
+    `layered-grid` counts a refill as placed when it emits it, so it loses that
+    one.
+  - A poll that fails leaves the last cap in force, however old.
 - **Request errors carry secrets.** `network_err` in Binance `spot` keeps the
   text of `reqwest::Error`, which ends with the request URL, signature included.
   `keepalive_listen_key` does the same with the listen key, which lasts 60

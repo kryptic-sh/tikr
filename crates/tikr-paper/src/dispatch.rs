@@ -5,8 +5,8 @@
 //! new orders on either of them:
 //!
 //! - A failed or skipped cancel is owed and retried. While one is, while a
-//!   close is held, or while a placement is unanswered, no order that can add
-//!   exposure goes out.
+//!   close is held, while a placement is unanswered, or while the position cap
+//!   is unread or zero, no order that can add exposure goes out.
 //! - A reduce-only close (IOC or FOK) goes out anyway.
 //! - A reduce-only resting exit waits for the cancel.
 //! - A resting exit that the venue does not take, or that is kept back, is held
@@ -28,6 +28,7 @@ use tracing::{debug, info, warn};
 use crate::exit_due::ExitDue;
 use crate::held_exit::{HeldExits, Standing, is_close, keep_nearest, reducing_side, rests_against};
 use crate::own_orders::{Dropped, Order, OwnOrders};
+use crate::position_cap::PositionCap;
 use crate::unknown::{Origin, UnknownOrders};
 
 /// Max consecutive venue rejections per side before switching to single-sided quoting.
@@ -132,6 +133,9 @@ pub(crate) struct LiveDispatch {
     /// The bagger is emptying the bag: the strategy gets no new order and no
     /// resting exit out until it is flat ([`crate::bagger_order`]).
     pub(crate) flattening: bool,
+    /// The account's cap on the position. While it is unread or zero, no order
+    /// that adds exposure goes out.
+    pub(crate) cap: PositionCap,
     /// Orders whose replace the venue never got, and when each is tried again.
     requote_waits: HashMap<QuoteId, Backoff>,
     /// Those the runner placed or replaced that add exposure.
@@ -158,6 +162,7 @@ impl LiveDispatch {
             unknown: UnknownOrders::default(),
             exit_due: ExitDue::default(),
             flattening: false,
+            cap: PositionCap::Off,
             requote_waits: HashMap::new(),
             adding: HashMap::new(),
             dropped: Dropped::default(),
@@ -314,7 +319,7 @@ impl LiveDispatch {
         } else if self.flattening {
             Some("bagger flattening the bag")
         } else {
-            None
+            self.cap.withholds()
         }
     }
 

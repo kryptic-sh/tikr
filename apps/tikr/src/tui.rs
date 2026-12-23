@@ -865,7 +865,7 @@ fn draw_tabs(f: &mut Frame<'_>, area: Rect, views: &[BotViewSnapshot], ui: &mut 
             BotStatus::Running => (th().green, "●"),
             BotStatus::Crashed(_) => (th().red, "○"),
             BotStatus::Restarting(_) => (th().yellow, "◌"),
-            BotStatus::Starting => (th().cyan, "◌"),
+            BotStatus::Starting | BotStatus::Waiting => (th().cyan, "◌"),
             BotStatus::Rotated => (th().green, "○"),
         };
         let active = i == ui.active_tab;
@@ -1336,7 +1336,7 @@ fn draw_account(
         // Left status icon: ● running, ◌ starting/restarting, ○ stopped/rotated.
         let (icon, icon_color) = match status {
             BotStatus::Running => ("●", th().green),
-            BotStatus::Starting => ("◌", th().cyan),
+            BotStatus::Starting | BotStatus::Waiting => ("◌", th().cyan),
             BotStatus::Restarting(_) => ("◌", th().yellow),
             BotStatus::Crashed(_) => ("○", th().red),
             BotStatus::Rotated => ("○", th().dim),
@@ -2035,6 +2035,7 @@ fn draw_bot_detail(
     let (status_text, status_color) = match &v.status {
         BotStatus::Running => ("running".to_string(), th().green),
         BotStatus::Starting => ("starting".to_string(), th().cyan),
+        BotStatus::Waiting => ("waiting for account".to_string(), th().cyan),
         BotStatus::Crashed(why) => (format!("crashed: {why}"), th().red),
         BotStatus::Restarting(when) => (format!("restart {when}"), th().yellow),
         BotStatus::Rotated => ("rotated".to_string(), th().green),
