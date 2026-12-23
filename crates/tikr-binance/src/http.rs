@@ -43,7 +43,7 @@ pub fn used_weight_1m() -> u64 {
 const DEFAULT_RATE_LIMIT_MS: u64 = 1_000;
 /// Default backoff for an 418 IP auto-ban with no `Retry-After` — bans are
 /// minutes, not seconds, so don't hammer the edge with 1s retries.
-const DEFAULT_IP_BAN_MS: u64 = 60_000;
+pub(crate) const DEFAULT_IP_BAN_MS: u64 = 60_000;
 
 /// Read + validate a Binance REST response, returning the raw body text on a
 /// 2xx status. Maps throttling / error statuses to typed [`VenueError`]s so a

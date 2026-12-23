@@ -27,6 +27,9 @@ use crate::{BinanceClient, BinanceEnv};
 enum Reply {
     /// An HTTP status line and body.
     Answer(&'static str, &'static str),
+    /// `200 OK` with this body, after long enough for an earlier reply to have
+    /// been read.
+    Late(&'static str),
     /// Keep the connection open and say nothing.
     Never,
     /// Close the connection without a word.
@@ -59,8 +62,12 @@ async fn listener(replies: Vec<Reply>) -> (String, Seen) {
             log.lock()
                 .unwrap()
                 .push(head.lines().next().unwrap_or_default().to_string());
-            let reply = replies[next.min(replies.len() - 1)].clone();
+            let mut reply = replies[next.min(replies.len() - 1)].clone();
             next += 1;
+            if let Reply::Late(body) = reply {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                reply = Reply::Answer("200 OK", body);
+            }
             match reply {
                 Reply::Answer(status, body) => {
                     let response = format!(
@@ -71,6 +78,7 @@ async fn listener(replies: Vec<Reply>) -> (String, Seen) {
                 }
                 Reply::Never => held.push(socket),
                 Reply::Drop => drop(socket),
+                Reply::Late(_) => unreachable!("answered above"),
             }
         }
     });
@@ -381,6 +389,11 @@ async fn ws_client(reply: WsReply) -> BinanceClient {
         }
         std::future::pending::<()>().await;
     });
+    over_websocket(url).await
+}
+
+/// A client sending its orders to the WS-API at `url`.
+async fn over_websocket(url: String) -> BinanceClient {
     let ws = WsOrderClient::connect_url(url, "key", SigningKey::from_bytes(&[7; 32]))
         .await
         .unwrap();
@@ -418,4 +431,290 @@ async fn a_websocket_reply_that_never_comes_leaves_the_order_unknown() {
     // The request's own timeout passes at once.
     tokio::time::pause();
     client_id_of(&client.quote(intent(100)).await.unwrap_err());
+}
+
+const TOO_MANY: Reply = Reply::Answer("429 Too Many Requests", "");
+
+fn limited<T: std::fmt::Debug>(results: &[Result<T, VenueError>]) {
+    for result in results {
+        assert!(
+            matches!(result, Err(VenueError::RateLimited { .. })),
+            "{result:?}"
+        );
+    }
+}
+
+/// Whether the limit refuses a whole request or one order in it, no further
+/// request follows.
+#[tokio::test]
+async fn a_rate_limit_ends_a_batch_of_placements() {
+    let five = r#"[{"orderId":1},{"orderId":2},{"orderId":3},{"orderId":4},{"orderId":5}]"#;
+    let one_limited = r#"[{"orderId":6},{"code":-1015,"msg":"Too many new orders"},{"orderId":8},{"orderId":9},{"orderId":10}]"#;
+    for (second, accepted) in [(TOO_MANY, 5), (Reply::Answer("200 OK", one_limited), 9)] {
+        let (client, seen) = serving(vec![Reply::Answer("200 OK", five), second]).await;
+        let results = client
+            .batch_quote((0..12).map(|n| intent(100 - n)).collect())
+            .await;
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), accepted);
+        assert_eq!(results[4].as_ref().unwrap(), &order(5));
+        limited(&results[10..]);
+    }
+}
+
+#[tokio::test]
+async fn a_rate_limit_ends_a_batch_of_cancels() {
+    let (client, seen) = serving(vec![TOO_MANY]).await;
+    let ids: Vec<QuoteId> = (1..=25).map(order).collect();
+    for &id in &ids {
+        client
+            .quote_symbols
+            .lock()
+            .unwrap()
+            .insert(id, ("BTCUSDT".into(), "coid".into()));
+    }
+    let results = client.batch_cancel(ids).await;
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert_eq!(results.len(), 25);
+    limited(&results);
+    assert_eq!(client.quote_symbols.lock().unwrap().len(), 25);
+}
+
+#[tokio::test]
+async fn a_rate_limit_ends_a_batch_of_replaces() {
+    let (client, seen) = serving(vec![TOO_MANY]).await;
+    let items = (1..=12).map(|n| (order(n), intent(100))).collect();
+    let results = client.batch_requote(items).await;
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert_eq!(results.len(), 12);
+    limited(&results);
+}
+
+#[tokio::test]
+async fn a_refused_batch_replace_is_retried_one_by_one_until_a_rate_limit() {
+    let (client, seen) = serving(vec![
+        Reply::Answer("400 Bad Request", r#"{"code":-1102,"msg":"malformed"}"#),
+        Reply::Answer("200 OK", r#"{"orderId":7}"#),
+        TOO_MANY,
+    ])
+    .await;
+    let items = (7..=9).map(|n| (order(n), intent(100))).collect();
+    let mut results = client.batch_requote(items).await;
+    assert_eq!(seen.lock().unwrap().len(), 3);
+    assert!(results[0].is_ok(), "{results:?}");
+    limited(&results.split_off(1));
+}
+
+/// The sides are placed at once, and share the limit.
+#[tokio::test]
+async fn a_rate_limit_on_one_side_of_a_batch_stops_the_other() {
+    let five = r#"[{"orderId":1},{"orderId":2},{"orderId":3},{"orderId":4},{"orderId":5}]"#;
+    let (client, seen) = serving(vec![TOO_MANY, Reply::Late(five)]).await;
+    let asks = (0..6).map(|n| QuoteIntent {
+        side: Side::Ask,
+        ..intent(101 + n)
+    });
+    let bids = (0..6).map(|n| intent(100 - n));
+    let results = client.batch_quote(bids.chain(asks).collect()).await;
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 5);
+}
+
+#[tokio::test]
+async fn a_rate_limit_on_one_order_ends_a_batch_of_cancels() {
+    let legs = r#"[{},{"code":-1015,"msg":"Too many new orders"},{},{},{},{},{},{},{},{}]"#;
+    let (client, seen) = serving(vec![Reply::Answer("200 OK", legs)]).await;
+    let ids: Vec<QuoteId> = (1..=25).map(order).collect();
+    for &id in &ids {
+        client
+            .quote_symbols
+            .lock()
+            .unwrap()
+            .insert(id, ("BTCUSDT".into(), "coid".into()));
+    }
+    let results = client.batch_cancel(ids).await;
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 9);
+    limited(&results[10..]);
+    assert_eq!(client.quote_symbols.lock().unwrap().len(), 16);
+}
+
+/// An amend that was never sent is not sent again order by order.
+#[tokio::test]
+async fn a_batch_replace_that_never_connected_is_not_repeated_order_by_order() {
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", free.local_addr().unwrap());
+    drop(free);
+    let client = client(url, Duration::from_secs(5));
+    let results = client
+        .batch_requote(vec![(order(7), intent(100)), (order(8), intent(99))])
+        .await;
+    for result in results {
+        assert!(
+            matches!(&result, Err(VenueError::Network(e)) if e.to_string().contains("batch modify")),
+            "{result:?}"
+        );
+    }
+}
+
+/// Gone usually means filled: another order would add to the position.
+#[tokio::test]
+async fn an_amend_that_finds_the_order_gone_places_nothing() {
+    let gone = r#"{"code":-2013,"msg":"no such order"}"#;
+    let legs = r#"[{"code":-2013,"msg":"no such order"},{"orderId":8}]"#;
+    let (client, seen) = serving(vec![
+        Reply::Answer("400 Bad Request", gone),
+        Reply::Answer("200 OK", legs),
+    ])
+    .await;
+    let is_gone = |result: &Result<(), VenueError>| matches!(result, Err(VenueError::UnknownQuote));
+    let result = client.requote(order(7), intent(100)).await;
+    assert!(is_gone(&result), "{result:?}");
+    let results = client
+        .batch_requote(vec![(order(7), intent(100)), (order(8), intent(99))])
+        .await;
+    assert!(is_gone(&results[0]) && results[1].is_ok(), "{results:?}");
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    // An id that holds no venue orderId names no order either.
+    let result = client.requote(order(0), intent(100)).await;
+    assert!(is_gone(&result), "{result:?}");
+    let results = client.batch_requote(vec![(order(0), intent(100))]).await;
+    assert!(is_gone(&results[0]), "{results:?}");
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
+/// A WS-API that answers the requests in turn with `codes`, `None` for success,
+/// and keeps their methods. Any further one is refused.
+async fn ws_answering(codes: Vec<Option<i64>>) -> (BinanceClient, Seen) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let seen = Seen::default();
+    let log = seen.clone();
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        ws.next().await;
+        let ack = r#"{"id":"tikr-wsorder-logon","status":200}"#;
+        ws.send(Message::Text(ack.into())).await.unwrap();
+        let mut codes = codes.into_iter();
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let request: Value = serde_json::from_str(&text).unwrap();
+            let method = request["method"].as_str().unwrap().to_string();
+            log.lock().unwrap().push(method);
+            let body = match codes.next().unwrap_or(Some(-2010)) {
+                None => {
+                    json!({ "id": request["id"], "status": 200, "result": { "orderId": 1 } })
+                }
+                Some(code) => json!({
+                    "id": request["id"],
+                    "status": 400,
+                    "error": { "code": code, "msg": "no" },
+                }),
+            };
+            ws.send(Message::Text(body.to_string())).await.unwrap();
+        }
+    });
+    (over_websocket(url).await, seen)
+}
+
+#[tokio::test]
+async fn over_the_websocket_an_amend_that_finds_the_order_gone_places_nothing() {
+    let (client, seen) = ws_answering(vec![Some(-2013), Some(-1015)]).await;
+    let mut results = client
+        .batch_requote(vec![(order(7), intent(100)), (order(8), intent(99))])
+        .await;
+    limited(&results.split_off(1));
+    assert!(
+        matches!(results[0], Err(VenueError::UnknownQuote)),
+        "{results:?}"
+    );
+    assert_eq!(*seen.lock().unwrap(), ["order.modify", "order.modify"]);
+}
+
+/// The legs leave together, so one the venue took stays taken.
+#[tokio::test]
+async fn over_the_websocket_each_leg_of_a_limited_batch_keeps_its_own_answer() {
+    let (client, seen) = ws_answering(vec![Some(-1015), None, Some(-1015), None]).await;
+    let mut placed = client.batch_quote(vec![intent(100), intent(99)]).await;
+    assert_eq!(placed.pop().unwrap().unwrap(), order(1));
+    limited(&placed);
+    for id in [order(7), order(8)] {
+        client
+            .quote_symbols
+            .lock()
+            .unwrap()
+            .insert(id, ("BTCUSDT".into(), "coid".into()));
+    }
+    let mut cancelled = client.batch_cancel(vec![order(7), order(8)]).await;
+    assert!(cancelled.pop().unwrap().is_ok());
+    limited(&cancelled);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["order.place", "order.place", "order.cancel", "order.cancel"]
+    );
+}
+
+#[tokio::test]
+async fn a_websocket_ban_waits_as_long_as_one_over_rest() {
+    let banned = r#"{"code":-1003,"msg":"Way too many requests."}"#;
+    let (rest, _) = serving(vec![Reply::Answer("418 I'm a teapot", banned)]).await;
+    let ws = ws_client(WsReply::Error(418, -1003)).await;
+    for client in [rest, ws] {
+        let error = client.quote(intent(100)).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                VenueError::RateLimited {
+                    retry_after_ms: 60_000
+                }
+            ),
+            "{error:?}"
+        );
+    }
+}
+
+async fn spot_holding(id: QuoteId, replies: Vec<Reply>) -> (BinanceClient, Seen) {
+    let (mut client, seen) = serving(replies).await;
+    client.env = BinanceEnv::SpotTestnet;
+    client
+        .quote_symbols
+        .lock()
+        .unwrap()
+        .insert(id, ("BTCUSDT".into(), "coid".into()));
+    (client, seen)
+}
+
+#[tokio::test]
+async fn a_spot_replace_places_nothing_when_the_cancel_fails() {
+    for reply in [
+        TOO_MANY,
+        Reply::Answer("400 Bad Request", r#"{"code":-2010,"msg":"refused"}"#),
+    ] {
+        let (client, seen) = spot_holding(order(7), vec![reply]).await;
+        assert!(client.requote(order(7), intent(100)).await.is_err());
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+}
+
+/// `requote` returns no id: the order a spot replace places is cancelled by
+/// the old one.
+#[tokio::test]
+async fn a_replaced_order_is_cancelled_by_the_id_it_had() {
+    let placed = Reply::Answer("200 OK", r#"{"orderId":9}"#);
+    let done = Reply::Answer("200 OK", "{}");
+    let (client, seen) = spot_holding(order(7), vec![done.clone(), placed, done]).await;
+    client.requote(order(7), intent(100)).await.unwrap();
+    client.cancel(order(7)).await.unwrap();
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    let coid = seen[1]
+        .split("newClientOrderId=")
+        .nth(1)
+        .and_then(|rest| rest.split('&').next())
+        .unwrap();
+    assert!(seen[2].starts_with("DELETE "), "{}", seen[2]);
+    assert!(
+        seen[2].contains(&format!("origClientOrderId={coid}&")),
+        "{seen:?}"
+    );
 }

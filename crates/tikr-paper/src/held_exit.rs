@@ -69,6 +69,8 @@
 //!   up: it never rests, and a second reduce-only close cannot flip the
 //!   position, so waiting would be the worse mistake. It is sent again like
 //!   after any failed try.
+//! - A requoted exit whose order is gone is held like a rejected one. No try is
+//!   made until the position has been read, as it may have been filled.
 //! - An order without the reduce-only flag that would rest on the reducing side
 //!   is an exit too ("no flag"). It goes out under the rules for new orders.
 //!   When it is rejected or kept back (a cooldown, its side locked out, a cancel
@@ -594,7 +596,8 @@ impl LiveDispatch {
     }
 
     /// Cancel what rests against the held close, then send it, if the venue
-    /// still has a position for it.
+    /// still has a position for it. Nothing is asked in a rate limit, which
+    /// another order of the close's batch may have met.
     pub(crate) async fn clear_way_and_close<V: Venue>(
         &mut self,
         venue: &V,
@@ -604,6 +607,9 @@ impl LiveDispatch {
         let Some(side) = self.exits.close.wanted().map(|intent| intent.side) else {
             return;
         };
+        if self.cooling() {
+            return;
+        }
         if self
             .still_to_close(venue, market.symbol, side)
             .await

@@ -46,6 +46,7 @@ use uuid::Uuid;
 
 use crate::BinanceEnv;
 use crate::errors::parse_binance_error_code;
+use crate::http::DEFAULT_IP_BAN_MS;
 use crate::outcome::unknown;
 use crate::sign::{BinanceKeyMaterial, sign_query_ed25519, timestamp_ms};
 use crate::user_stream::session_logon_signed_string;
@@ -522,6 +523,7 @@ fn drain_pending(
 /// Map a Binance WS-API response JSON to `Ok(result)` or `Err(VenueError)`.
 ///
 /// Success: `{"status": 200, "result": {...}}` → `Ok(result)`.
+/// IP ban: status 418 → `RateLimited`, as long as over REST.
 /// Unknown: a 5xx or 408 status, or no error code.
 /// Error:   `{"status": <N>, "error": {"code": <i64>, "msg": "<str>"}}` → `Err(...)`.
 fn interpret_response(v: serde_json::Value) -> Result<serde_json::Value, VenueError> {
@@ -531,6 +533,12 @@ fn interpret_response(v: serde_json::Value) -> Result<serde_json::Value, VenueEr
         .unwrap_or(0);
     if status == 200 {
         return Ok(v.get("result").cloned().unwrap_or(serde_json::Value::Null));
+    }
+    // A ban comes with the code of a passing limit (-1003) and lasts minutes.
+    if status == 418 {
+        return Err(VenueError::RateLimited {
+            retry_after_ms: DEFAULT_IP_BAN_MS,
+        });
     }
     let code = v
         .get("error")

@@ -1,18 +1,21 @@
 //! What each answer to a signed action means, against a local listener.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use alloy_signer_local::PrivateKeySigner;
 use reqwest::Client as HttpClient;
-use tikr_core::{Decimal, Price, QuoteId, Size};
-use tikr_venue::{ClientId, VenueError};
+use tikr_core::{
+    Asset, Decimal, MarketKind, Price, QuoteId, QuoteKind, Side, Size, Symbol, TimeInForce, VenueId,
+};
+use tikr_venue::{ClientId, QuoteIntent, Venue, VenueError};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::{ExchangeClient, parse_cancel_response};
+use super::{ExchangeClient, parse_cancel_response, quote_id_from_oid};
+use crate::{Hyperliquid, HyperliquidConfig};
 
 /// How a listener treats a request.
 #[derive(Clone, Copy, Debug)]
@@ -26,7 +29,7 @@ pub(crate) enum Reply {
 }
 
 /// Read a whole request, so that closing does not reset the connection.
-async fn read_request(socket: &mut TcpStream) {
+async fn read_request(socket: &mut TcpStream) -> String {
     let mut request = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -38,14 +41,39 @@ async fn read_request(socket: &mut TcpStream) {
                 .and_then(|n| n.trim().parse::<usize>().ok())
                 .unwrap_or(0);
             if body.len() >= length {
-                return;
+                break;
             }
         }
         match socket.read(&mut chunk).await {
-            Ok(0) | Err(_) => return,
+            Ok(0) | Err(_) => break,
             Ok(n) => request.extend_from_slice(&chunk[..n]),
         }
     }
+    String::from_utf8_lossy(&request).into_owned()
+}
+
+/// Answer each request with the next of `bodies`, the last one for ever, and
+/// keep the requests.
+async fn in_turn(bodies: Vec<&'static str>) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        let mut next = 0;
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let request = read_request(&mut socket).await;
+            log.lock().unwrap().push(request);
+            let body = bodies[next.min(bodies.len() - 1)];
+            next += 1;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        }
+    });
+    (url, seen)
 }
 
 /// Serve `reply` to every request. Returns the url.
@@ -179,4 +207,54 @@ async fn a_venue_that_was_never_reached_got_nothing() {
     drop(free);
     let result = place(&client(url), QuoteId::new()).await;
     assert!(matches!(result, Err(VenueError::Network(_))), "{result:?}");
+}
+
+/// `requote` returns no id: later replaces and the cancel come with the first
+/// one, and must reach the order placed last.
+#[tokio::test]
+async fn a_replaced_order_is_cancelled_by_the_id_it_had() {
+    let cancelled = r#"{"status":"ok","response":{"data":{"statuses":["success"]}}}"#;
+    let placed = |oid: u32| match oid {
+        9 => r#"{"status":"ok","response":{"data":{"statuses":[{"resting":{"oid":9}}]}}}"#,
+        _ => r#"{"status":"ok","response":{"data":{"statuses":[{"resting":{"oid":11}}]}}}"#,
+    };
+    let (url, seen) = in_turn(vec![
+        cancelled,
+        placed(9),
+        cancelled,
+        placed(11),
+        r#"[{"coin":"BTC","oid":11}]"#,
+        cancelled,
+    ])
+    .await;
+    let mut venue = Hyperliquid::with_config(HyperliquidConfig::default());
+    venue.exchange = Some(client(url));
+    let id = quote_id_from_oid(7);
+    let intent = QuoteIntent {
+        symbol: Symbol {
+            base: Asset::new("BTC"),
+            quote: Asset::new("USDC"),
+            venue: VenueId::new("hyperliquid"),
+            kind: MarketKind::Perp,
+        },
+        side: Side::Bid,
+        price: Price(Decimal::from(100)),
+        size: Size(Decimal::ONE),
+        tif: TimeInForce::PostOnly,
+        kind: QuoteKind::Point,
+        reduce_only: false,
+    };
+    venue.requote(id, intent.clone()).await.unwrap();
+    venue.requote(id, intent).await.unwrap();
+    venue.cancel(id).await.unwrap();
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 6, "{seen:?}");
+    for (request, oid) in [(0, 7), (2, 9), (5, 11)] {
+        assert!(
+            seen[request].contains(&format!(r#""o":{oid}}}"#)),
+            "{}",
+            seen[request]
+        );
+    }
 }

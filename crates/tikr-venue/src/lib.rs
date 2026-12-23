@@ -22,8 +22,12 @@
 //! [`VenueError::Unknown`] is neither: a write may or may not have been carried
 //! out. It must never be read as refused. A placement is looked up with
 //! [`Venue::order_status`] before another order is sent in its place.
+//!
+//! [`VenueError::RateLimited`] ends a batch: see [`BatchLimit`].
 
 #![deny(missing_docs)]
+
+use std::sync::OnceLock;
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
@@ -190,6 +194,52 @@ impl VenueError {
 }
 
 // ---------------------------------------------------------------------------
+// Batch rate limit
+// ---------------------------------------------------------------------------
+
+/// The rate limit that ends a batch: once the venue answers one leg with
+/// [`VenueError::RateLimited`], no further leg is sent, and each of those is
+/// answered with that error. Shared by the legs of one batch.
+#[derive(Debug, Default)]
+pub struct BatchLimit(OnceLock<u64>);
+
+impl BatchLimit {
+    /// Remember `result`, if it is a rate limit.
+    pub fn note<T>(&self, result: &Result<T, VenueError>) {
+        if let Err(VenueError::RateLimited { retry_after_ms }) = result {
+            // The first one noted stands.
+            let _ = self.0.set(*retry_after_ms);
+        }
+    }
+
+    /// The answer for a leg that is not to be sent: `None` until a rate limit
+    /// has been noted.
+    pub fn error(&self) -> Option<VenueError> {
+        self.0
+            .get()
+            .map(|&retry_after_ms| VenueError::RateLimited { retry_after_ms })
+    }
+
+    /// Run `leg` and note its answer, unless a rate limit has been noted: then
+    /// `leg` is dropped without being polled, so it sends nothing.
+    ///
+    /// # Errors
+    ///
+    /// The noted rate limit, or whatever `leg` answers.
+    pub async fn send<T>(
+        &self,
+        leg: impl Future<Output = Result<T, VenueError>>,
+    ) -> Result<T, VenueError> {
+        if let Some(error) = self.error() {
+            return Err(error);
+        }
+        let result = leg.await;
+        self.note(&result);
+        result
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Venue trait
 // ---------------------------------------------------------------------------
 
@@ -219,51 +269,67 @@ pub trait Venue: Send + Sync {
     async fn quote(&self, intent: QuoteIntent) -> Result<QuoteId, VenueError>;
 
     /// Replace an existing quote (identified by `id`) with a new intent.
+    ///
+    /// No other id is returned: `id` names the replacement from then on, so an
+    /// adapter that places a new order for it keeps `id` standing for that one.
+    /// One that finds the order gone places nothing, as gone usually means
+    /// filled.
+    ///
+    /// # Errors
+    ///
+    /// [`VenueError::UnknownQuote`] when the order is gone: the live runner
+    /// then forgets it, and reads the position before adding to it.
     async fn requote(&self, id: QuoteId, intent: QuoteIntent) -> Result<(), VenueError>;
 
     /// Cancel the quote identified by `id`.
     async fn cancel(&self, id: QuoteId) -> Result<(), VenueError>;
 
     /// Place many quotes in as few requests as the venue allows, returning one
-    /// result per input intent (in input order). The default loops [`quote`];
-    /// adapters with a native batch endpoint (e.g. Binance `batchOrders`)
-    /// override this to collapse N round-trips into ⌈N/batch⌉.
+    /// result per input intent (in input order). The default loops [`quote`]
+    /// until a rate limit ([`BatchLimit`]); adapters with a native batch
+    /// endpoint (e.g. Binance `batchOrders`) override this to collapse N
+    /// round-trips into ⌈N/batch⌉.
     ///
     /// [`quote`]: Venue::quote
     async fn batch_quote(&self, intents: Vec<QuoteIntent>) -> Vec<Result<QuoteId, VenueError>> {
+        let limit = BatchLimit::default();
         let mut out = Vec::with_capacity(intents.len());
         for intent in intents {
-            out.push(self.quote(intent).await);
+            out.push(limit.send(self.quote(intent)).await);
         }
         out
     }
 
     /// Cancel many quotes by id in as few requests as the venue allows,
     /// returning one result per input id (in input order). The default loops
-    /// [`cancel`]; batch-capable adapters override.
+    /// [`cancel`] until a rate limit ([`BatchLimit`]); batch-capable adapters
+    /// override.
     ///
     /// [`cancel`]: Venue::cancel
     async fn batch_cancel(&self, ids: Vec<QuoteId>) -> Vec<Result<(), VenueError>> {
+        let limit = BatchLimit::default();
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
-            out.push(self.cancel(id).await);
+            out.push(limit.send(self.cancel(id)).await);
         }
         out
     }
 
     /// Requote many quotes in as few requests as the venue allows, returning
     /// one result per input item (in input order). The default loops
-    /// [`requote`]; batch-capable adapters (e.g. Binance Futures via
-    /// `PUT /fapi/v1/batchOrders`) override this for efficiency.
+    /// [`requote`] until a rate limit ([`BatchLimit`]); batch-capable adapters
+    /// (e.g. Binance Futures via `PUT /fapi/v1/batchOrders`) override this for
+    /// efficiency.
     ///
     /// [`requote`]: Venue::requote
     async fn batch_requote(
         &self,
         items: Vec<(QuoteId, QuoteIntent)>,
     ) -> Vec<Result<(), VenueError>> {
+        let limit = BatchLimit::default();
         let mut out = Vec::with_capacity(items.len());
         for (id, intent) in items {
-            out.push(self.requote(id, intent).await);
+            out.push(limit.send(self.requote(id, intent)).await);
         }
         out
     }

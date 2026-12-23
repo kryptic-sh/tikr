@@ -1474,6 +1474,9 @@ where
                             // buying-power cut, wallet bracket) can't re-fire every
                             // tick. Live also needs it for async fill latency.
                             if qty > Decimal::ZERO
+                                // A venue that asked for no more requests gets
+                                // none, and the flatten stays due.
+                                && !live.cooling()
                                 // A stop waits for no maker order.
                                 && (d.taker || !live.unknown.holds(Origin::Bagger))
                                 && ts.0.saturating_sub(last_bagger_flatten_ns)
@@ -1586,6 +1589,7 @@ where
                                                 error = ?e,
                                                 "bagger flatten (live) FAILED"
                                             );
+                                            live.note_rate_limit(&e);
                                             // A taker close never rests, and is
                                             // evaluated again after the cooldown.
                                             if !d.taker {
@@ -2449,7 +2453,8 @@ where
                             }
                             _ => false,
                         };
-                        if unrealized < threshold || drifted {
+                        // In a rate limit the order is left as it rests.
+                        if (unrealized < threshold || drifted) && !live.cooling() {
                             match venue.cancel(id).await {
                                 Ok(()) | Err(tikr_venue::VenueError::UnknownQuote) => {}
                                 // It may still rest: owed like any other cancel,
@@ -2478,6 +2483,7 @@ where
                     // nothing is currently resting. Reduce-only maker at the touch.
                     if tp_quote_id.is_none()
                         && !tp_taken
+                        && !live.cooling()
                         && !live.owes_cancel()
                         && !live.unknown.holds(Origin::TakeProfit)
                         && threshold > Decimal::ZERO
@@ -2521,6 +2527,7 @@ where
                                 }
                                 Err(e) => {
                                     warn!(error = ?e, "take-profit: reduce_only_limit failed");
+                                    live.note_rate_limit(&e);
                                     live.unknown.track_if_unknown(
                                         &e,
                                         &intent,
@@ -2712,7 +2719,10 @@ where
                                 "order reconciliation: open count > max_expected, cancelling all"
                             );
                             let sent = Instant::now();
-                            if let Err(e) = venue.cancel_all(&symbol).await {
+                            if live.cooling() {
+                                // Sent once the venue takes requests again.
+                                live.owe_cancel_all();
+                            } else if let Err(e) = venue.cancel_all(&symbol).await {
                                 warn!(error = ?e, "orphan sweep: cancel_all failed");
                                 live.note_rate_limit(&e);
                                 live.owe_cancel_all();
@@ -3934,6 +3944,8 @@ pub(crate) mod tests {
         pub(crate) errors: Arc<Mutex<HashMap<Op, VecDeque<VenueError>>>>,
         /// The event stream stays open after its last event.
         quiet: bool,
+        /// The wait before each event of a quiet venue.
+        gap: Duration,
         /// Signed position size `position` answers with.
         pub(crate) position: Arc<Mutex<Decimal>>,
         /// What `open_orders` answers with; cancels remove from it.
@@ -3954,6 +3966,7 @@ pub(crate) mod tests {
                 log: Arc::new(Mutex::new(Vec::new())),
                 errors: Arc::new(Mutex::new(HashMap::new())),
                 quiet: false,
+                gap: Duration::ZERO,
                 position: Arc::new(Mutex::new(Decimal::ZERO)),
                 resting: Arc::new(Mutex::new(Vec::new())),
                 status: Arc::new(Mutex::new(OrderState::Absent)),
@@ -4015,7 +4028,14 @@ pub(crate) mod tests {
                 Ok(Box::pin(s))
             } else {
                 let events = self.events.lock().unwrap().take().unwrap_or_default();
-                if self.quiet {
+                if !self.gap.is_zero() {
+                    let gap = self.gap;
+                    let spaced = stream::iter(events).then(move |event| async move {
+                        tokio::time::sleep(gap).await;
+                        event
+                    });
+                    Ok(Box::pin(spaced.chain(stream::pending())))
+                } else if self.quiet {
                     Ok(Box::pin(stream::iter(events).chain(stream::pending())))
                 } else {
                     Ok(Box::pin(stream::iter(events)))
@@ -5405,6 +5425,221 @@ pub(crate) mod tests {
         run_live_for(venue, Bidder(true), |_| {}, 5).await;
         // Both long before the next regular one.
         assert_eq!(*reconciles.lock().unwrap(), 2);
+    }
+
+    fn limited(retry_after_ms: u64) -> VenueError {
+        VenueError::RateLimited { retry_after_ms }
+    }
+
+    /// Run `venue` for `seconds`, and give the log as it was at `look_at` too.
+    async fn run_and_look(
+        venue: MockVenue,
+        strategy: impl Strategy,
+        tune: impl FnOnce(&mut RunnerConfig),
+        seconds: u64,
+        look_at: Duration,
+    ) -> (Vec<Call>, Vec<Call>) {
+        let log = venue.log.clone();
+        let look = async {
+            tokio::time::sleep(look_at).await;
+            log.lock().unwrap().clone()
+        };
+        tokio::join!(look, run_live_for(venue, strategy, tune, seconds))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flatten_waits_out_a_rate_limit() {
+        a_due_flatten_waits_out_a_rate_limit(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_maker_flatten_waits_out_a_rate_limit() {
+        a_due_flatten_waits_out_a_rate_limit(false).await;
+    }
+
+    async fn a_due_flatten_waits_out_a_rate_limit(taker: bool) {
+        // The timer starts on the first update; the second and third are due.
+        let mut venue = quiet_venue(vec![
+            book_event(10_000_000_000),
+            book_event(12_000_000_000),
+            book_event(13_000_000_000),
+        ]);
+        venue.gap = Duration::from_secs(1);
+        // The first update's bid is limited, past the second update.
+        venue.fail(Op::Quote, limited(1_500));
+        let tune = |config: &mut RunnerConfig| {
+            config.seed_position = Some(long_two(100));
+            config.bagger.periodic_flatten_secs = 1;
+            config.bagger.exit_taker = taker;
+        };
+        let look_at = Duration::from_millis(2_200);
+        let (early, log) = run_and_look(venue, Bidder(true), tune, 5, look_at).await;
+        let closes: fn(&Call) -> bool = if taker {
+            |c| matches!(c, Call::MarketClose(..))
+        } else {
+            |c| matches!(c, Call::ReduceOnlyLimit)
+        };
+        assert_eq!(placements(&early, closes), 0, "{early:?}");
+        // It was not counted as made: it goes out on the next update.
+        assert_eq!(placements(&log, closes), 1, "{log:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_limited_flatten_holds_the_other_orders_back() {
+        let venue = quiet_venue(vec![book_event(10_000_000_000), book_event(30_000_000_000)]);
+        venue.fail(Op::MarketClose, limited(60_000));
+        let tune = |config: &mut RunnerConfig| {
+            config.seed_position = Some(long_two(100));
+            config.bagger.periodic_flatten_secs = 1;
+        };
+        let log = run_live_for(venue, Bidder(true), tune, 5).await;
+        assert_eq!(
+            placements(&log, |c| matches!(c, Call::MarketClose(..))),
+            1,
+            "{log:?}"
+        );
+        // The first update's bid only.
+        assert_eq!(
+            placements(&log, |c| matches!(c, Call::Quote(_))),
+            1,
+            "{log:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_limited_take_profit_waits_it_out() {
+        let venue = quiet_venue(vec![book_event(1_000)]);
+        venue.fail(Op::ReduceOnlyLimit, limited(5_000));
+        let (_wallet, wallet_rx) = watch::channel(Decimal::from(1_000));
+        let tune = |config: &mut RunnerConfig| {
+            config.seed_position = Some(long_two(50));
+            config.wallet_rx = Some(wallet_rx);
+            config.take_profit_pct = Decimal::ONE;
+        };
+        let look_at = Duration::from_millis(4_500);
+        let (early, log) = run_and_look(venue, Bidder(false), tune, 9, look_at).await;
+        let placed = |c: &Call| matches!(c, Call::ReduceOnlyLimit);
+        assert_eq!(placements(&early, placed), 1, "{early:?}");
+        assert_eq!(placements(&log, placed), 2, "{log:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_take_profit_is_not_cancelled_in_a_rate_limit() {
+        let mut venue = quiet_venue(vec![book_event(1_000), book_event(2_000)]);
+        venue.gap = Duration::from_secs(2);
+        let errors = venue.errors.clone();
+        let (wallet, wallet_rx) = watch::channel(Decimal::from(1_000));
+        let tune = |config: &mut RunnerConfig| {
+            config.seed_position = Some(long_two(50));
+            config.wallet_rx = Some(wallet_rx);
+            config.take_profit_pct = Decimal::ONE;
+        };
+        // With the take-profit resting, the second update's bid is limited;
+        // then the profit falls under the threshold.
+        let swing = async {
+            tokio::time::sleep(Duration::from_millis(3_500)).await;
+            errors
+                .lock()
+                .unwrap()
+                .entry(Op::Quote)
+                .or_default()
+                .push_back(limited(5_000));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            wallet.send(Decimal::from(1_000_000)).unwrap();
+        };
+        let look_at = Duration::from_millis(8_500);
+        let ((early, log), ()) =
+            tokio::join!(run_and_look(venue, Bidder(true), tune, 12, look_at), swing);
+        let cancels = |c: &Call| matches!(c, Call::Cancel(_));
+        assert_eq!(placements(&early, cancels), 0, "{early:?}");
+        assert_eq!(placements(&log, cancels), 1, "{log:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_sweep_waits_out_a_rate_limit() {
+        let venue = quiet_venue(vec![book_event(1_000)]);
+        venue.fail(Op::Quote, limited(45_000));
+        let resting = venue.resting.clone();
+        // Orphans turn up after the startup reconciliation, before the sweep.
+        let orphans = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            for price in [90, 91] {
+                resting.lock().unwrap().push(OpenOrder {
+                    id: QuoteId::new(),
+                    symbol: make_symbol(),
+                    side: Side::Bid,
+                    price: Price(Decimal::from(price)),
+                    size: Size(Decimal::ONE),
+                });
+            }
+        };
+        let tune = |config: &mut RunnerConfig| config.max_expected_open_orders = 1;
+        let look_at = Duration::from_secs(40);
+        let ((early, log), ()) = tokio::join!(
+            run_and_look(venue, Bidder(true), tune, 50, look_at),
+            orphans
+        );
+        assert_eq!(cancel_alls(&early), 0, "{early:?}");
+        assert_eq!(cancel_alls(&log), 1, "{log:?}");
+    }
+
+    /// Amends a resting exit, once.
+    struct Amender(bool);
+
+    impl Strategy for Amender {
+        type Config = ();
+
+        fn new((): ()) -> Self {
+            Self(false)
+        }
+
+        fn name(&self) -> &str {
+            "amender"
+        }
+
+        fn on_event(
+            &mut self,
+            ctx: &StrategyContext<'_>,
+            event: &MarketEvent,
+        ) -> Vec<tikr_strategy::Action> {
+            if self.0 || !matches!(event, MarketEvent::BookUpdate { .. }) {
+                return Vec::new();
+            }
+            self.0 = true;
+            vec![tikr_strategy::Action::Requote {
+                id: QuoteId::new(),
+                intent: QuoteIntent {
+                    symbol: ctx.symbol.clone(),
+                    side: Side::Ask,
+                    price: Price(Decimal::from(101)),
+                    size: Size(Decimal::from(2)),
+                    tif: tikr_core::TimeInForce::PostOnly,
+                    kind: tikr_core::QuoteKind::Point,
+                    reduce_only: true,
+                },
+            }]
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_gone_exit_is_sent_again_after_an_immediate_reconciliation() {
+        // What the venue then reads as the position, and the exits that follow:
+        // none if the order had filled.
+        for (position, exits) in [(2, 1), (0, 0)] {
+            let venue = quiet_venue(vec![book_event(1_000)]);
+            venue.fail(Op::Requote, VenueError::UnknownQuote);
+            *venue.position.lock().unwrap() = Decimal::from(position);
+            let reconciles = venue.reconciles.clone();
+            let tune = |config: &mut RunnerConfig| config.seed_position = Some(long_two(100));
+            let log = run_live_for(venue, Amender(false), tune, 5).await;
+            assert_eq!(
+                placements(&log, |c| matches!(c, Call::Quote(q) if q.reduce_only)),
+                exits,
+                "{position}: {log:?}"
+            );
+            // Long before the next regular one.
+            assert_eq!(*reconciles.lock().unwrap(), 1, "{position}");
+        }
     }
 
     pub(crate) fn book_event(ts: u64) -> MarketEvent {

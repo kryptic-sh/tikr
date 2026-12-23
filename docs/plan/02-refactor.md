@@ -2,10 +2,10 @@
 
 Status: **in progress**. The owner asked for the plan and approved fixing F1 to
 F13 now (2026-12-23). F0 and F1 are in progress on `fix/live-orders`, F3 on
-`fix/unknown-outcome`, F4 on `fix/rejected-exit`, F2 on `fix/sweep-exit`;
-nothing else is done. The rules are in [AGENTS.md](../../AGENTS.md): "File
-size", "Finding a seam", "Splitting is a move", "Rust" and "Naming". All figures
-were measured at `0dc8a03`.
+`fix/unknown-outcome`, F4 on `fix/rejected-exit`, F2 on `fix/sweep-exit`, F5 on
+`fix/replace-path`; nothing else is done. The rules are in
+[AGENTS.md](../../AGENTS.md): "File size", "Finding a seam", "Splitting is a
+move", "Rust" and "Naming". All figures were measured at `0dc8a03`.
 
 This code places live orders, so the order of work is fixed:
 
@@ -228,8 +228,8 @@ on a planted change before it counts.
 ## Fixes first
 
 This is the gate before slice 1. The numbers rank the risk, worst first;
-[the backlog](../backlog.md) describes each bug. Build order: F0, F1, F5, F6,
-then F7 to F12; F13 at any time. The `UnknownQuote` part of F5 lands with F6.
+[the backlog](../backlog.md) describes each bug. Build order: F0, F1, F6, then
+F7 to F12; F13 at any time.
 
 **F0. Test seams.** No behaviour change; the existing tests pass unchanged.
 
@@ -286,19 +286,6 @@ then F7 to F12; F13 at any time. The `UnknownQuote` part of F5 lands with F6.
   exit, a failed cancel and a -2022 reply, the log shows the cancel and then the
   stop, in that order. A flat position sends nothing more.
 
-**F5. The replace path ignores rate limits and adds exposure.**
-
-- Trigger: a rate limit, or a replace of an order that has just filled.
-- Cost: a longer ban, a larger position, or a resting order the bot forgot.
-- Fix: `RateLimited` ends the work in `batch_requote`, `place_side_batches`,
-  `batch_cancel` and the dispatch function, and is returned for every leg not
-  yet accepted; accepted legs keep their `Ok` and id. Retry one by one only on
-  `Rejected`. Bagger and take-profit orders obey the cooldown. An order found
-  gone returns `UnknownQuote`, nothing is placed, and the mirror entry is
-  dropped (D7).
-- Test: R with scripted rate-limit and unknown-order replies, over REST and
-  WebSocket; C for the runner.
-
 **F6. The order mirror disagrees with the venue.**
 
 - Trigger: an accepted order that a paper gate refuses, a refused or successful
@@ -307,8 +294,14 @@ then F7 to F12; F13 at any time. The `UnknownQuote` part of F5 lands with F6.
 - Fix: live mode skips every gate. Mirror only on `Ok`. Reconcile price and
   size, not ids only. A partial fill shrinks the entry by the order's cumulative
   filled size.
-- Test: `FillSim` tests, and C with partial and duplicate fills. T unchanged for
-  paper mode.
+- Also here, for Hyperliquid and Binance spot (`apps/tikr` runs neither): a
+  replace that finds the order gone returns `UnknownQuote` and places nothing
+  (D7), as the Binance futures amend does. Their cancel answers `Ok` for an
+  order that is gone, so a fresh one is placed, though gone usually means
+  filled. The old id then names it, so a late fill of the old order drops the
+  mirror entry of the new one.
+- Test: `FillSim` tests, and C with partial and duplicate fills. R with scripted
+  unknown-order replies, over REST and WebSocket. T unchanged for paper mode.
 
 **F7. A cancel-all also cancels the take-profit.**
 
@@ -563,7 +556,8 @@ Plan [01](01-shared-ci-actions.md) changes repository settings only. There were
 no open pull requests on 2026-12-23. The backlog's `ed25519-dalek` 3 move
 touches `sign.rs`, which no slice moves; a polars update touches `replay.rs` and
 can go before or after slice 7. F0 and F1 are in progress on `fix/live-orders`,
-F3 on `fix/unknown-outcome`, F4 on `fix/rejected-exit`, F2 on `fix/sweep-exit`.
+F3 on `fix/unknown-outcome`, F4 on `fix/rejected-exit`, F2 on `fix/sweep-exit`,
+F5 on `fix/replace-path`.
 
 ## Left alone
 

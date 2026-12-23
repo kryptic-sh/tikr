@@ -57,6 +57,10 @@ no Binance spot path. `bagboy` trades MEXC spot.
     can answer `-2013` for one that turns up more than `LANDING_WINDOW`
     (`crates/tikr-paper/src/unknown.rs`) later. Which status it gives a refused
     post-only order, and whether any status is missing from `parse_order_state`.
+  - What `PUT /fapi/v1/order` answers when the amend takes the order off the
+    book: a post-only price that would cross, and a size not above the filled
+    one. And what it answers for a filled or cancelled order, over REST, in a
+    batch and over the WebSocket: only `-2011` and `-2013` count as gone.
   - On Hyperliquid testnet: `orderStatus` by cloid for a resting, a filled and a
     cancelled order, and how late a request cut off by the client's timeout can
     still land.
@@ -75,16 +79,17 @@ no Binance spot path. `bagboy` trades MEXC spot.
   carries none), the first one is kept, which can be an entry.
 - **Held exits: what is not covered.** (2026-12-23.) One resting exit is held,
   so of a ladder of exits lost together only the one nearest the market is sent
-  again, and the rest of the position has no exit. A held exit is given up when
-  anything rests on its side at the first try (`retry_maker_exit` clears the
-  slot), and is not tried again when that order goes: a take-profit for half the
-  position does not cover it. The owner may have the slot cleared only when the
-  listed sizes cover the position, and the difference tried otherwise. A
-  `Cancel` by id does not withdraw a held exit, and a new order without the flag
-  is still sent while one is held. One without the flag under the minimum
-  notional is dropped when it could otherwise go out; in a cooldown or a
-  withheld state `place` holds it before that check. Read in `held_exit.rs` and
-  `dispatch.rs`; not run on a venue.
+  again, and the rest of the position has no exit. The exits of a batch behind a
+  rate-limited order are not sent, and are lost the same way. A held exit is
+  given up when anything rests on its side at the first try (`retry_maker_exit`
+  clears the slot), and is not tried again when that order goes: a take-profit
+  for half the position does not cover it. The owner may have the slot cleared
+  only when the listed sizes cover the position, and the difference tried
+  otherwise. A `Cancel` by id does not withdraw a held exit, and a new order
+  without the flag is still sent while one is held. One without the flag under
+  the minimum notional is dropped when it could otherwise go out; in a cooldown
+  or a withheld state `place` holds it before that check. Read in `held_exit.rs`
+  and `dispatch.rs`; not run on a venue.
 
 - **Priced exits: what is not covered.** (2026-12-23.) After the start's cancel,
   the sweep's and a flatten's, the runner asks `Strategy::resting_exit`
@@ -122,20 +127,48 @@ no Binance spot path. `bagboy` trades MEXC spot.
     from the market (`rsi-mr` takes the touch when that is better). Keep that,
     price it from the touch and realise the loss as a maker, or add a stop.
 - **A fill replayed by the reconciliation never reaches the strategy.**
-  (2026-12-23.) The 30 s tick applies the fills the stream missed to the tracker
-  and does not call `Strategy::on_event`, so a strategy that places its exit on
-  a fill places none for that position, and the runner asks for one only after
-  its own cancels. Older than the priced exits. Passing the replayed fills on
-  would need their actions dispatched from that tick.
-- **The replace path ignores rate limits and can add exposure.** After
-  `RateLimited`, `batch_requote` still sends later chunks, and it retries each
-  order of a failed chunk singly whatever the error. `place_side_batches`,
-  `batch_cancel` also go on, and the bagger and take-profit orders ignore the
-  cooldown. A replace that finds the order gone places a fresh one, though gone
-  usually means filled. `Venue::requote` returns `()`, so the new `QuoteId` is
-  dropped; a later `cancel` of the old one returns `Ok` for an unknown id, and
-  the mirror forgets an order that still rests. The spot path also places the
-  new order when the cancel was refused (not reachable from the live bot).
+  (2026-12-23.) The reconciliation applies the fills the stream missed to the
+  tracker and does not call `Strategy::on_event`, so a strategy that places its
+  exit on a fill places none for that position, and the runner asks for one only
+  after its own cancels. Older than the priced exits. It runs every 30 s, and at
+  once when the position is to be read again (an amend that found its order
+  gone), where it can overtake the fill's own WebSocket event: that copy is then
+  skipped as a duplicate, and `flat-mm` and `keel` requote only once the mid has
+  moved far enough. Entries withheld during the read are not sent again by the
+  runner. Passing the replayed fills on would need their actions dispatched from
+  that tick.
+- **Hyperliquid and Binance spot replaces: what is left.** (2026-12-23.) The
+  live bot runs neither. Their cancel answers `Ok` for an order that is gone, so
+  a replace places a fresh one, though gone usually means filled (plan 02, F6,
+  D7). The old id names the new order, so a late fill of the old one drops the
+  mirror entry of the new, and the strategy can quote beside it. A replace whose
+  old order was cancelled and whose placement is then refused or rate limited
+  returns that error, and the mirror keeps the dead order until the
+  reconciliation (spot has no listing, so there until it is named again);
+  `UnknownQuote` would drop it but hide the rate limit from the runner. Read in
+  the code; not run on a venue.
+- **A taker stop waits out a rate limit: decision for the owner.** (2026-12-23.)
+  In a cooldown neither the bagger's taker flatten nor a held close is sent. The
+  cooldown is 1 s for a 429 or 403 without `Retry-After` and for `-1003` or
+  `-1015`, 60 s for a 418 without it, and otherwise what `Retry-After` says,
+  which the runner does not cap (`SharedBotState` in `apps/tikr` caps at 10
+  min). A bagger stop that was itself limited waits at least 10 s
+  (`BAGGER_FLATTEN_COOLDOWN_NS`). Option: wait out a cooldown of up to 10 s, try
+  once inside a longer one, and cap any at 10 min. The trade-off: a request into
+  a ban can lengthen it, and waiting lets the loss run.
+- **Rate limits and replaces: what is not covered.** (2026-12-23.) The cooldown
+  holds back orders and cancels, not reads: the start's and the 30 s
+  reconciliation's `fills_since`, `position` and `open_orders` still go out in
+  it, and a limit they meet starts none. It is one runner's: the other bots of
+  the account do not hear of it (`SharedBotState` is fed by `apps/tikr` only).
+  Over the WebSocket the legs of a batch leave at once, so a limit stops none of
+  them, and the `retryAfter` Binance puts in a WebSocket error is not read. An
+  amend that Binance answers by taking the order off the book (a post-only price
+  that would cross, or a size not above the filled one) may answer 200 with the
+  order's `status`, which `modify_order` does not read, so it would count as
+  replaced: from the documentation, to check on testnet. Hyperliquid's
+  `replaced` map lives in memory, and keeps the entry of a replaced order that
+  ends by filling or in a `cancel_all`.
 - **The live order mirror disagrees with the venue.** In live mode
   `FillSim::place_or_reject` still applies the paper gates, so an accepted order
   can be left out, and the rejections are never drained. `reconcile_quotes_for`

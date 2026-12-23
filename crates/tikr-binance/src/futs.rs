@@ -515,8 +515,7 @@ pub async fn cancel_batch_orders(
 ///
 /// On success: returns `QuoteId` derived from `order_id` (unchanged).
 /// On `-2011` / `-2013` (order no longer exists): returns
-/// [`VenueError::UnknownQuote`] so the caller can fall back to a fresh
-/// `place_order`. On other errors: propagates `VenueError`.
+/// [`VenueError::UnknownQuote`]. On other errors: propagates `VenueError`.
 #[allow(clippy::too_many_arguments)]
 pub async fn modify_order(
     http: &HttpClient,
@@ -631,8 +630,7 @@ fn parse_modify_element(el: &Value) -> Result<QuoteId, VenueError> {
 ///
 /// Returns one `Result<QuoteId, VenueError>` per input element:
 /// - `Ok(qid)` — the order was successfully amended (orderId unchanged).
-/// - `Err(UnknownQuote)` — order no longer exists; caller should fall
-///   back to placing a fresh order.
+/// - `Err(UnknownQuote)` — order no longer exists.
 /// - `Err(_)` — other error; propagate to the caller.
 ///
 /// A request-level failure (auth / rate-limit / malformed) returns a

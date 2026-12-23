@@ -301,6 +301,21 @@ async fn an_unanswered_take_profit_does_not_hold_the_strategy_exit() {
     assert_eq!(bench.after(1).await, ["lookup"]);
 }
 
+/// A strategy may repeat what finds an order gone, event after event.
+#[tokio::test(start_paused = true)]
+async fn a_pending_position_read_is_not_asked_for_again() {
+    let mut bench = Bench::long();
+    bench.live.unknown.ask_reread();
+    assert!(bench.live.unknown.take_reread());
+    bench.live.unknown.ask_reread();
+    assert!(!bench.live.unknown.take_reread(), "one is on its way");
+    bench.live.unknown.reread_failed();
+    bench.live.unknown.ask_reread();
+    assert!(!bench.live.unknown.take_reread(), "the wait stands");
+    tokio::time::advance(RETRY_FIRST).await;
+    assert!(bench.live.unknown.take_reread());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_position_read_that_failed_is_asked_for_again() {
     let mut bench = lost_entry().await;

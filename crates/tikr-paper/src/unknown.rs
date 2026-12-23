@@ -10,7 +10,8 @@
 //! - Resting: taken into the mirror, or cancelled if a cancel-all was meant for
 //!   it.
 //! - Filled or closed: the position may have moved unseen, so exposure stays
-//!   held until a reconciliation, which is asked for at once.
+//!   held until a reconciliation, which is asked for at once. So it does after
+//!   a replace that found its order gone.
 //! - Absent: believed only once [`LANDING_WINDOW`] has passed.
 //! - A lookup that goes unanswered too (a network error, another unknown, a
 //!   rate limit) is made again for as long as it takes, backing off to
@@ -208,9 +209,12 @@ impl UnknownOrders {
     }
 
     /// The position may have moved unseen: have it read before exposure is
-    /// added.
+    /// added. A read that is pending does for this too, and keeps the wait a
+    /// failed one set.
     pub(crate) fn ask_reread(&mut self) {
-        self.reread = Reread::Wanted(Backoff::now());
+        if matches!(self.reread, Reread::Done) {
+            self.reread = Reread::Wanted(Backoff::now());
+        }
     }
 
     /// The order of an unanswered replace is to be cancelled. It may have

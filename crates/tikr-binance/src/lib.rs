@@ -81,7 +81,7 @@ use std::sync::{Arc, Mutex};
 use tikr_core::{
     Fill, MarketEvent, Position, Price, Side, SignedSize, Size, Snapshot, Symbol, Timestamp,
 };
-use tikr_venue::{ClientId, OrderState, QuoteId, QuoteIntent, Venue, VenueError};
+use tikr_venue::{BatchLimit, ClientId, OrderState, QuoteId, QuoteIntent, Venue, VenueError};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -285,7 +285,8 @@ pub struct BinanceClient {
     ///    matches the one the `userDataStream` fill parser produces, so
     ///    `FillSim::drop_quote(fill.quote_id)` finally has a hit.
     ///
-    /// Entries are removed on successful cancel.
+    /// Entries are removed on successful cancel. A spot order placed in the
+    /// stead of another is in the map under that one's id too (`place_for`).
     quote_symbols: Arc<Mutex<HashMap<QuoteId, (String, String)>>>,
     /// Persistent WebSocket order client (futures + Ed25519 only). When present,
     /// ALL `quote`/`requote`/`cancel` route over the WS-API
@@ -587,6 +588,19 @@ impl BinanceClient {
         format!("{}", d.normalize())
     }
 
+    /// Spot, which has no amend: place `intent` in the stead of the order
+    /// `id`, and let `id` name the new one as well. [`Venue::requote`] returns
+    /// no id, so a later cancel comes with the old one.
+    async fn place_for(&self, id: QuoteId, intent: QuoteIntent) -> Result<(), VenueError> {
+        let placed = self.quote(intent).await?;
+        if let Ok(mut map) = self.quote_symbols.lock()
+            && let Some(entry) = map.get(&placed).cloned()
+        {
+            map.insert(id, entry);
+        }
+        Ok(())
+    }
+
     /// Place one side's prepped orders, touch-first, as sequential 5-order
     /// `batchOrders` requests (the venue's per-request cap). `pis` are indices
     /// into `prepped`, pre-sorted best→worst. Returns `(orig_idx, result)` per
@@ -597,6 +611,7 @@ impl BinanceClient {
         base_url: &str,
         prepped: &[(usize, PreppedOrder)],
         pis: &[usize],
+        limit: &BatchLimit,
     ) -> Vec<(usize, Result<QuoteId, VenueError>)> {
         let mut out: Vec<(usize, Result<QuoteId, VenueError>)> = Vec::with_capacity(pis.len());
         // Group by symbol, preserving the best-first order (single-symbol in
@@ -612,6 +627,14 @@ impl BinanceClient {
         }
         for (sym, sym_pis) in groups {
             for chunk in sym_pis.chunks(5) {
+                if limit.error().is_some() {
+                    out.extend(
+                        chunk
+                            .iter()
+                            .filter_map(|&pi| limit.error().map(|e| (prepped[pi].0, Err(e)))),
+                    );
+                    continue;
+                }
                 let reqs: Vec<crate::futs::BatchOrderReq<'_>> = chunk
                     .iter()
                     .map(|&pi| {
@@ -635,6 +658,7 @@ impl BinanceClient {
                     &reqs,
                 )
                 .await;
+                limit.note(&placed);
                 match placed {
                     Ok(per) => {
                         let mut per = per.into_iter();
@@ -644,6 +668,7 @@ impl BinanceClient {
                                 .next()
                                 .unwrap_or_else(|| Err(outcome::unknown("no answer for this leg")))
                                 .map_err(|e| e.with_client_id(prep.client_id));
+                            limit.note(&res);
                             if let Ok(venue_qid) = &res
                                 && let Ok(mut map) = self.quote_symbols.lock()
                             {
@@ -675,10 +700,6 @@ impl BinanceClient {
 // Venue impl
 // ---------------------------------------------------------------------------
 
-/// Reconstruct a faithful per-element error from a request-level batch failure.
-/// `VenueError` isn't `Clone`, so we rebuild the variants the caller acts on —
-/// `RateLimited` (arms the runner's cooldown), `UnknownQuote` (idempotent), `Unknown`
-/// (never read as refused). Everything else falls back to a string-cloned `Rejected`.
 /// `-5027 "No need to modify the order"` — Binance refuses a no-op modify whose
 /// new price+qty are identical to the resting order (common after tick-rounding
 /// turns a sub-tick price change into the same wire price). The order is already
@@ -687,6 +708,12 @@ fn is_no_modify_needed(e: &VenueError) -> bool {
     matches!(e, VenueError::Rejected { reason } if reason.contains("code -5027"))
 }
 
+/// Reconstruct a faithful per-element error from a request-level batch failure.
+/// `VenueError` isn't `Clone`, so we rebuild the variants the caller acts on —
+/// `RateLimited` (arms the runner's cooldown), `UnknownQuote` (idempotent),
+/// `Unknown` (never read as refused), `Network` (never sent) and
+/// `ReduceOnlyRejected`. Everything else falls back to a string-cloned
+/// `Rejected`.
 fn clone_batch_err(e: &VenueError, reason: &str) -> VenueError {
     match e {
         VenueError::RateLimited { retry_after_ms } => VenueError::RateLimited {
@@ -694,6 +721,7 @@ fn clone_batch_err(e: &VenueError, reason: &str) -> VenueError {
         },
         VenueError::UnknownQuote => VenueError::UnknownQuote,
         VenueError::Unknown { .. } => outcome::unknown(reason),
+        VenueError::Network(_) => VenueError::Network(std::io::Error::other(reason.to_string())),
         VenueError::ReduceOnlyRejected { .. } => VenueError::ReduceOnlyRejected {
             reason: reason.to_string(),
         },
@@ -962,13 +990,14 @@ impl Venue for BinanceClient {
     /// — the same derivation that `place_order` uses to produce the QuoteId, so
     /// the map entry stays valid after a successful modify (orderId is unchanged).
     ///
-    /// Fallback: if the modify returns `UnknownQuote` (order is already gone —
-    /// filled, self-cancelled, or expired), we fall back to a fresh
-    /// `self.quote(intent)` placement. Other errors propagate so
-    /// `RateLimited` still surfaces to the runner.
+    /// An order that is gone (filled, self-cancelled or expired) returns
+    /// `UnknownQuote` and nothing is placed: gone usually means filled. So does
+    /// an id that holds no venue orderId.
     ///
     /// **Spot**: no equivalent modify endpoint exists — falls back to the
-    /// cancel-then-place path.
+    /// cancel-then-place path. Nothing is placed when the cancel fails, and
+    /// `id` names the new order. It is placed even when the old one is gone,
+    /// which the cancel does not tell.
     async fn requote(&self, id: QuoteId, intent: QuoteIntent) -> Result<(), VenueError> {
         self.check_mainnet_gate()?;
 
@@ -981,11 +1010,11 @@ impl Venue for BinanceClient {
             // reverse is `id.0.as_u128() as u64`.
             let order_id = id.0.as_u128() as u64;
 
-            // No valid venue orderId to amend (placeholder/zero id) → Binance
-            // rejects a modify with orderId=0 as `-1102 malformed`. Place a
-            // fresh order instead.
+            // No valid venue orderId to amend (placeholder/zero id): no such
+            // order, and Binance rejects a modify with orderId=0 as
+            // `-1102 malformed`.
             if order_id == 0 {
-                return self.quote(intent).await.map(|_| ());
+                return Err(VenueError::UnknownQuote);
             }
 
             let (price, size) = order_amounts(&self.exchange_info_cache, &sym_str, &intent)?;
@@ -1024,16 +1053,16 @@ impl Venue for BinanceClient {
                     Ok(())
                 }
                 Err(VenueError::UnknownQuote) => {
-                    // Order is gone (filled/expired) — clean up map and place fresh.
+                    // Order is gone (filled/expired) — clean up map.
                     warn!(
                         order_id,
                         symbol = sym_str,
-                        "futures: modify found order gone — placing fresh order"
+                        "futures: modify found order gone — nothing placed"
                     );
                     if let Ok(mut map) = self.quote_symbols.lock() {
                         map.remove(&id);
                     }
-                    self.quote(intent).await.map(|_| ())
+                    Err(VenueError::UnknownQuote)
                 }
                 // `-5027 "No need to modify"`: the order is ALREADY at the
                 // requested price/qty (our tick-rounded modify is a no-op).
@@ -1052,9 +1081,11 @@ impl Venue for BinanceClient {
             } else {
                 // Unknown id — just place a fresh quote.
                 warn!(?id, "requote (spot): unknown id — placing fresh order");
-                return self.quote(intent).await.map(|_| ());
+                return self.place_for(id, intent).await;
             };
-            let cancel_result = crate::spot::cancel_order(
+            // A cancel that failed leaves the order resting, or may have: a new
+            // one beside it would double it.
+            crate::spot::cancel_order(
                 &self.http,
                 base_url,
                 &self.api_key,
@@ -1062,22 +1093,13 @@ impl Venue for BinanceClient {
                 &sym_str,
                 &coid,
             )
-            .await;
-            match cancel_result {
-                Ok(()) => {
-                    // Old order is gone — drop its tracking entry (this path
-                    // bypasses `self.cancel`, which normally does the prune).
-                    if let Ok(mut map) = self.quote_symbols.lock() {
-                        map.remove(&id);
-                    }
-                }
-                // It may rest still: a second order could double it.
-                Err(e @ VenueError::Unknown { .. }) => return Err(e),
-                Err(e) => {
-                    warn!(error = ?e, "requote (spot): cancel failed; proceeding with new quote");
-                }
+            .await?;
+            // Old order is gone — drop its tracking entry (this path bypasses
+            // `self.cancel`, which normally does the prune).
+            if let Ok(mut map) = self.quote_symbols.lock() {
+                map.remove(&id);
             }
-            self.quote(intent).await.map(|_| ())
+            self.place_for(id, intent).await
         }
     }
 
@@ -1144,9 +1166,10 @@ impl Venue for BinanceClient {
         // Spot has no batch endpoint; a closed mainnet gate must surface its
         // own error — both fall back to the per-order path.
         if !self.env.is_futures() || self.check_mainnet_gate().is_err() {
+            let limit = BatchLimit::default();
             let mut out = Vec::with_capacity(intents.len());
             for intent in intents {
-                out.push(self.quote(intent).await);
+                out.push(limit.send(self.quote(intent)).await);
             }
             return out;
         }
@@ -1200,9 +1223,11 @@ impl Venue for BinanceClient {
         bid_pis.sort_by(|&a, &b| prepped[b].1.sort_price.cmp(&prepped[a].1.sort_price));
         ask_pis.sort_by(|&a, &b| prepped[a].1.sort_price.cmp(&prepped[b].1.sort_price));
 
+        // Either side's rate limit stops both.
+        let limit = BatchLimit::default();
         let (bid_res, ask_res) = tokio::join!(
-            self.place_side_batches(base_url, &prepped, &bid_pis),
-            self.place_side_batches(base_url, &prepped, &ask_pis),
+            self.place_side_batches(base_url, &prepped, &bid_pis, &limit),
+            self.place_side_batches(base_url, &prepped, &ask_pis, &limit),
         );
         for (orig_idx, res) in bid_res.into_iter().chain(ask_res) {
             results[orig_idx] = Some(res);
@@ -1224,9 +1249,10 @@ impl Venue for BinanceClient {
     /// and `-2011`/`-2013` are idempotent `Ok`. Results in input order.
     async fn batch_cancel(&self, ids: Vec<QuoteId>) -> Vec<Result<(), VenueError>> {
         if !self.env.is_futures() || self.check_mainnet_gate().is_err() {
+            let limit = BatchLimit::default();
             let mut out = Vec::with_capacity(ids.len());
             for id in ids {
-                out.push(self.cancel(id).await);
+                out.push(limit.send(self.cancel(id)).await);
             }
             return out;
         }
@@ -1252,8 +1278,15 @@ impl Venue for BinanceClient {
         for (ri, (_, sym, _)) in resolved.iter().enumerate() {
             by_symbol.entry(sym.clone()).or_default().push(ri);
         }
+        let limit = BatchLimit::default();
         for (sym, ris) in by_symbol {
             for chunk in ris.chunks(10) {
+                if limit.error().is_some() {
+                    for &ri in chunk {
+                        results[resolved[ri].0] = limit.error().map(Err);
+                    }
+                    continue;
+                }
                 let coids: Vec<String> = chunk.iter().map(|&ri| resolved[ri].2.clone()).collect();
                 let cancelled = crate::futs::cancel_batch_orders(
                     &self.http,
@@ -1264,6 +1297,7 @@ impl Venue for BinanceClient {
                     &coids,
                 )
                 .await;
+                limit.note(&cancelled);
                 match cancelled {
                     Ok(per) => {
                         let mut per = per.into_iter();
@@ -1271,6 +1305,7 @@ impl Venue for BinanceClient {
                             let res = per
                                 .next()
                                 .unwrap_or_else(|| Err(outcome::unknown("no answer for this leg")));
+                            limit.note(&res);
                             let (orig_idx, id) = (resolved[ri].0, ids[resolved[ri].0]);
                             if res.is_ok()
                                 && let Ok(mut map) = self.quote_symbols.lock()
@@ -1296,8 +1331,8 @@ impl Venue for BinanceClient {
     /// Batch-requote via `PUT /fapi/v1/batchOrders` (≤5/request) on futures.
     ///
     /// Groups items by symbol, chunks to ≤5, rounds each item, calls
-    /// [`futs::modify_batch_orders`]. Per-element `UnknownQuote` falls back to
-    /// a fresh `self.quote(intent)` for that element. Results are returned in
+    /// [`futs::modify_batch_orders`]. An element that finds its order gone is
+    /// answered `UnknownQuote` and nothing is placed. Results are returned in
     /// the same order as the input `items`.
     ///
     /// Falls back to the per-order loop on spot / closed mainnet gate
@@ -1306,15 +1341,17 @@ impl Venue for BinanceClient {
         &self,
         items: Vec<(QuoteId, QuoteIntent)>,
     ) -> Vec<Result<(), VenueError>> {
+        let limit = BatchLimit::default();
         if !self.env.is_futures() || self.check_mainnet_gate().is_err() {
             let mut out = Vec::with_capacity(items.len());
             for (id, intent) in items {
-                out.push(self.requote(id, intent).await);
+                out.push(limit.send(self.requote(id, intent)).await);
             }
             return out;
         }
-        // WS-API: fan out to concurrent single amends. `requote` self-heals
-        // (modify → place on not-found, no-op → ok, zero-id → place).
+        // WS-API: fan out to concurrent single amends (`requote` treats a no-op
+        // as ok and a gone order as `UnknownQuote`). They all leave at once, so
+        // each gets an answer of its own.
         if self.ws_order.is_some() {
             return futures::future::join_all(
                 items
@@ -1350,11 +1387,10 @@ impl Venue for BinanceClient {
             };
             let order_id = id.0.as_u128() as u64;
             // A zero/placeholder orderId can't be modified (Binance -1102), and
-            // one bad element rejects the WHOLE batch — so place it fresh out of
-            // band instead of letting it poison the chunk.
+            // one bad element rejects the WHOLE batch — keep it out, so it
+            // doesn't poison the chunk. No order goes by it.
             if order_id == 0 {
-                let r = self.quote(intent.clone()).await.map(|_| ());
-                results[idx] = Some(r);
+                results[idx] = Some(Err(VenueError::UnknownQuote));
                 continue;
             }
             prepped.push(PrepItem {
@@ -1380,6 +1416,12 @@ impl Venue for BinanceClient {
 
         for (sym, pis) in groups {
             for chunk in pis.chunks(5) {
+                if limit.error().is_some() {
+                    for &pi in chunk {
+                        results[prepped[pi].orig_idx] = limit.error().map(Err);
+                    }
+                    continue;
+                }
                 let mods: Vec<(Side, String, String, u64)> = chunk
                     .iter()
                     .map(|&pi| {
@@ -1396,6 +1438,7 @@ impl Venue for BinanceClient {
                     &mods,
                 )
                 .await;
+                limit.note(&batch_res);
                 match batch_res {
                     Ok(per_el) => {
                         let mut per_el = per_el.into_iter();
@@ -1403,6 +1446,7 @@ impl Venue for BinanceClient {
                             let el_res = per_el
                                 .next()
                                 .unwrap_or_else(|| Err(outcome::unknown("no answer for this leg")));
+                            limit.note(&el_res);
                             let p = &prepped[pi];
                             let orig_idx = p.orig_idx;
                             match el_res {
@@ -1418,19 +1462,15 @@ impl Venue for BinanceClient {
                                     results[orig_idx] = Some(Ok(()));
                                 }
                                 Err(VenueError::UnknownQuote) => {
-                                    // Order gone — fall back to fresh placement.
                                     warn!(
                                         order_id = p.order_id,
                                         symbol = %p.sym,
-                                        "futures: batch modify found order gone — placing fresh"
+                                        "futures: batch modify found order gone — nothing placed"
                                     );
-                                    // Remove stale map entry before placing new.
-                                    let old_id = items[orig_idx].0;
                                     if let Ok(mut map) = self.quote_symbols.lock() {
-                                        map.remove(&old_id);
+                                        map.remove(&items[orig_idx].0);
                                     }
-                                    let r = self.quote(p.intent.clone()).await.map(|_| ());
-                                    results[orig_idx] = Some(r);
+                                    results[orig_idx] = Some(Err(VenueError::UnknownQuote));
                                 }
                                 // No-op modify (order already current) → success.
                                 Err(ref e) if is_no_modify_needed(e) => {
@@ -1442,24 +1482,30 @@ impl Venue for BinanceClient {
                             }
                         }
                     }
-                    // Amending one by one could find an order gone because this
-                    // request amended it and it filled, and place it again.
-                    Err(e @ VenueError::Unknown { .. }) => {
-                        let reason = format!("batch modify request: {e}");
-                        for &pi in chunk {
-                            results[prepped[pi].orig_idx] = Some(Err(outcome::unknown(&reason)));
-                        }
-                    }
-                    Err(_e) => {
-                        // Request-level failure (e.g. one malformed element
-                        // rejects the whole chunk). Retry each element on its own
-                        // via `requote`, which self-heals: modify → place on
-                        // not-found, no-op → ok, zero-id → place.
+                    // The request was refused (e.g. one malformed element
+                    // rejects the whole chunk): each order is amended on its
+                    // own, for an answer of its own.
+                    Err(
+                        VenueError::Rejected { .. }
+                        | VenueError::ReduceOnlyRejected { .. }
+                        | VenueError::InsufficientBalance { .. }
+                        | VenueError::UnknownQuote,
+                    ) => {
                         for &pi in chunk {
                             let orig_idx = prepped[pi].orig_idx;
                             let oid = items[orig_idx].0;
                             let intent = prepped[pi].intent.clone();
-                            results[orig_idx] = Some(self.requote(oid, intent).await);
+                            results[orig_idx] = Some(limit.send(self.requote(oid, intent)).await);
+                        }
+                    }
+                    // Not refused. A venue that limits is sent nothing more;
+                    // and amending one by one after no answer could find an
+                    // order gone because this request amended it and it
+                    // filled, and place it again.
+                    Err(e) => {
+                        let reason = format!("batch modify request: {e}");
+                        for &pi in chunk {
+                            results[prepped[pi].orig_idx] = Some(Err(clone_batch_err(&e, &reason)));
                         }
                     }
                 }

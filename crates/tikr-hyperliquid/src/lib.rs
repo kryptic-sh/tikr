@@ -14,7 +14,8 @@
 //!
 //! **Write-side (Phase 5):**
 //! - [`Venue::quote`] — sign + POST a post-only limit order to `/exchange`.
-//! - [`Venue::requote`] — cancel the existing quote then place a new one.
+//! - [`Venue::requote`] — cancel the existing quote then place a new one,
+//!   which the old `QuoteId` names from then on.
 //! - [`Venue::cancel`] — POST cancel action; idempotent on already-canceled/filled.
 //! - [`Venue::cancel_all`] — POST cancel for all open orders on a symbol.
 //!
@@ -56,6 +57,9 @@ pub(crate) mod exchange;
 
 pub use exchange::{ExchangeClient, cloid_from_quote_id, oid_from_quote_id, quote_id_from_oid};
 pub use ws::subscribe_user_events;
+
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use alloy_signer_local::PrivateKeySigner;
 use async_trait::async_trait;
@@ -132,6 +136,10 @@ pub struct Hyperliquid {
     /// Write-side client; `None` when constructed with [`Hyperliquid::new`]
     /// or [`Hyperliquid::with_config`].
     exchange: Option<ExchangeClient>,
+    /// The oid each replaced order stands for now, by the oid it was first
+    /// known by. [`Venue::requote`] returns no id, so the caller goes on naming
+    /// an order by the one it had.
+    replaced: Mutex<HashMap<u64, u64>>,
 }
 
 impl std::fmt::Debug for Hyperliquid {
@@ -153,6 +161,7 @@ impl Default for Hyperliquid {
         Self {
             config: HyperliquidConfig::default(),
             exchange: None,
+            replaced: Mutex::default(),
         }
     }
 }
@@ -169,6 +178,7 @@ impl Hyperliquid {
         Self {
             config,
             exchange: None,
+            replaced: Mutex::default(),
         }
     }
 
@@ -216,6 +226,7 @@ impl Hyperliquid {
         Ok(Self {
             config,
             exchange: Some(exchange),
+            replaced: Mutex::default(),
         })
     }
 
@@ -228,6 +239,17 @@ impl Hyperliquid {
     /// wallet was provided.
     pub fn address(&self) -> Option<String> {
         self.exchange.as_ref().map(|e| e.address())
+    }
+
+    fn replaced(&self) -> MutexGuard<'_, HashMap<u64, u64>> {
+        // Nothing can panic while it is held.
+        self.replaced.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The oid `id` stands for now.
+    fn current_oid(&self, id: QuoteId) -> u64 {
+        let oid = oid_from_quote_id(id);
+        self.replaced().get(&oid).copied().unwrap_or(oid)
     }
 
     /// Require the exchange client or return Rejected.
@@ -294,7 +316,8 @@ impl Venue for Hyperliquid {
         Ok(quote_id_from_oid(oid))
     }
 
-    /// Cancel the old quote, then place a new one.
+    /// Cancel the old quote, then place a new one, also when the old one is
+    /// gone, which [`ExchangeClient::cancel_order`] does not tell.
     ///
     /// Cancel errors propagate: only proceed on a successful or idempotent
     /// unknown-order cancellation (the [`ExchangeClient`] already maps those
@@ -309,13 +332,12 @@ impl Venue for Hyperliquid {
 
         // Cancel old.  Errors propagate — ambiguous cancel failures must not
         // silently create a duplicate resting order.
-        let oid = oid_from_quote_id(id);
-        exchange.cancel_order(coin, oid).await?;
+        exchange.cancel_order(coin, self.current_oid(id)).await?;
 
         // Place new.
         let is_buy = intent.side == tikr_core::Side::Bid;
         let new_quote_id = QuoteId::new();
-        exchange
+        let new_oid = exchange
             .place_order(
                 coin,
                 intent.price,
@@ -326,6 +348,7 @@ impl Venue for Hyperliquid {
                 tif,
             )
             .await?;
+        self.replaced().insert(oid_from_quote_id(id), new_oid);
         Ok(())
     }
 
@@ -340,8 +363,9 @@ impl Venue for Hyperliquid {
         // "succeed" idempotently while the order kept resting. Cancel by the
         // oid encoded in the id instead; the exchange client resolves the
         // required asset index from open orders.
-        let oid = oid_from_quote_id(id);
-        exchange.cancel_by_oid_raw(oid).await
+        exchange.cancel_by_oid_raw(self.current_oid(id)).await?;
+        self.replaced().remove(&oid_from_quote_id(id));
+        Ok(())
     }
 
     /// Cancel all open orders for a symbol.

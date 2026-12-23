@@ -467,6 +467,12 @@ impl LiveDispatch {
                                 self.unknown.replace_unanswered();
                             }
                         }
+                    } else if matches!(e, VenueError::UnknownQuote) {
+                        // Gone, usually filled: the position may have moved
+                        // unseen. An exit is held below, and tried once it has
+                        // been read.
+                        fill_sim.drop_quote(id);
+                        self.unknown.ask_reread();
                     }
                     // Whatever the error, the exit asked for may not be on the
                     // book.
@@ -758,6 +764,12 @@ pub(crate) mod tests {
     pub(crate) fn refused() -> VenueError {
         VenueError::ReduceOnlyRejected {
             reason: "ReduceOnly Order is rejected.".into(),
+        }
+    }
+
+    fn limited() -> VenueError {
+        VenueError::RateLimited {
+            retry_after_ms: 5_000,
         }
     }
 
@@ -1409,5 +1421,122 @@ pub(crate) mod tests {
         tokio::time::advance(Duration::from_secs(6)).await;
         bench.run(vec![Action::CancelAll, bench.stop()]).await;
         assert_eq!(bench.sent(), ["exit Ask 1@100 IOC", "cancel_all"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_limit_ends_a_batch_of_placements() {
+        let mut bench = Bench::long();
+        bench.venue.fail(Op::Quote, limited());
+        bench
+            .run(vec![bench.entry(), bench.entry(), bench.entry()])
+            .await;
+        assert_eq!(bench.sent(), ["entry Bid 1@99 PostOnly"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_limit_ends_a_batch_of_cancels_and_all_are_owed() {
+        let mut bench = Bench::long();
+        let ids = [bench.rest_exit(), bench.rest_exit(), bench.rest_exit()];
+        bench.venue.fail(Op::Cancel, limited());
+        bench.run(ids.map(Action::Cancel).to_vec()).await;
+        assert_eq!(bench.sent(), ["cancel"]);
+        assert!(bench.after(4).await.is_empty());
+        assert_eq!(bench.after(1).await, ["cancel", "cancel", "cancel"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_limit_ends_a_batch_of_replaces_and_the_orders_stay() {
+        let mut bench = Bench::long();
+        let ask = bench.rest_exit();
+        let bid = bench.rest(bench.intent(Side::Bid, 99, TimeInForce::PostOnly, false));
+        bench.update_mirror();
+        bench.venue.fail(Op::Requote, limited());
+        let replace = |id, side, price, exit| Action::Requote {
+            id,
+            intent: bench.intent(side, price, TimeInForce::PostOnly, exit),
+        };
+        let actions = vec![
+            replace(ask, Side::Ask, 102, true),
+            replace(bid, Side::Bid, 98, false),
+        ];
+        bench.run(actions).await;
+        assert_eq!(bench.sent(), ["requote"]);
+        // The exit still rests, so no second one is sent for the held one.
+        assert!(bench.after(6).await.is_empty());
+        bench.update_mirror();
+        let mut prices: Vec<Decimal> = bench
+            .sim
+            .live_quotes_for(&bench.symbol)
+            .iter()
+            .map(|(_, quote)| quote.price.0)
+            .collect();
+        prices.sort();
+        assert_eq!(prices, [Decimal::from(99), Decimal::from(101)]);
+    }
+
+    /// The close is refused and another order of its batch is rate limited:
+    /// the way is cleared once the limit has passed.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_close_clears_no_way_in_a_rate_limit_from_its_batch() {
+        let mut bench = Bench::long();
+        bench.rest_exit();
+        bench.venue.fail(Op::Quote, refused());
+        bench.venue.fail(Op::Quote, limited());
+        bench.run(vec![bench.stop(), bench.exit(102)]).await;
+        assert_eq!(
+            bench.sent(),
+            ["exit Ask 1@100 IOC", "exit Ask 1@102 PostOnly"]
+        );
+        assert!(bench.after(4).await.is_empty());
+        let after = bench.after(1).await;
+        assert_eq!(after[..2], ["cancel", "exit Ask 1@100 IOC"], "{after:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_order_a_replace_finds_gone_is_forgotten_and_the_position_read() {
+        let mut bench = Bench::long();
+        let bid = bench.rest(bench.intent(Side::Bid, 99, TimeInForce::PostOnly, false));
+        bench.update_mirror();
+        bench.venue.fail(Op::Requote, VenueError::UnknownQuote);
+        let intent = bench.intent(Side::Bid, 98, TimeInForce::PostOnly, false);
+        bench
+            .run(vec![Action::Requote { id: bid, intent }, bench.entry()])
+            .await;
+        assert_eq!(bench.sent(), ["requote"]);
+        assert!(!bench.sim.is_tracked(bid));
+        // It may have filled: nothing is added until the position is read.
+        bench.run(vec![bench.entry()]).await;
+        assert!(bench.sent().is_empty());
+        bench.live.unknown.reread_done();
+        bench.run(vec![bench.entry()]).await;
+        assert_eq!(bench.sent(), ["entry Bid 1@99 PostOnly"]);
+    }
+
+    /// An exit, with the flag and without, and one that had filled after all.
+    #[tokio::test(start_paused = true)]
+    async fn a_requoted_exit_whose_order_is_gone_waits_for_the_position() {
+        for (flagged, filled) in [(true, false), (false, false), (true, true)] {
+            let mut bench = Bench::long();
+            let ask = bench.rest_exit();
+            bench.update_mirror();
+            bench.venue.resting.lock().unwrap().clear();
+            bench.venue.fail(Op::Requote, VenueError::UnknownQuote);
+            let intent = bench.intent(Side::Ask, 102, TimeInForce::PostOnly, flagged);
+            bench.run(vec![Action::Requote { id: ask, intent }]).await;
+            assert_eq!(bench.sent(), ["requote"]);
+            assert!(!bench.sim.is_tracked(ask));
+            assert!(bench.after(60).await.is_empty(), "{flagged} {filled}");
+
+            if filled {
+                bench.position = Decimal::ZERO;
+            }
+            bench.live.unknown.reread_done();
+            let sent: &[&str] = if filled {
+                &[]
+            } else {
+                &["exit Ask 1@102 PostOnly"]
+            };
+            assert_eq!(bench.after(1).await, sent, "{flagged} {filled}");
+        }
     }
 }

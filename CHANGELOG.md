@@ -25,9 +25,19 @@ All notable changes to this project will be documented in this file. Follows
   for a request with no response, a 5xx or 408, an answer that does not say what
   happened, and Binance errors `-1000`, `-1001`, `-1006` and `-1007`. These were
   `Network`, `Rejected` or `Internal`.
+- The default `Venue::batch_quote`, `batch_cancel` and `batch_requote` stop at
+  the first `RateLimited` answer and give it for every leg not sent. An adapter
+  that relied on each leg being tried sees fewer calls.
+- `Venue::requote` returns no id, so an implementor must keep `id` naming any
+  order it places for it, and must place nothing for an order it finds gone and
+  answer `VenueError::UnknownQuote`: the live runner then forgets the order and
+  reads the position. The Binance futures adapter does both; the Binance spot
+  and Hyperliquid ones do not yet tell a gone order apart.
 
 ### Added
 
+- `tikr_venue::BatchLimit`, which an adapter's own batch methods use to end at a
+  rate limit.
 - `tikr_paper::close_at_market`, a `market_close` that clears the way when the
   venue refuses it and reports what it cancelled.
 - `tikr_binance::BinanceClient::min_qty`, the smallest order size of a symbol.
@@ -67,6 +77,24 @@ All notable changes to this project will be documented in this file. Follows
 
 ### Fixed
 
+- A rate limit now stops a live bot's orders and cancels instead of drawing
+  more, which could lengthen a ban; its position and order reads still go out.
+  The Binance adapter sends no further chunk of a batch after a limited request
+  or order, and amends a batch order by order only when the request was refused.
+  The bagger, the take-profit and the order sweep wait for the limit to pass,
+  and a limit that a bagger or take-profit order meets holds the bot's other
+  orders back.
+- A WebSocket order answered with an IP ban (status 418) waits as long as one
+  over REST, not one second.
+- A Binance futures amend that finds its order gone, which usually means filled,
+  no longer places a new order, so the position does not grow by it. The runner
+  forgets the order, adds nothing until it has read the position, and then sends
+  an exit that was being amended again if none rests.
+- On Hyperliquid and Binance spot a replaced order can be cancelled by the id it
+  had. The new order rested unnamed: the cancel answered `Ok` and the bot forgot
+  it. Binance spot also placed the new order when the cancel of the old one
+  failed, leaving two. Check the venue for stray orders if you ran either. Paper
+  and backtest runs are unchanged.
 - A live position no longer loses its exit to the 30 s order sweep or a restart.
   The sweep cancelled every order of `ladder-reentry` (at its first pass), of
   `simple-gap` (after a fill) and of `micro-mean-reversion` with
