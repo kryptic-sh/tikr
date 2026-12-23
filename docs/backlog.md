@@ -1,5 +1,47 @@
 # Backlog
 
+## Write a refactor plan: file sizes, seams and names (asked by the owner, 2026-12-23)
+
+`AGENTS.md` now carries the org-wide rules on file size, seams, splitting and
+naming. Write the plan that brings this repo in line with them, as
+`docs/plan/NN-file-splits.md`, listed in `docs/plan/00-index.md`. No split
+starts before the plan is reviewed.
+
+Past the limits (over 1,500 production or 3,000 test lines), measured at
+`7354213` with inline `#[cfg(test)]` modules counted as tests:
+
+| File                                   | Production | Tests |
+| -------------------------------------- | ---------- | ----- |
+| `crates/tikr-paper/src/bin/compare.rs` | 4,830      | 0     |
+| `crates/tikr-paper/src/runner.rs`      | 3,925      | 1,454 |
+| `apps/tikr/src/tui.rs`                 | 2,502      | 31    |
+| `crates/tikr-binance/src/futs.rs`      | 2,107      | 206   |
+| `apps/tikr/src/config.rs`              | 1,955      | 277   |
+| `crates/tikr-backtest/src/fill_sim.rs` | 1,834      | 829   |
+| `crates/tikr-binance/src/lib.rs`       | 1,738      | 140   |
+
+Between 1,000 and 1,500 production lines, to check for a second responsibility:
+`crates/tikr-strategy/src/wave.rs` (1,166),
+`crates/tikr-binance/src/user_stream.rs` (1,146), `apps/tikr/src/main.rs`
+(1,143), `crates/tikr-backtest/src/replay.rs` (1,138),
+`apps/tikr/src/rampage.rs` (1,123),
+`crates/tikr-strategy/src/spread_scalp/mod.rs` (1,075),
+`crates/tikr-strategy/src/static_grid.rs` (1,038), `apps/tikr/src/state.rs`
+(1,011) and `crates/tikr-hyperliquid/src/exchange.rs` (1,008).
+
+The plan needs:
+
+- **Seams.** Read each file whole and list its responsibilities; name each new
+  module for what it owns. The line counts say where to look, not where to cut.
+- **Long functions** that need cutting at their steps, whatever their file's
+  size (not measured yet).
+- **Names** that break the naming rules, listed from a read of the config keys,
+  environment variables, CLI flags, constants, tests and modules (not checked
+  yet). Existing names that break the rules are renamed too, each in a commit of
+  its own.
+- **Order:** one slice per file, set against the other open plans and branches
+  that touch the same files.
+
 ## Scope PR CI runs to the jobs a change needs (asked by the owner, 2026-11-28)
 
 A pull request runs every CI job, whatever files it touches. Run only the jobs
@@ -19,6 +61,45 @@ whose inputs changed, judged from the PR's changed files. Not started.
   silently, and since a job skipped by `if:` reports as skipped, required checks
   and any release job's `needs` must tolerate it; one summary job to require is
   the usual answer.
+
+## Live-order safety
+
+- **Some Binance writes skip the mainnet gate.** (2026-12-23.)
+  `check_mainnet_gate` is a method of `BinanceClient`, and the free functions in
+  `tikr_binance::futs` do not call it. With `env = "futures-mainnet"`, keys and
+  no `TIKR_BINANCE_ENABLE_MAINNET=1`, two callers in `apps/tikr` still write.
+  Found by reading the code, not run.
+  - `--clear` needs nothing more. The cancel pass of
+    `flatten_all_open_positions` cancels all open futures orders, while the
+    closes that follow are refused, so positions stay open without their resting
+    orders.
+  - The BNB auto-refill (`bnb_refill::spawn_bnb_monitor`) also needs
+    `bnb_refill_enabled = true` (off by default, on in the root `config.toml`),
+    BNB-pays-fees on, and a BNB value below `bnb_min_balance_usdt`. Each convert
+    is capped at `bnb_target_balance_usdt`.
+  - Rampage's retire profit-to-BNB convert is ungated too, but cannot run with
+    the gate closed: the gated flatten before it fails and the loop hits
+    `continue`.
+- **Two gate tests cannot fail when the gate breaks.** (2026-12-23.)
+  `mainnet_gate_refuses_without_flag` in `tikr-binance` and
+  `mainnet_writes_refused_without_env_flag` in
+  `crates/tikr-hyperliquid/src/exchange.rs` rebuild the condition locally.
+  `mainnet_gate_refuses_when_disabled` in `tikr-mexc` calls the real gate.
+
+## Small defects
+
+- **`--clear --check` deletes the session data.** (2026-12-23.) `main` in
+  `apps/tikr` removes the session directory before it reaches the `--check`
+  exit.
+- **README.md shows `[[bots]]`.** (2026-12-23.) The code reads `[[bot]]`
+  (`DashboardConfig`).
+- **`.env.example` is out of step with the code.** (2026-12-23.) It lacks
+  `TIKR_MEXC_ENABLE_MAINNET`, `MEXC_API_KEY`, `MEXC_API_SECRET` and the HMAC
+  `API_SECRET` form of the Binance variables, and lists `TIKR_DODO_*`,
+  `TIKR_BSC_*` and `TIKR_CHAINLINK_FEED`, which no code reads.
+- **`config.toml` comments name stale keys.** (2026-12-23.) They say
+  `bnb_min_balance_usdc` and `bnb_target_balance_usdc`; the keys in
+  `AccountConfig` end in `_usdt`.
 
 ## CI
 
