@@ -18,7 +18,9 @@
 //!
 //! Write actions on `SpotMainnet` or `FuturesMainnet` require the env var
 //! `TIKR_BINANCE_ENABLE_MAINNET=1`. Without it every write call returns
-//! `VenueError::Rejected { reason: "mainnet writes disabled..." }`.
+//! `VenueError::Rejected { reason: "mainnet writes disabled..." }`. Writes go
+//! through [`BinanceClient`] only: the write functions under it are
+//! crate-private and each takes a permit that only the gate makes.
 //!
 //! ## Unknown outcomes
 //!
@@ -54,6 +56,7 @@ pub mod errors;
 pub mod exchange_info;
 /// USD-M Futures REST endpoint wrappers (`/fapi/v1/...`).
 pub mod futs;
+mod gate;
 /// Shared REST response handling: status mapping, rate-limit / `Retry-After`,
 /// and used-weight tracking.
 pub mod http;
@@ -75,6 +78,7 @@ use exchange_info::{
     ExchangeInfoCache, order_amounts, parse_exchange_info, round_price_for_side, round_size,
 };
 use futures::stream::BoxStream;
+use gate::WritePermit;
 use reqwest::Client as HttpClient;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -188,6 +192,16 @@ impl BinanceEnv {
             self,
             BinanceEnv::FuturesTestnet | BinanceEnv::FuturesMainnet
         )
+    }
+
+    /// The mainnet gate as a [`BinanceClient`] built now would apply it, for
+    /// what has to be refused before anything else is done.
+    ///
+    /// # Errors
+    ///
+    /// `Rejected` on mainnet without `TIKR_BINANCE_ENABLE_MAINNET=1`.
+    pub fn check_write_gate(&self) -> Result<(), VenueError> {
+        gate::permit(*self, gate::writes_enabled(*self)).map(|_| ())
     }
 }
 
@@ -328,10 +342,7 @@ impl fmt::Debug for BinanceClient {
 
 impl BinanceClient {
     /// Snapshot the current futures position-risk row for `symbol` —
-    /// signed amount, entry price, mark, unrealized PnL. Used by
-    /// `tikr` supervisor to seed the local PositionTracker when
-    /// `--clear` is OFF so the strategy doesn't think it's flat when
-    /// the venue still holds inventory.
+    /// signed amount, entry price, mark, unrealized PnL.
     ///
     /// Returns a `Default` value (all zeros) on non-futures envs since
     /// spot doesn't have a position concept.
@@ -375,11 +386,7 @@ impl BinanceClient {
         let base_url = env.rest_base_url();
 
         // Check mainnet gate.
-        let mainnet_writes_enabled = if env.is_mainnet() {
-            std::env::var("TIKR_BINANCE_ENABLE_MAINNET").as_deref() == Ok("1")
-        } else {
-            true
-        };
+        let mainnet_writes_enabled = gate::writes_enabled(env);
 
         if env.is_mainnet() && !mainnet_writes_enabled {
             warn!(
@@ -458,29 +465,26 @@ impl BinanceClient {
         };
 
         let client = Self {
-            env,
             http,
-            rest_url: base_url.to_string(),
-            api_key,
-            key_material,
             mainnet_writes_enabled,
             exchange_info_cache,
             commission_maker_bps,
-            quote_symbols: Arc::new(Mutex::new(HashMap::new())),
-            unlisted: Arc::default(),
             ws_order,
+            ..Self::for_account(env, api_key, key_material)
         };
 
         // Futures: set per-symbol leverage at startup. Gated by mainnet flag —
         // this is a write action against /fapi/v1/leverage and must respect the
         // same gate as quote/cancel. On mainnet without the flag, skip silently
         // (the same call will be retried by the operator after enabling writes).
+        let permit = client.check_mainnet_gate().ok();
         if env.is_futures()
             && let Some(sym) = symbol
-            && (!env.is_mainnet() || mainnet_writes_enabled)
+            && let Some(permit) = permit
         {
             let sym_str = binance_symbol(sym);
             if let Err(e) = crate::futs::update_leverage(
+                permit,
                 &client.http,
                 base_url,
                 &client.api_key,
@@ -497,7 +501,7 @@ impl BinanceClient {
                     "update_leverage at startup failed; proceeding"
                 );
             }
-        } else if env.is_futures() && env.is_mainnet() && !mainnet_writes_enabled {
+        } else if env.is_futures() && permit.is_none() {
             warn!(
                 leverage,
                 "Skipping futures update_leverage at startup: \
@@ -507,6 +511,60 @@ impl BinanceClient {
         }
 
         Ok(client)
+    }
+
+    /// A client for the calls that need no symbol, [`Self::convert`] and
+    /// [`Venue::cancel_all`], built without a request. It has no exchange
+    /// filters, so it places no order. The mainnet gate applies as to any
+    /// client.
+    pub fn for_account(env: BinanceEnv, api_key: String, key_material: BinanceKeyMaterial) -> Self {
+        Self {
+            env,
+            http: new_http_client(),
+            rest_url: env.rest_base_url().to_string(),
+            api_key,
+            key_material,
+            mainnet_writes_enabled: gate::writes_enabled(env),
+            exchange_info_cache: ExchangeInfoCache::new(),
+            commission_maker_bps: HashMap::new(),
+            quote_symbols: Arc::default(),
+            unlisted: Arc::default(),
+            ws_order: None,
+        }
+    }
+
+    /// Convert `from_amount` of `from_asset` into `to_asset` on the USD-M
+    /// Futures wallet, and give the quoted amount of `to_asset`.
+    ///
+    /// # Errors
+    ///
+    /// `Rejected` with the mainnet gate closed, on a spot env, and when the
+    /// venue gives no quote, as for an amount below its minimum. `Unknown` when
+    /// the acceptance got no answer: the convert may have happened. Otherwise
+    /// the venue's error.
+    pub async fn convert(
+        &self,
+        from_asset: &str,
+        to_asset: &str,
+        from_amount: &str,
+    ) -> Result<tikr_core::Decimal, VenueError> {
+        let permit = self.check_mainnet_gate()?;
+        if !self.env.is_futures() {
+            return Err(VenueError::Rejected {
+                reason: "convert requested for non-futures env".to_string(),
+            });
+        }
+        crate::futs::convert_futures(
+            permit,
+            &self.http,
+            &self.rest_url,
+            &self.api_key,
+            &self.key_material,
+            from_asset,
+            to_asset,
+            from_amount,
+        )
+        .await
     }
 
     // -------------------------------------------------------------------
@@ -570,13 +628,8 @@ impl BinanceClient {
     }
 
     /// Enforce mainnet gate before any write action.
-    fn check_mainnet_gate(&self) -> Result<(), VenueError> {
-        if self.env.is_mainnet() && !self.mainnet_writes_enabled {
-            return Err(VenueError::Rejected {
-                reason: "mainnet writes disabled — set TIKR_BINANCE_ENABLE_MAINNET=1".into(),
-            });
-        }
-        Ok(())
+    fn check_mainnet_gate(&self) -> Result<WritePermit, VenueError> {
+        gate::permit(self.env, self.mainnet_writes_enabled)
     }
 
     /// Build a `clientOrderId` from a `QuoteId`.
@@ -650,6 +703,7 @@ impl BinanceClient {
     /// sides' REST round-trips overlap instead of summing.
     async fn place_side_batches(
         &self,
+        permit: WritePermit,
         base_url: &str,
         prepped: &[(usize, PreppedOrder)],
         pis: &[usize],
@@ -692,6 +746,7 @@ impl BinanceClient {
                     })
                     .collect();
                 let placed = crate::futs::place_batch_orders(
+                    permit,
                     &self.http,
                     base_url,
                     &self.api_key,
@@ -890,7 +945,7 @@ impl Venue for BinanceClient {
     /// Rounds price and size to tick/step, validates min_qty and min_notional,
     /// then places via the appropriate REST endpoint.
     async fn quote(&self, intent: QuoteIntent) -> Result<QuoteId, VenueError> {
-        self.check_mainnet_gate()?;
+        let permit = self.check_mainnet_gate()?;
 
         let sym_str = binance_symbol(&intent.symbol);
         let (price, size) = order_amounts(&self.exchange_info_cache, &sym_str, &intent)?;
@@ -909,6 +964,7 @@ impl Venue for BinanceClient {
             // WS-API order.place (futures + Ed25519). Same coid → same
             // orderId-derived QuoteId, so the map recording below is unchanged.
             ws.place(
+                permit,
                 &sym_str,
                 intent.side,
                 &price_str,
@@ -920,6 +976,7 @@ impl Venue for BinanceClient {
             .await
         } else if self.env.is_futures() {
             crate::futs::place_order(
+                permit,
                 &self.http,
                 base_url,
                 &self.api_key,
@@ -936,6 +993,7 @@ impl Venue for BinanceClient {
         } else {
             // Spot holds no position to flip, so it takes no `reduce_only`.
             crate::spot::place_order(
+                permit,
                 &self.http,
                 base_url,
                 &self.api_key,
@@ -967,7 +1025,7 @@ impl Venue for BinanceClient {
         price: Price,
         size: Size,
     ) -> Result<QuoteId, VenueError> {
-        self.check_mainnet_gate()?;
+        let permit = self.check_mainnet_gate()?;
         if !self.env.is_futures() {
             return Err(VenueError::Rejected {
                 reason: "reduce_only_limit only supported on futures".to_string(),
@@ -982,6 +1040,7 @@ impl Venue for BinanceClient {
         let price_str = Self::format_decimal(price.0);
         let size_str = Self::format_decimal(size.0);
         let venue_qid = crate::futs::place_reduce_only_limit(
+            permit,
             &self.http,
             &self.rest_url,
             &self.api_key,
@@ -1006,13 +1065,14 @@ impl Venue for BinanceClient {
         side: Side,
         qty: Size,
     ) -> Result<QuoteId, VenueError> {
-        self.check_mainnet_gate()?;
+        let permit = self.check_mainnet_gate()?;
         let sym_str = binance_symbol(symbol);
         let size = round_size(&self.exchange_info_cache, &sym_str, qty)?;
         let size_str = Self::format_decimal(size.0);
         let base_url = self.rest_url.as_str();
         if self.env.is_futures() {
             crate::futs::place_market_order(
+                permit,
                 &self.http,
                 base_url,
                 &self.api_key,
@@ -1056,7 +1116,7 @@ impl Venue for BinanceClient {
         intent: QuoteIntent,
         filled: Option<Size>,
     ) -> Result<(), VenueError> {
-        self.check_mainnet_gate()?;
+        let permit = self.check_mainnet_gate()?;
 
         let sym_str = binance_symbol(&intent.symbol);
         let base_url = self.rest_url.as_str();
@@ -1090,10 +1150,18 @@ impl Venue for BinanceClient {
                 Ok(filled) => {
                     let quantity = Self::format_decimal(filled.0 + size.0);
                     if let Some(ws) = &self.ws_order {
-                        ws.modify(&sym_str, intent.side, &price_str, &quantity, order_id)
-                            .await
+                        ws.modify(
+                            permit,
+                            &sym_str,
+                            intent.side,
+                            &price_str,
+                            &quantity,
+                            order_id,
+                        )
+                        .await
                     } else {
                         crate::futs::modify_order(
+                            permit,
                             &self.http,
                             base_url,
                             &self.api_key,
@@ -1154,6 +1222,7 @@ impl Venue for BinanceClient {
             // one beside it would double it. One that found it gone usually
             // means filled.
             let cancelled = crate::spot::cancel_resting_order(
+                permit,
                 &self.http,
                 base_url,
                 &self.api_key,
@@ -1183,7 +1252,7 @@ impl Venue for BinanceClient {
     /// filled and left a listing is still known, and the venue answers that it
     /// is gone.
     async fn cancel(&self, id: QuoteId) -> Result<(), VenueError> {
-        self.check_mainnet_gate()?;
+        let permit = self.check_mainnet_gate()?;
         let Some((sym_str, coid)) = self.names_of(id) else {
             tracing::debug!(
                 ?id,
@@ -1194,9 +1263,10 @@ impl Venue for BinanceClient {
         let base_url = self.rest_url.as_str();
         let result = if let Some(ws) = &self.ws_order {
             // WS-API order.cancel by origClientOrderId (idempotent on -2011/-2013).
-            ws.cancel(&sym_str, &coid).await
+            ws.cancel(permit, &sym_str, &coid).await
         } else if self.env.is_futures() {
             crate::futs::cancel_order(
+                permit,
                 &self.http,
                 base_url,
                 &self.api_key,
@@ -1207,6 +1277,7 @@ impl Venue for BinanceClient {
             .await
         } else {
             crate::spot::cancel_order(
+                permit,
                 &self.http,
                 base_url,
                 &self.api_key,
@@ -1230,14 +1301,17 @@ impl Venue for BinanceClient {
     async fn batch_quote(&self, intents: Vec<QuoteIntent>) -> Vec<Result<QuoteId, VenueError>> {
         // Spot has no batch endpoint; a closed mainnet gate must surface its
         // own error — both fall back to the per-order path.
-        if !self.env.is_futures() || self.check_mainnet_gate().is_err() {
-            let limit = BatchLimit::default();
-            let mut out = Vec::with_capacity(intents.len());
-            for intent in intents {
-                out.push(limit.send(self.quote(intent)).await);
+        let permit = match self.check_mainnet_gate() {
+            Ok(permit) if self.env.is_futures() => permit,
+            _ => {
+                let limit = BatchLimit::default();
+                let mut out = Vec::with_capacity(intents.len());
+                for intent in intents {
+                    out.push(limit.send(self.quote(intent)).await);
+                }
+                return out;
             }
-            return out;
-        }
+        };
         // WS-API has no batch endpoint — fan out to concurrent single places.
         // The actor multiplexes; the order-count rate limit is identical to a
         // REST batch (it counts orders, not requests), and latency is lower.
@@ -1291,8 +1365,8 @@ impl Venue for BinanceClient {
         // Either side's rate limit stops both.
         let limit = BatchLimit::default();
         let (bid_res, ask_res) = tokio::join!(
-            self.place_side_batches(base_url, &prepped, &bid_pis, &limit),
-            self.place_side_batches(base_url, &prepped, &ask_pis, &limit),
+            self.place_side_batches(permit, base_url, &prepped, &bid_pis, &limit),
+            self.place_side_batches(permit, base_url, &prepped, &ask_pis, &limit),
         );
         for (orig_idx, res) in bid_res.into_iter().chain(ask_res) {
             results[orig_idx] = Some(res);
@@ -1313,14 +1387,17 @@ impl Venue for BinanceClient {
     /// to the per-order loop on spot / closed gate. Unknown ids (already gone)
     /// and `-2011`/`-2013` are idempotent `Ok`. Results in input order.
     async fn batch_cancel(&self, ids: Vec<QuoteId>) -> Vec<Result<(), VenueError>> {
-        if !self.env.is_futures() || self.check_mainnet_gate().is_err() {
-            let limit = BatchLimit::default();
-            let mut out = Vec::with_capacity(ids.len());
-            for id in ids {
-                out.push(limit.send(self.cancel(id)).await);
+        let permit = match self.check_mainnet_gate() {
+            Ok(permit) if self.env.is_futures() => permit,
+            _ => {
+                let limit = BatchLimit::default();
+                let mut out = Vec::with_capacity(ids.len());
+                for id in ids {
+                    out.push(limit.send(self.cancel(id)).await);
+                }
+                return out;
             }
-            return out;
-        }
+        };
         // WS-API: fan out to concurrent single cancels (no batch endpoint).
         if self.ws_order.is_some() {
             return futures::future::join_all(ids.into_iter().map(|id| self.cancel(id))).await;
@@ -1351,6 +1428,7 @@ impl Venue for BinanceClient {
                 }
                 let coids: Vec<String> = chunk.iter().map(|&ri| resolved[ri].2.clone()).collect();
                 let cancelled = crate::futs::cancel_batch_orders(
+                    permit,
                     &self.http,
                     base_url,
                     &self.api_key,
@@ -1391,7 +1469,7 @@ impl Venue for BinanceClient {
     /// Batch-requote via `PUT /fapi/v1/batchOrders` (≤5/request) on futures.
     ///
     /// Groups items by symbol, chunks to ≤5, rounds each item, calls
-    /// [`futs::modify_batch_orders`]. As in `requote`, each amend counts what
+    /// `futs::modify_batch_orders`. As in `requote`, each amend counts what
     /// has filled: the legs that do not say share one listing of the open
     /// orders, and if that fails nothing of the batch is sent. An element that
     /// finds its order gone is answered `UnknownQuote` and nothing is placed.
@@ -1404,13 +1482,16 @@ impl Venue for BinanceClient {
         items: Vec<(QuoteId, QuoteIntent, Option<Size>)>,
     ) -> Vec<Result<(), VenueError>> {
         let limit = BatchLimit::default();
-        if !self.env.is_futures() || self.check_mainnet_gate().is_err() {
-            let mut out = Vec::with_capacity(items.len());
-            for (id, intent, filled) in items {
-                out.push(limit.send(self.requote(id, intent, filled)).await);
+        let permit = match self.check_mainnet_gate() {
+            Ok(permit) if self.env.is_futures() => permit,
+            _ => {
+                let mut out = Vec::with_capacity(items.len());
+                for (id, intent, filled) in items {
+                    out.push(limit.send(self.requote(id, intent, filled)).await);
+                }
+                return out;
             }
-            return out;
-        }
+        };
         // One listing per symbol for the legs that do not say what has filled.
         let mut listings: HashMap<String, HashMap<u64, tikr_core::Decimal>> = HashMap::new();
         for (id, intent, filled) in &items {
@@ -1542,6 +1623,7 @@ impl Venue for BinanceClient {
                     })
                     .collect();
                 let batch_res = crate::futs::modify_batch_orders(
+                    permit,
                     &self.http,
                     base_url,
                     &self.api_key,
@@ -1705,13 +1787,14 @@ impl Venue for BinanceClient {
 
     /// Cancel all open orders for a symbol.
     async fn cancel_all(&self, symbol: &Symbol) -> Result<(), VenueError> {
-        self.check_mainnet_gate()?;
+        let permit = self.check_mainnet_gate()?;
 
         let sym_str = binance_symbol(symbol);
         let base_url = self.rest_url.as_str();
 
         if self.env.is_futures() {
             crate::futs::cancel_all_orders(
+                permit,
                 &self.http,
                 base_url,
                 &self.api_key,
@@ -1721,6 +1804,7 @@ impl Venue for BinanceClient {
             .await
         } else {
             crate::spot::cancel_all_orders(
+                permit,
                 &self.http,
                 base_url,
                 &self.api_key,
@@ -2044,21 +2128,6 @@ mod tests {
             env_with_product_fallback(BinanceEnv::FuturesTestnet, suffix).is_none(),
             "None when neither set"
         );
-    }
-
-    #[test]
-    fn mainnet_gate_refuses_without_flag() {
-        // Simulate the gate check logic.
-        let is_mainnet = true;
-        let mainnet_writes_enabled = false;
-        let result: Result<(), VenueError> = if is_mainnet && !mainnet_writes_enabled {
-            Err(VenueError::Rejected {
-                reason: "mainnet writes disabled — set TIKR_BINANCE_ENABLE_MAINNET=1".into(),
-            })
-        } else {
-            Ok(())
-        };
-        assert!(matches!(result, Err(VenueError::Rejected { .. })));
     }
 
     #[test]

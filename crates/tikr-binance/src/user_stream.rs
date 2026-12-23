@@ -408,6 +408,15 @@ pub async fn subscribe_user_data_stream_cancellable(
     }
 }
 
+/// Resolve when a stream task is woken on its stop channel, with `true` if it is
+/// to stop: the signal was sent, or the sender is gone and none can come.
+async fn stop_signalled(shutdown_rx: &mut Option<watch::Receiver<bool>>) -> bool {
+    match shutdown_rx.as_mut() {
+        Some(rx) => rx.changed().await.is_err() || *rx.borrow(),
+        None => std::future::pending().await,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Spot user data subscription (WS-API)
 // ---------------------------------------------------------------------------
@@ -460,15 +469,7 @@ async fn spot_user_data_pump(
 
     loop {
         let frame_fut = stream.next();
-        let shut_fut = async {
-            match shutdown_rx.as_mut() {
-                Some(rx) => {
-                    let _ = rx.changed().await;
-                    *rx.borrow()
-                }
-                None => std::future::pending::<bool>().await,
-            }
-        };
+        let shut_fut = stop_signalled(&mut shutdown_rx);
         let frame;
         tokio::select! {
             f = frame_fut => { frame = f; }
@@ -644,15 +645,7 @@ async fn subscribe_futures_user_data_stream(
             interval.tick().await; // burn first immediate tick
             loop {
                 let tick = interval.tick();
-                let shut = async {
-                    match keepalive_shutdown.as_mut() {
-                        Some(rx) => {
-                            let _ = rx.changed().await;
-                            *rx.borrow()
-                        }
-                        None => std::future::pending::<bool>().await,
-                    }
-                };
+                let shut = stop_signalled(&mut keepalive_shutdown);
                 tokio::select! {
                     _ = tick => {
                         let key = shared_key2.lock().await.clone();
@@ -721,15 +714,7 @@ async fn user_data_pump(
 
     loop {
         let frame_fut = stream.next();
-        let shut_fut = async {
-            match shutdown_rx.as_mut() {
-                Some(rx) => {
-                    let _ = rx.changed().await;
-                    *rx.borrow()
-                }
-                None => std::future::pending::<bool>().await,
-            }
-        };
+        let shut_fut = stop_signalled(&mut shutdown_rx);
         let frame;
         tokio::select! {
             f = frame_fut => { frame = f; }
@@ -1387,6 +1372,40 @@ mod tests {
             matches!(result, Err(VenueError::Rejected { .. })),
             "spot + HMAC must return VenueError::Rejected; got: {result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_dropped_stop_sender_ends_the_fill_pump() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let _open = tokio_tungstenite::accept_async(socket).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let stream = open_user_data_ws(&url).await.unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let pump = tokio::spawn(user_data_pump(
+            stream,
+            tx,
+            reqwest::Client::new(),
+            BinanceEnv::FuturesTestnet,
+            "key".into(),
+            MarketKind::Perp,
+            Arc::default(),
+            "BTCUSDT".into(),
+            Some(shutdown_rx),
+            None,
+        ));
+
+        drop(shutdown_tx);
+
+        tokio::time::timeout(Duration::from_secs(5), pump)
+            .await
+            .expect("the pump goes on")
+            .unwrap();
+        server.abort();
     }
 
     /// Spot WS-API event frame (wrapped) parses correctly.

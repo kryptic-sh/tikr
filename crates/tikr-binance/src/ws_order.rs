@@ -2,7 +2,9 @@
 //!
 //! Uses the Binance WS-API (`wss://ws-fapi.binance.com/ws-fapi/v1`) to
 //! place, modify, and cancel orders over a single long-lived WebSocket
-//! connection rather than REST round-trips.
+//! connection rather than REST round-trips. The order methods are
+//! crate-private: orders go through [`BinanceClient`](crate::BinanceClient),
+//! which applies the mainnet gate.
 //!
 //! ## Protocol
 //!
@@ -47,6 +49,7 @@ use uuid::Uuid;
 use crate::BinanceEnv;
 use crate::amend::still_resting;
 use crate::errors::parse_binance_error_code;
+use crate::gate::WritePermit;
 use crate::http::DEFAULT_IP_BAN_MS;
 use crate::outcome::unknown;
 use crate::sign::{BinanceKeyMaterial, sign_query_ed25519, timestamp_ms};
@@ -163,8 +166,9 @@ impl WsOrderClient {
         clippy::too_many_arguments,
         reason = "one argument per order field, as in futs::place_order"
     )]
-    pub async fn place(
+    pub(crate) async fn place(
         &self,
+        _: WritePermit,
         symbol: &str,
         side: Side,
         price: &str,
@@ -201,8 +205,9 @@ impl WsOrderClient {
     /// Returns the updated `QuoteId` (from result.orderId; falls back to the
     /// passed `order_id` if absent), or [`VenueError::UnknownQuote`] if the
     /// answer says the order no longer rests.
-    pub async fn modify(
+    pub(crate) async fn modify(
         &self,
+        _: WritePermit,
         symbol: &str,
         side: Side,
         price: &str,
@@ -223,7 +228,12 @@ impl WsOrderClient {
     ///
     /// Idempotent: `-2011`/`-2013` (unknown / already canceled) are treated as
     /// success, consistent with the REST cancel path.
-    pub async fn cancel(&self, symbol: &str, client_order_id: &str) -> Result<(), VenueError> {
+    pub(crate) async fn cancel(
+        &self,
+        _: WritePermit,
+        symbol: &str,
+        client_order_id: &str,
+    ) -> Result<(), VenueError> {
         let params = build_cancel_params(symbol, client_order_id);
         match self.request("order.cancel", params).await {
             Ok(_) => Ok(()),

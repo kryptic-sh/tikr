@@ -42,7 +42,7 @@ impl BinanceClient {
             .header("X-MBX-APIKEY", &self.api_key)
             .send()
             .await
-            .map_err(|e| network_err(e.without_url()))?;
+            .map_err(network_err)?;
         let body = match read_json(resp).await {
             Ok(body) => body,
             Err(VenueError::Unknown { reason, .. }) => return Err(not_sent(&reason)),

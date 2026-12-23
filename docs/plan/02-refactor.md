@@ -5,10 +5,10 @@ F13 now (2026-12-23). F0 and F1 are in progress on `fix/live-orders`, F3 on
 `fix/unknown-outcome`, F4 on `fix/rejected-exit`, F2 on `fix/sweep-exit`, F5 on
 `fix/replace-path`, F6 on `fix/order-mirror`, F14 on `fix/amend-quantity`, F7 on
 `fix/cancel-all-exit`, F15 on `fix/runner-order-fills`, F8 on
-`fix/bagger-orders`, F9 on `fix/shutdown-orders`; nothing else is done. The
-rules are in [AGENTS.md](../../AGENTS.md): "File size", "Finding a seam",
-"Splitting is a move", "Rust" and "Naming". All figures were measured at
-`0dc8a03`.
+`fix/bagger-orders`, F9 on `fix/shutdown-orders`, F10 and F13 on
+`fix/mainnet-gate`; nothing else is done. The rules are in
+[AGENTS.md](../../AGENTS.md): "File size", "Finding a seam", "Splitting is a
+move", "Rust" and "Naming". All figures were measured at `0dc8a03`.
 
 This code places live orders, so the order of work is fixed:
 
@@ -231,8 +231,8 @@ on a planted change before it counts.
 ## Fixes first
 
 This is the gate before slice 1. The numbers rank the risk, worst first;
-[the backlog](../backlog.md) describes each bug. Build order: F0, F1, then F10
-to F12; F13 at any time.
+[the backlog](../backlog.md) describes each bug. Build order: F0, F1, then F11
+and F12.
 
 **F0. Test seams.** No behaviour change; the existing tests pass unchanged.
 
@@ -289,20 +289,6 @@ to F12; F13 at any time.
   exit, a failed cancel and a -2022 reply, the log shows the cancel and then the
   stop, in that order. A flat position sends nothing more.
 
-**F10. Writes skip the mainnet gate, and two gate tests cannot fail.**
-
-- Trigger: `--clear` or the BNB refill on `futures-mainnet` without
-  `TIKR_BINANCE_ENABLE_MAINNET=1`.
-- Cost: live orders are cancelled, or funds converted, without consent.
-- Fix: every write function in `futs`, Binance `spot`, `WsOrderClient` and MEXC
-  `spot` becomes `pub(crate)`; `BinanceClient` gets a gated convert; `--clear`
-  cancels through the venue and refuses before it touches anything (D2). Update
-  the gate sentence in AGENTS.md. Testnet `--clear`, the BNB refill and the
-  rampage retire convert must still work.
-- Test: gate tests call the real gate, through a test constructor like
-  `MexcClient::new_with_mainnet_gate`, and fail with the check removed. R for
-  cancel-all and convert with the gate open.
-
 **F11. Bots start with no position cap.**
 
 - Trigger: `order_balance_pct = "0"` (the root `config.toml`) on any asset, or
@@ -321,14 +307,6 @@ to F12; F13 at any time.
   `without_url`, used by `futs`, `spot` and `user_stream`; the same change in
   MEXC and Hyperliquid. The credential loaders get a typed error.
 - Test: the error for an unreachable URL holds no `signature=` or `listenKey=`.
-
-**F13. `--clear --check` deletes the session data.**
-
-- Trigger: the two flags together.
-- Cost: history is lost, and `bagboy`'s spent totals with it, so its hard cap
-  starts again.
-- Fix: exit for `--check` before the wipe.
-- Test: the session directory survives.
 
 ## Slices, in build order
 
@@ -501,7 +479,8 @@ can go before or after slice 7. F0 and F1 are in progress on `fix/live-orders`,
 F3 on `fix/unknown-outcome`, F4 on `fix/rejected-exit`, F2 on `fix/sweep-exit`,
 F5 on `fix/replace-path`, F6 on `fix/order-mirror`, F14 on `fix/amend-quantity`,
 F7 on `fix/cancel-all-exit`, F15 on `fix/runner-order-fills`, F8 on
-`fix/bagger-orders`, F9 on `fix/shutdown-orders`.
+`fix/bagger-orders`, F9 on `fix/shutdown-orders`, F10 and F13 on
+`fix/mainnet-gate`.
 
 ## Left alone
 
@@ -524,7 +503,7 @@ F7 on `fix/cancel-all-exit`, F15 on `fix/runner-order-fills`, F8 on
   which makes three idle mainnet configs trade.
 - **D2. `--clear` on mainnet without the flag.** Settled for the fix, the owner
   may change it: refuse the whole run. Or let cancels through and refuse closes,
-  as today.
+  as before this fix.
 - **D3. Lost exits in live mode.** Settled, the owner may change it: the runner
   holds a lost exit itself (`held_exit.rs`) and never calls `on_quote_rejected`
   live. Or call it live, which makes strategies place orders they do not place

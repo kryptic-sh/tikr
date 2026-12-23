@@ -259,9 +259,10 @@ For repositories that have them.
   flattens every position on the account.
 - Mainnet writes need `TIKR_BINANCE_ENABLE_MAINNET=1`,
   `TIKR_HL_ENABLE_MAINNET=1` or `TIKR_MEXC_ENABLE_MAINNET=1` (adapter module
-  docs). The Binance gate is in `BinanceClient`; the `tikr_binance::futs` free
-  functions skip it, so without the flag `--clear` still cancels orders and the
-  BNB auto-refill still converts ([backlog](docs/backlog.md)).
+  docs). Keep every Binance and MEXC write function `pub(crate)` with a
+  `WritePermit` parameter, which only the crate's `gate` module makes: callers
+  write through `BinanceClient` or `MexcClient`. `--clear` on mainnet without
+  the flag is refused.
 - Never log `api_key` or `key_material` (`tikr-binance` module docs). `.env` and
   `keys/` are gitignored.
 

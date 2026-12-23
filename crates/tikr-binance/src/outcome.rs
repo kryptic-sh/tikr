@@ -48,7 +48,7 @@ pub(crate) async fn order_status(
         .header("X-MBX-APIKEY", api_key)
         .send()
         .await
-        .map_err(|e| network_err(e.without_url()))?;
+        .map_err(network_err)?;
     match read_json(resp).await {
         Ok(body) => parse_order_state(&body),
         // -2013: order does not exist.
@@ -79,4 +79,4 @@ fn unexpected(body: &Value) -> VenueError {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -100,7 +100,7 @@ pub(crate) async fn listener(reply: Reply) -> String {
     url
 }
 
-fn client(url: String) -> ExchangeClient {
+pub(super) fn client(url: String) -> ExchangeClient {
     ExchangeClient {
         http: HttpClient::builder()
             .no_proxy()

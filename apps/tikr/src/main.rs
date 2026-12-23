@@ -14,6 +14,7 @@
 mod bagboy;
 mod bnb_refill;
 mod build;
+mod clear;
 mod config;
 mod logs;
 mod rampage;
@@ -31,6 +32,8 @@ use std::sync::Arc;
 use clap::Parser;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
+use tikr_binance::BinanceClient;
+use tikr_venue::Venue;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
@@ -83,11 +86,12 @@ struct Args {
     #[arg(long)]
     leverage: Option<u32>,
 
-    /// Reset open positions + cancel all resting orders at startup
-    /// before spawning bots. Default `false` — the bot resumes against
-    /// the existing live state so a quick code-change / restart cycle
-    /// doesn't churn positions. Pass `--clear` for a clean-slate boot
-    /// (mirrors the pre-2026-05-24 default behaviour).
+    /// Start from a clean slate. Cancels every open order and closes every
+    /// position on the whole futures account, hand-made ones and symbols
+    /// outside the config included, and wipes the session data, which restarts
+    /// `bagboy`'s hard cap. Default `false`: the bots resume the live state.
+    /// Refused, with nothing touched, on mainnet without
+    /// `TIKR_BINANCE_ENABLE_MAINNET=1`.
     #[arg(long, default_value_t = false)]
     clear: bool,
 }
@@ -182,11 +186,13 @@ fn session_state_dir(config_path: &std::path::Path) -> PathBuf {
 /// left by a prior version / different config). Two passes, each concurrent:
 /// PASS 1 cancels ALL open orders account-wide (so nothing can fill mid-flatten
 /// and re-open a position — covers order-only symbols too); PASS 2 reduce-only
-/// closes every position (dust-safe via `reset_symbol_state`). Awaited so it
-/// completes BEFORE the account poller records the session start balance —
-/// otherwise the realized PnL of the flatten (which can swing the wallet either
-/// way) would skew every session-relative stat.
+/// closes every position (dust-safe via `reset_symbol_state`). Every write goes
+/// through a `BinanceClient`, which applies the mainnet gate: PASS 1 through
+/// `account`. Awaited so it completes BEFORE the account poller records the
+/// session start balance — otherwise the realized PnL of the flatten (which can
+/// swing the wallet either way) would skew every session-relative stat.
 async fn flatten_all_open_positions(
+    account: &BinanceClient,
     env: tikr_binance::BinanceEnv,
     api_key: &str,
     key_material: &Arc<tikr_binance::BinanceKeyMaterial>,
@@ -206,21 +212,9 @@ async fn flatten_all_open_positions(
                 count = symbols.len(),
                 "--clear: cancelling all open orders before flatten"
             );
-            let cancels = symbols.into_iter().map(|sym| {
-                let http = http.clone();
-                let key_material = key_material.clone();
-                async move {
-                    if let Err(e) = tikr_binance::futs::cancel_all_orders(
-                        &http,
-                        base_url,
-                        api_key,
-                        &key_material,
-                        &sym,
-                    )
-                    .await
-                    {
-                        tracing::warn!(symbol = %sym, error = ?e, "--clear: cancel_all_orders failed");
-                    }
+            let cancels = symbols.into_iter().map(|sym| async move {
+                if let Err(e) = account.cancel_all(&venue::perp_symbol(&sym)).await {
+                    tracing::warn!(symbol = %sym, error = ?e, "--clear: cancel_all_orders failed");
                 }
             });
             futures::future::join_all(cancels).await;
@@ -266,7 +260,8 @@ async fn flatten_all_open_positions(
             match venue::build_venue(env, api_key, &key_material, &symbol, leverage).await {
                 Ok(v) => {
                     tracing::info!(symbol = %sym, amount = %amt, "--clear: flatten position");
-                    crate::supervisor::reset_symbol_state(&v, &symbol).await;
+                    crate::supervisor::reset_symbol_state(&v, &symbol, v.min_notional(&symbol))
+                        .await;
                 }
                 Err(e) => {
                     tracing::warn!(symbol = %sym, error = ?e, "--clear: venue build failed; position left open")
@@ -783,26 +778,17 @@ async fn main() -> anyhow::Result<()> {
 
     let args = Args::parse();
     let config_path = resolve_config_path(args.config.as_deref())?;
-    let mut cfg = config::load(&config_path)?;
     // Session/snapshot data lives under the XDG cache, in a dir auto-named from
     // a hash of the config file's full path (no manual `state_dir`).
     let base_state_dir = session_state_dir(&config_path);
-    // --clear wipes ALL session data (per-bot PnL snapshots + the manifest) for a
-    // true fresh start; otherwise everything persists and resumes. Done before
-    // anything reads/writes the dir.
-    if args.clear {
-        match std::fs::remove_dir_all(&base_state_dir) {
-            Ok(()) => {
-                tracing::info!(dir = %base_state_dir.display(), "--clear: wiped session data")
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                tracing::warn!(error = ?e, dir = %base_state_dir.display(), "--clear: could not wipe session dir")
-            }
-        }
-    }
-    // Load the persisted session manifest (skipped after --clear since the dir
-    // was just removed). Restored into shared_state once it exists.
+    run(args, config_path, base_state_dir).await
+}
+
+/// The whole run, with its session data in `base_state_dir`.
+async fn run(args: Args, config_path: PathBuf, base_state_dir: PathBuf) -> anyhow::Result<()> {
+    let mut cfg = config::load(&config_path)?;
+    // Load the persisted session manifest (skipped with --clear, which wipes
+    // the dir below). Restored into shared_state once it exists.
     let restored_session = if args.clear {
         None
     } else {
@@ -869,6 +855,14 @@ async fn main() -> anyhow::Result<()> {
     let env = venue::parse_env(&cfg.account.env)?;
     let (api_key, key_material) = venue::load_credentials(env, cfg.account.key_file.as_deref())?;
     let key_material: Arc<tikr_binance::BinanceKeyMaterial> = key_material;
+
+    // --clear wipes ALL session data (per-bot PnL snapshots + the manifest) for
+    // a true fresh start; otherwise everything persists and resumes. Only once
+    // nothing is left that can refuse the run, and before anything writes the
+    // dir.
+    if args.clear {
+        clear::start(env.check_write_gate(), &base_state_dir)?;
+    }
 
     let shared_state = SharedBotState::new();
     // Let `remove`/`purge_rotated_snapshots` find per-symbol snapshot dirs.
@@ -964,7 +958,10 @@ async fn main() -> anyhow::Result<()> {
     // flatten's realized PnL must not skew session stats, so it completes before
     // the account poller below records the session-start balance.
     if args.clear {
-        flatten_all_open_positions(env, &api_key, &key_material, cfg.account.leverage).await;
+        let account =
+            BinanceClient::for_account(env, api_key.clone(), key_material.as_ref().clone());
+        flatten_all_open_positions(&account, env, &api_key, &key_material, cfg.account.leverage)
+            .await;
     }
 
     spawn_account_balance_poller(AccountPollerConfig {

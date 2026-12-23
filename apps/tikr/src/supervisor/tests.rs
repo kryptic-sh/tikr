@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use anyhow::Context as _;
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
@@ -16,13 +17,26 @@ use tikr_strategy::{Action, Strategy, StrategyContext};
 use tikr_venue::{QuoteId, QuoteIntent, Venue, VenueError};
 use tokio::sync::{mpsc, watch};
 
-use super::{SpawnedBot, flatten_with_limit_fallback, stop_and_cancel, supervise};
+use super::{SpawnedBot, flatten_with_limit_fallback, ready_symbol, stop_and_cancel, supervise};
 use crate::state::SharedBotState;
 
-/// Answers no placement, and is flat by the time it is asked.
+/// Answers no placement, and is flat by the time it is asked, unless told
+/// otherwise.
 #[derive(Default)]
 struct Silent {
     calls: Mutex<Vec<&'static str>>,
+    /// The long position it holds.
+    held: Decimal,
+    /// Whether it refuses every order that would close that.
+    refuses_closes: bool,
+    /// Whether the position cannot be read.
+    unreadable: bool,
+}
+
+fn refused() -> VenueError {
+    VenueError::Rejected {
+        reason: "refused".into(),
+    }
 }
 
 impl Silent {
@@ -56,6 +70,9 @@ impl Venue for Silent {
 
     async fn quote(&self, _: QuoteIntent) -> Result<QuoteId, VenueError> {
         self.called("quote");
+        if self.refuses_closes {
+            return Err(refused());
+        }
         Err(VenueError::Unknown {
             reason: "timed out".into(),
             client_id: None,
@@ -77,15 +94,21 @@ impl Venue for Silent {
 
     async fn market_close(&self, _: &Symbol, _: Side, _: Size) -> Result<QuoteId, VenueError> {
         self.called("market_close");
+        if self.refuses_closes {
+            return Err(refused());
+        }
         Ok(QuoteId::new())
     }
 
     async fn position(&self, symbol: &Symbol) -> Result<Position, VenueError> {
         self.called("position");
+        if self.unreadable {
+            return Err(refused());
+        }
         Ok(Position {
             symbol: symbol.clone(),
-            size: SignedSize(Decimal::ZERO),
-            avg_entry: Price(Decimal::ZERO),
+            size: SignedSize(self.held),
+            avg_entry: Price(Decimal::from(101)),
             realized_pnl: Notional(Decimal::ZERO),
         })
     }
@@ -312,7 +335,7 @@ async fn a_stop_between_two_bots_cancels_what_the_last_one_left() {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let spawn = {
         let (venue, bots, dir) = (venue.clone(), bots.clone(), dir.clone());
-        move || {
+        move |_: bool| {
             let own = OwnOrders::default();
             let handle = stuck_bot(&venue, &own, &dir);
             bots.lock().unwrap().push(handle.join.abort_handle());
@@ -331,6 +354,7 @@ async fn a_stop_between_two_bots_cancels_what_the_last_one_left() {
         "BTCUSDT".to_string(),
         SharedBotState::new(),
         shutdown_rx,
+        false,
         spawn,
     ));
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -343,5 +367,80 @@ async fn a_stop_between_two_bots_cancels_what_the_last_one_left() {
 
     assert_eq!(*venue.cancelled.lock().unwrap(), [venue.first]);
     assert_eq!(bots.lock().unwrap().len(), 1, "no respawn");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_failed_close_the_bot_starts_from_the_position_held() {
+    let venue = Silent {
+        held: Decimal::ONE,
+        refuses_closes: true,
+        ..Silent::default()
+    };
+
+    let ((), position) = ready_symbol(&venue, &btc(), true, None, || async { Ok(()) })
+        .await
+        .unwrap();
+
+    assert!(venue.calls.lock().unwrap().contains(&"market_close"));
+    assert_eq!(position.unwrap().size.0, Decimal::ONE);
+}
+
+#[tokio::test]
+async fn a_bot_does_not_start_on_an_unread_position() {
+    let venue = Silent {
+        unreadable: true,
+        ..Silent::default()
+    };
+
+    let ready = ready_symbol(&venue, &btc(), false, None, || async { Ok(()) }).await;
+
+    assert!(ready.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_respawn_does_not_reset_the_symbol_again() {
+    let venue = stuck();
+    let dir = std::env::temp_dir().join(format!("tikr_respawn_test_{}", std::process::id()));
+    let bots = Arc::new(Mutex::new(Vec::new()));
+    let resets = Arc::new(Mutex::new(Vec::new()));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let spawn = {
+        let (venue, bots, resets, dir) = (venue.clone(), bots.clone(), resets.clone(), dir.clone());
+        move |reset: bool| {
+            let mut seen = resets.lock().unwrap();
+            seen.push(reset);
+            // The first spawn gets no bot, so the reset stays due.
+            let bot = (seen.len() > 1).then(|| {
+                let own = OwnOrders::default();
+                let handle = stuck_bot(&venue, &own, &dir);
+                bots.lock().unwrap().push(handle.join.abort_handle());
+                SpawnedBot {
+                    handle,
+                    us_shutdown_tx: watch::channel(false).0,
+                    price_decimals: None,
+                    symbol: btc(),
+                    own,
+                    canceller: venue.clone(),
+                }
+            });
+            async move { bot.context("no venue") }
+        }
+    };
+    let supervisor = tokio::spawn(supervise(
+        "BTCUSDT".to_string(),
+        SharedBotState::new(),
+        shutdown_rx,
+        true,
+        spawn,
+    ));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    // The first bot dies, and another is built.
+    bots.lock().unwrap()[0].abort();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    shutdown_tx.send(true).unwrap();
+    supervisor.await.unwrap();
+
+    assert_eq!(*resets.lock().unwrap(), [true, true, false]);
     let _ = std::fs::remove_dir_all(&dir);
 }

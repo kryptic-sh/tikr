@@ -24,7 +24,7 @@ use crate::{BinanceClient, BinanceEnv};
 
 /// How a listener treats one request.
 #[derive(Clone)]
-enum Reply {
+pub(crate) enum Reply {
     /// An HTTP status line and body.
     Answer(&'static str, &'static str),
     /// `200 OK` with this body, after long enough for an earlier reply to have
@@ -40,7 +40,7 @@ enum Reply {
 type Seen = Arc<Mutex<Vec<String>>>;
 
 /// Serve `replies` in turn, the last one for ever. Returns the base url.
-async fn listener(replies: Vec<Reply>) -> (String, Seen) {
+pub(crate) async fn listener(replies: Vec<Reply>) -> (String, Seen) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let seen = Seen::default();
@@ -85,7 +85,7 @@ async fn listener(replies: Vec<Reply>) -> (String, Seen) {
     (url, seen)
 }
 
-fn client(rest_url: String, timeout: Duration) -> BinanceClient {
+pub(crate) fn client(rest_url: String, timeout: Duration) -> BinanceClient {
     let info = serde_json::from_str(r#"{"symbols":[{"symbol":"BTCUSDT","filters":[]}]}"#).unwrap();
     BinanceClient {
         env: BinanceEnv::FuturesTestnet,
@@ -114,7 +114,7 @@ async fn serving(replies: Vec<Reply>) -> (BinanceClient, Seen) {
     (client(url, Duration::from_secs(5)), seen)
 }
 
-fn symbol() -> Symbol {
+pub(crate) fn symbol() -> Symbol {
     Symbol {
         base: Asset::new("BTC"),
         quote: Asset::new("USDT"),
@@ -123,7 +123,7 @@ fn symbol() -> Symbol {
     }
 }
 
-fn intent(price: i64) -> QuoteIntent {
+pub(crate) fn intent(price: i64) -> QuoteIntent {
     QuoteIntent {
         symbol: symbol(),
         side: Side::Bid,
@@ -135,7 +135,7 @@ fn intent(price: i64) -> QuoteIntent {
     }
 }
 
-fn order(id: u64) -> QuoteId {
+pub(crate) fn order(id: u64) -> QuoteId {
     QuoteId::from_uuid(Uuid::from_u128(u128::from(id)))
 }
 
@@ -447,6 +447,26 @@ async fn a_websocket_reply_that_never_comes_leaves_the_order_unknown() {
     // The request's own timeout passes at once.
     tokio::time::pause();
     client_id_of(&client.quote(intent(100)).await.unwrap_err());
+}
+
+#[tokio::test]
+async fn a_convert_accept_with_no_answer_is_unknown() {
+    let quote = Reply::Answer("200 OK", r#"{"quoteId":"q1","toAmount":"1"}"#);
+    let (client, _) = serving(vec![quote, Reply::Drop]).await;
+    match client.convert("USDT", "BNB", "10.00").await {
+        Err(VenueError::Unknown { reason, .. }) => {
+            assert!(!reason.contains("signature"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_unreachable_signed_request_names_no_signature() {
+    let client = client(NO_REST.into(), Duration::from_secs(5));
+    let error = client.position(&symbol()).await.unwrap_err();
+    let text = format!("{error} {error:?}");
+    assert!(!text.contains("signature"), "{text}");
 }
 
 const TOO_MANY: Reply = Reply::Answer("429 Too Many Requests", "");

@@ -4,7 +4,9 @@
 //! Base URL: spot testnet `https://testnet.binance.vision` or
 //!           spot mainnet `https://api.binance.com`.
 //!
-//! Write methods require auth (api-key header + signed query).
+//! Write methods require auth (api-key header + signed query). They are
+//! crate-private and pass the mainnet gate: write through
+//! [`BinanceClient`](crate::BinanceClient).
 //! `GET /api/v3/exchangeInfo` is public (no auth).
 
 use reqwest::Client as HttpClient;
@@ -17,6 +19,7 @@ use uuid::Uuid;
 
 use crate::errors::{is_cancel_idempotent, parse_binance_error_code};
 use crate::exchange_info::ExchangeInfoResponse;
+use crate::gate::WritePermit;
 use crate::http::{read_json, read_typed};
 use crate::outcome::{send_err, unknown};
 use crate::sign::{BinanceKeyMaterial, append_auth_dispatch};
@@ -61,7 +64,8 @@ fn try_parse_error(body: &Value) -> Option<VenueError> {
 ///
 /// Returns `QuoteId` derived from the venue-assigned `orderId`.
 #[allow(clippy::too_many_arguments)]
-pub async fn place_order(
+pub(crate) async fn place_order(
+    _: WritePermit,
     http: &HttpClient,
     base_url: &str,
     api_key: &str,
@@ -122,7 +126,8 @@ pub async fn place_order(
 ///
 /// Endpoint: `DELETE /api/v3/order`
 /// Idempotent: `-2011` and `-2013` → `Ok(())`.
-pub async fn cancel_order(
+pub(crate) async fn cancel_order(
+    permit: WritePermit,
     http: &HttpClient,
     base_url: &str,
     api_key: &str,
@@ -131,6 +136,7 @@ pub async fn cancel_order(
     client_order_id: &str,
 ) -> Result<(), VenueError> {
     let cancelled = cancel_resting_order(
+        permit,
         http,
         base_url,
         api_key,
@@ -148,6 +154,7 @@ pub async fn cancel_order(
 /// [`cancel_order`] for a replace, which has to know: an order the venue no
 /// longer has is [`VenueError::UnknownQuote`].
 pub(crate) async fn cancel_resting_order(
+    _: WritePermit,
     http: &HttpClient,
     base_url: &str,
     api_key: &str,
@@ -179,7 +186,8 @@ pub(crate) async fn cancel_resting_order(
 /// Cancel all open orders for `symbol` on Spot.
 ///
 /// Endpoint: `DELETE /api/v3/openOrders`
-pub async fn cancel_all_orders(
+pub(crate) async fn cancel_all_orders(
+    _: WritePermit,
     http: &HttpClient,
     base_url: &str,
     api_key: &str,

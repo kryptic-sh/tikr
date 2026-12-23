@@ -19,8 +19,13 @@ All notable changes to this project will be documented in this file. Follows
 - `VenueError` has a new variant, `ReduceOnlyRejected`. An exhaustive `match`
   needs an arm for it. Binance error `-2022` now returns it; it was `Rejected`,
   wrongly labelled a duplicate `clientOrderId`.
-- `tikr_binance::futs::place_order` and `WsOrderClient::place` take a
-  `reduce_only` argument, and `futs::BatchOrderReq` has a `reduce_only` field.
+- The write functions that skipped the mainnet gate are no longer public: in
+  `tikr_binance::futs` and `spot` every one that places, amends or cancels an
+  order, sets the leverage or converts (with `BatchOrderReq`,
+  `convert_get_quote` and `ConvertQuote`), `WsOrderClient::place`, `modify` and
+  `cancel`, and `tikr_mexc::spot::place_limit_order`, `cancel_order` and
+  `cancel_all_orders`. Write through `BinanceClient` or `MexcClient`, which
+  apply the gate.
 - `tikr_paper::RunnerConfig` has a new field, `min_qty`. Set it to the venue's
   smallest order size. At zero, dust left by a close that no order can fill
   keeps new orders held back.
@@ -66,6 +71,9 @@ All notable changes to this project will be documented in this file. Follows
   `tikr_binance::BinanceClient` and `BinanceKeyMaterial` are now `Clone`, and a
   clone of the client can cancel what the original placed.
 - `tikr_binance::BinanceClient::min_qty`, the smallest order size of a symbol.
+- `tikr_binance::BinanceClient::convert`, the futures convert behind the mainnet
+  gate, `BinanceClient::for_account`, a client for `convert` and `cancel_all`
+  that places no order, and `BinanceEnv::check_write_gate`.
 - `tikr_strategy::Strategy::resting_exit`, the exit for a position, asked for by
   the live runner after it has cancelled its orders. It defaults to `None`.
 - `Venue::order_status` looks an order up by the client id it was sent with
@@ -120,6 +128,25 @@ All notable changes to this project will be documented in this file. Follows
 
 ### Fixed
 
+- On `futures-mainnet` without `TIKR_BINANCE_ENABLE_MAINNET=1`, `--clear` still
+  cancelled every open order, leaving the positions, which it could not close,
+  without their resting exits, and the BNB auto-refill still converted funds.
+  `--clear` is now refused there before anything is cancelled or deleted, and
+  the refill stays off and says so. To use either on mainnet, set the variable.
+  The convert requests now time out after 15 seconds.
+- `--clear --check` deleted the session data, `bagboy`'s totals with it, so its
+  hard cap started again. `--check` now exits before anything is deleted. A
+  `--clear` run that stops over a bad setting or a missing credential now keeps
+  the data too.
+- A respawned `--clear` bot closed its symbol's position again, and a bot whose
+  position could not be closed or read started as if it were flat. Only a
+  symbol's first bot is cleared now, and every bot starts from the position the
+  venue holds. One whose position cannot be read is not started, and is tried
+  again; the log says why.
+- A bot start that failed after its fill stream had opened left the stream's two
+  tasks each spinning on a CPU core until `tikr` exited.
+- An error of a Binance futures request that could not be sent no longer holds
+  the signed URL.
 - Stopping a live bot now cancels the orders it placed that add exposure, which
   stayed on the book to fill with no bot running. This holds for `q`, Ctrl-C,
   SIGTERM (which used to kill `tikr` outright), a bot that ends or panics, one

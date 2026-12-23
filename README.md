@@ -245,6 +245,15 @@ cargo run --release --example run_spot -- \
 Auth lives in `.env` (gitignored). Use Ed25519 PEM for spot (mandatory) or HMAC
 for futures — see `.env.example`.
 
+Bots resume what the account holds. `--clear` starts from a clean slate instead,
+and it reaches the **whole futures account**, not only the configured bots:
+every open order is cancelled and every position closed, those you made by hand
+and on symbols outside the config included. It also wipes the config's session
+data, `bagboy`'s totals with it, so its hard cap starts again from zero. A
+cancel or close that fails is logged and the bots start all the same, so check
+the venue. On `futures-mainnet` without `TIKR_BINANCE_ENABLE_MAINNET=1` it is
+refused and nothing is touched.
+
 ### Stopping the bots
 
 `q` in the dashboard, Ctrl-C and SIGTERM stop `tikr`. Once a bot has stopped,

@@ -8,9 +8,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use rust_decimal::Decimal;
 use tikr_binance::BinanceClient;
+use tikr_core::Position;
 use tikr_paper::{
     BotHandle, CANCEL_BUDGET, InventoryBoostConfig, OwnOrders, PaperReport, close_at_market,
 };
@@ -78,13 +79,11 @@ pub struct SupervisorCtx {
     /// keeps the raw commission. Always provided so the supervisor
     /// doesn't need conditional plumbing.
     pub bnb_price_rx: watch::Receiver<Decimal>,
-    /// When `true`, the supervisor cancels all resting orders + flattens
-    /// any open position for this symbol on each spawn cycle, giving
-    /// the bot a clean slate. When `false` (default for `tikr` CLI),
-    /// the bot resumes against whatever live state exists — handy for
-    /// fast code-change / restart cycles without churning positions.
-    /// Rotation always sets this `true` because each rotation cycle
-    /// hands the slot to a different symbol with no shared history.
+    /// When `true`, the first bot starts on a cleared symbol: orders cancelled
+    /// and the position closed. A respawn never closes it. Either way a bot
+    /// starts from the position the venue holds. `false` (default for `tikr`
+    /// CLI) resumes the live state, for fast code-change / restart cycles
+    /// without churning positions.
     pub clear_on_start: bool,
 }
 
@@ -97,23 +96,28 @@ pub fn spawn_supervisor(
 ) -> JoinHandle<()> {
     let symbol_str = ctx.cfg.symbol.clone();
     let span = tracing::info_span!("bot", symbol = %symbol_str);
+    let reset = ctx.clear_on_start;
     let ctx = Arc::new(ctx);
-    let spawn = move || {
+    let spawn = move |reset| {
         let ctx = Arc::clone(&ctx);
-        async move { run_once(&ctx).await }
+        async move { run_once(&ctx, reset).await }
     };
-    tokio::spawn(supervise(symbol_str, shared_state, global_shutdown, spawn).instrument(span))
+    let supervisor = supervise(symbol_str, shared_state, global_shutdown, reset, spawn);
+    tokio::spawn(supervisor.instrument(span))
 }
 
 /// Keep `symbol_str`'s bot, built by `spawn`, running until global shutdown.
+/// With `reset`, `spawn` is told to clear the symbol until it has built a bot,
+/// and never after: a respawn must not close what that bot holds.
 async fn supervise<V, F, Fut>(
     symbol_str: String,
     shared_state: SharedBotState,
     mut global_shutdown: watch::Receiver<bool>,
+    mut reset: bool,
     mut spawn: F,
 ) where
     V: Venue,
-    F: FnMut() -> Fut,
+    F: FnMut(bool) -> Fut,
     Fut: Future<Output = Result<SpawnedBot<V>>>,
 {
     let mut attempt: u32 = 0;
@@ -155,7 +159,7 @@ async fn supervise<V, F, Fut>(
         // of the (shorter) exponential backoff, which would just re-hit
         // the limit.
         let mut rate_limit_delay_ms: Option<u64> = None;
-        let handle_result = spawn().await;
+        let handle_result = spawn(reset).await;
         match handle_result {
             Ok(SpawnedBot {
                 handle,
@@ -165,6 +169,7 @@ async fn supervise<V, F, Fut>(
                 own,
                 canceller,
             }) => {
+                reset = false;
                 // Backoff is reset only after the bot proves it's
                 // actually healthy (see below) — NOT just because it
                 // spawned. A bot that spawns and crashes within
@@ -238,7 +243,7 @@ async fn supervise<V, F, Fut>(
                 }
             }
             Err(e) => {
-                warn!("bot spawn failed: {e}");
+                warn!("bot spawn failed: {e:#}");
                 // Find a venue RateLimited anywhere in the error chain.
                 rate_limit_delay_ms =
                     e.chain()
@@ -341,26 +346,31 @@ fn decimals_from_tick(tick: tikr_core::Decimal) -> u32 {
     tick.normalize().scale()
 }
 
-/// One spawn cycle: build venue, subscribe fills, spawn bot.
-async fn run_once(ctx: &SupervisorCtx) -> Result<SpawnedBot> {
-    let symbol = venue::perp_symbol(&ctx.cfg.symbol);
-
-    // Reset uses a throwaway client so the run_with_resume venue can be
-    // moved into spawn_bot below. Skipped when clear_on_start is false
-    // (default for `tikr` CLI invocations) so a fast code-change /
-    // restart cycle doesn't churn the open position.
-    if ctx.clear_on_start {
+/// Clear `symbol` for a new bot, `subscribe` to its fills, and read the
+/// position it starts from, `None` when flat. With `reset` the orders are
+/// cancelled and the position is closed, as `--clear` asks; without it only the
+/// orders are cancelled. The position is read either way, as a close can fail.
+///
+/// # Errors
+///
+/// When `subscribe` fails, or the position cannot be read: a bot must not start
+/// as if flat.
+async fn ready_symbol<V, T, Fut>(
+    venue: &V,
+    symbol: &tikr_core::Symbol,
+    reset: bool,
+    min_notional: Option<Decimal>,
+    subscribe: impl FnOnce() -> Fut,
+) -> Result<(T, Option<Position>)>
+where
+    V: Venue,
+    Fut: Future<Output = Result<T>>,
+{
+    if reset {
         info!("startup reset (cancel + flatten) — --clear was set");
-        let reset_venue = venue::build_venue(
-            ctx.env,
-            &ctx.api_key,
-            &ctx.key_material,
-            &symbol,
-            ctx.leverage,
-        )
-        .await?;
-        reset_symbol_state(&reset_venue, &symbol).await;
-        drop(reset_venue);
+        if !reset_symbol_state(venue, symbol, min_notional).await {
+            warn!("startup reset failed — the bot starts from what is left");
+        }
     } else {
         // Always cancel pre-existing open orders even when resuming —
         // the strategy boots with an empty resting tracker and would
@@ -368,19 +378,30 @@ async fn run_once(ctx: &SupervisorCtx) -> Result<SpawnedBot> {
         // issued for orders it doesn't know about). Position is left
         // intact; only resting orders are wiped.
         info!("resuming live state — cancel-all orphan orders, position preserved");
-        let cancel_venue = venue::build_venue(
-            ctx.env,
-            &ctx.api_key,
-            &ctx.key_material,
-            &symbol,
-            ctx.leverage,
-        )
-        .await?;
-        if let Err(e) = cancel_venue.cancel_all(&symbol).await {
+        if let Err(e) = venue.cancel_all(symbol).await {
             warn!(error = ?e, "startup cancel_all failed (continuing)");
         }
-        drop(cancel_venue);
     }
+
+    // Subscribed after the reset, whose fills are not the bot's, and before the
+    // position is read, so that no later fill is missed.
+    info!("subscribing user data stream");
+    let stream = subscribe().await?;
+    // Without the position the strategy would think it flat while the venue
+    // holds inventory, over-quote, and its `max_position_usdt` cap would not
+    // engage.
+    let position = venue.position(symbol).await.context(
+        "position lookup failed: the position is unmanaged and its exits were just cancelled",
+    )?;
+    Ok((
+        stream,
+        (position.size.0 != Decimal::ZERO).then_some(position),
+    ))
+}
+
+/// One spawn cycle: build venue, clear the symbol, subscribe fills, spawn bot.
+async fn run_once(ctx: &SupervisorCtx, reset: bool) -> Result<SpawnedBot> {
+    let symbol = venue::perp_symbol(&ctx.cfg.symbol);
 
     info!("building venue for runner");
     let venue_for_run = venue::build_venue(
@@ -392,16 +413,18 @@ async fn run_once(ctx: &SupervisorCtx) -> Result<SpawnedBot> {
     )
     .await?;
 
-    info!("subscribing user data stream");
     let (us_shutdown_tx, us_shutdown_rx) = watch::channel(false);
-    let fill_rx = venue::subscribe_fills(
-        ctx.env,
-        &ctx.api_key,
-        ctx.key_material.clone(),
-        &symbol,
-        us_shutdown_rx,
-        Some(ctx.bnb_price_rx.clone()),
-    )
+    let min_notional = venue_for_run.min_notional(&symbol);
+    let (fill_rx, position) = ready_symbol(&venue_for_run, &symbol, reset, min_notional, || {
+        venue::subscribe_fills(
+            ctx.env,
+            &ctx.api_key,
+            ctx.key_material.clone(),
+            &symbol,
+            us_shutdown_rx,
+            Some(ctx.bnb_price_rx.clone()),
+        )
+    })
     .await?;
 
     // Seed the bot's order size from the live poller value (which is sized off
@@ -439,43 +462,14 @@ async fn run_once(ctx: &SupervisorCtx) -> Result<SpawnedBot> {
         ctx.bagger,
     )?;
 
-    // Resume path (--clear OFF): seed the strategy's local position
-    // tracker from the venue's positionRisk so the bot doesn't think
-    // it's flat while the venue still holds inherited inventory. Bug
-    // reported 2026-05-24: dashboard showed local position +0.0000 but
-    // unrealized +0.5384 because the local tracker was empty while
-    // Binance positionRisk reported a residual position from a prior
-    // bot incarnation. Without this seed, strategies would over-quote
-    // (they reason against the wrong inventory state) and `max_position
-    // _usdt` caps wouldn't engage.
-    if !ctx.clear_on_start {
-        match venue_for_run.position_risk(&symbol).await {
-            Ok(pr) if pr.position_amount != Decimal::ZERO => {
-                info!(
-                    size = %pr.position_amount,
-                    entry = %pr.entry_price,
-                    mark = %pr.mark_price,
-                    unreal = %pr.unrealized_profit,
-                    "seeding tracker from venue positionRisk (resume path)"
-                );
-                spec.runner_config.seed_position = Some(tikr_core::Position {
-                    symbol: spec.symbol.clone(),
-                    size: tikr_core::SignedSize(pr.position_amount),
-                    avg_entry: tikr_core::Price(pr.entry_price),
-                    realized_pnl: tikr_core::Notional(Decimal::ZERO),
-                });
-            }
-            Ok(_) => {
-                info!("venue position is flat — no tracker seed needed");
-            }
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "position_risk lookup failed — tracker starts flat (may desync if venue holds inventory)"
-                );
-            }
-        }
+    if let Some(position) = &position {
+        info!(
+            size = %position.size.0,
+            entry = %position.avg_entry.0,
+            "seeding tracker from the venue's position"
+        );
     }
+    spec.runner_config.seed_position = position;
 
     info!(strategy = %spec.strategy.label(), default_notional = %default_notional, "spawning bot");
     // LiqFade needs the `@forceOrder` mainnet stream. For other
@@ -529,12 +523,17 @@ async fn default_order_notional(venue: &BinanceClient, ctx: &SupervisorCtx) -> R
     Ok(balance.wallet_balance * ctx.order_balance_pct / Decimal::from(100))
 }
 
-/// Cancel resting orders and close any open position for `symbol`. Returns
-/// `true` only when the position is confirmed flat (or was already flat)
-/// afterward; `false` if a cancel/close step failed and the position may
-/// still be open — callers MUST NOT treat the symbol as safely retired when
-/// this returns `false` (see `flatten_symbols` in rampage.rs).
-pub(crate) async fn reset_symbol_state(venue: &BinanceClient, symbol: &tikr_core::Symbol) -> bool {
+/// Cancel resting orders and close any open position for `symbol`, one under
+/// `min_notional` at market. Returns `true` only when the position is confirmed
+/// flat (or was already flat) afterward; `false` if a cancel/close step failed
+/// and the position may still be open — callers MUST NOT treat the symbol as
+/// safely retired when this returns `false` (see `flatten_symbols` in
+/// rampage.rs).
+pub(crate) async fn reset_symbol_state<V: Venue>(
+    venue: &V,
+    symbol: &tikr_core::Symbol,
+    min_notional: Option<Decimal>,
+) -> bool {
     use rust_decimal::Decimal;
     use tikr_core::{Side, Size};
     use tracing::info;
@@ -554,7 +553,7 @@ pub(crate) async fn reset_symbol_state(venue: &BinanceClient, symbol: &tikr_core
             };
             let notional_approx = qty * pos.avg_entry.0;
             let avg_entry_known = pos.avg_entry.0 > Decimal::ZERO;
-            if let Some(min_n) = venue.min_notional(symbol)
+            if let Some(min_n) = min_notional
                 && avg_entry_known
                 && notional_approx < min_n
             {

@@ -1,7 +1,9 @@
 //! MEXC Spot REST endpoint wrappers.
 //!
 //! Base URL: `https://api.mexc.com`
-//! All write methods require `X-MEXC-APIKEY` header + signed query.
+//! All write methods require `X-MEXC-APIKEY` header + signed query. They are
+//! crate-private: write through [`MexcClient`](crate::MexcClient), which applies
+//! the mainnet gate.
 
 use reqwest::Client as HttpClient;
 use serde_json::Value;
@@ -10,6 +12,7 @@ use tikr_venue::VenueError;
 use tracing::info;
 use uuid::Uuid;
 
+use crate::gate::WritePermit;
 use crate::sign::append_signature;
 
 /// MEXC spot wallet balance for one asset.
@@ -129,7 +132,8 @@ fn check_response_impl(
 /// Endpoint: `POST /api/v3/order`
 /// Auth: API-key header + signed query.
 #[allow(clippy::too_many_arguments)]
-pub async fn place_limit_order(
+pub(crate) async fn place_limit_order(
+    _: WritePermit,
     http: &HttpClient,
     base_url: &str,
     api_key: &str,
@@ -193,7 +197,8 @@ pub async fn place_limit_order(
 /// Cancel an order by `origClientOrderId` on MEXC Spot.
 ///
 /// Endpoint: `DELETE /api/v3/order`
-pub async fn cancel_order(
+pub(crate) async fn cancel_order(
+    _: WritePermit,
     http: &HttpClient,
     base_url: &str,
     api_key: &str,
@@ -221,7 +226,8 @@ pub async fn cancel_order(
 /// Cancel all open orders for a symbol.
 ///
 /// Endpoint: `DELETE /api/v3/openOrders`
-pub async fn cancel_all_orders(
+pub(crate) async fn cancel_all_orders(
+    _: WritePermit,
     http: &HttpClient,
     base_url: &str,
     api_key: &str,

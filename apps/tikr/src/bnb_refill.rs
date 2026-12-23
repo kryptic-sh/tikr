@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rust_decimal::Decimal;
-use tikr_binance::{BinanceEnv, BinanceKeyMaterial};
+use tikr_binance::{BinanceClient, BinanceEnv, BinanceKeyMaterial};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
@@ -97,6 +97,10 @@ pub fn spawn_bnb_monitor(cfg: BnbMonitorConfig) {
             info!("bnb_refill: disabled in TOML (bnb_refill_enabled=false)");
             return;
         }
+        if let Err(e) = cfg.env.check_write_gate() {
+            warn!(error = %e, "bnb_refill: off, no BNB is bought");
+            return;
+        }
         info!(
             min_usdt = %cfg.min_balance_usdt,
             target_usdt = %cfg.target_balance_usdt,
@@ -104,6 +108,12 @@ pub fn spawn_bnb_monitor(cfg: BnbMonitorConfig) {
         );
         let http = reqwest::Client::new();
         let base_url = cfg.env.rest_base_url();
+        // The convert goes through a client, which applies the mainnet gate.
+        let account = BinanceClient::for_account(
+            cfg.env,
+            cfg.api_key.clone(),
+            cfg.key_material.as_ref().clone(),
+        );
         let mut shutdown = cfg.shutdown;
         let mut last_convert: Option<Instant> = None;
         loop {
@@ -149,16 +159,9 @@ pub fn spawn_bnb_monitor(cfg: BnbMonitorConfig) {
                                 from_asset = %cfg.margin_asset,
                                 "BNB low — auto-converting margin asset→BNB on futures (live read)"
                             );
-                            match tikr_binance::futs::convert_futures(
-                                &http,
-                                base_url,
-                                &cfg.api_key,
-                                &cfg.key_material,
-                                &cfg.margin_asset,
-                                "BNB",
-                                &from_amount,
-                            )
-                            .await
+                            match account
+                                .convert(&cfg.margin_asset, "BNB", &from_amount)
+                                .await
                             {
                                 Ok(bnb_received) => {
                                     last_convert = Some(Instant::now());

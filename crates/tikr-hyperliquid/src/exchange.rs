@@ -1135,28 +1135,34 @@ mod tests {
         assert!(!is_idempotent_cancel("insufficient margin"));
     }
 
-    /// Without TIKR_HL_ENABLE_MAINNET=1, mainnet ExchangeClient must refuse writes.
-    ///
-    /// We test the gate logic directly (without constructing ExchangeClient,
-    /// which requires a network fetch). The gate is isolated in `check_mainnet_gate`.
-    #[test]
-    fn mainnet_writes_refused_without_env_flag() {
-        // Simulate mainnet + flag NOT set.
-        let is_mainnet = true;
-        let mainnet_writes_enabled = false; // env var not set
+    /// Every signed write of a mainnet client with the gate closed is refused
+    /// before it sends anything: nothing listens on the url.
+    #[tokio::test]
+    async fn a_closed_mainnet_gate_refuses_every_write() {
+        let mut client = unknown_tests::client("http://127.0.0.1:9".into());
+        client.is_mainnet = true;
+        client.mainnet_writes_enabled = false;
+        let (id, one) = (QuoteId::new(), Size(Decimal::ONE));
 
-        let gate_err = if is_mainnet && !mainnet_writes_enabled {
-            Err::<(), VenueError>(VenueError::Rejected {
-                reason: "mainnet writes disabled — set TIKR_HL_ENABLE_MAINNET=1".into(),
-            })
-        } else {
-            Ok(())
-        };
+        let results = [
+            client
+                .place_order("BTC", Price(Decimal::ONE), one, true, id, false, "Alo")
+                .await
+                .map(|_| ()),
+            client.cancel_order("BTC", 7).await,
+            client.cancel_resting_order("BTC", 7).await,
+            client.cancel_all("BTC").await,
+            client.update_leverage("BTC", 1).await,
+            client.cancel_by_oid_raw(7).await,
+            client.cancel_by_cloid_raw("0x07").await,
+        ];
 
-        assert!(
-            matches!(gate_err, Err(VenueError::Rejected { .. })),
-            "expected Rejected when mainnet writes disabled"
-        );
+        for result in results {
+            assert!(
+                matches!(&result, Err(VenueError::Rejected { reason }) if reason.contains("mainnet writes disabled")),
+                "{result:?}"
+            );
+        }
     }
 
     /// userEvents fill mapping must not claim is_full — Hyperliquid does

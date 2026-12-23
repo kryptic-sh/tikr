@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use rust_decimal::Decimal;
-use tikr_binance::{BinanceEnv, BinanceKeyMaterial};
+use tikr_binance::{BinanceClient, BinanceEnv, BinanceKeyMaterial};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -575,17 +575,12 @@ pub fn spawn_rampage_manager(
                             // Convert FROM the account's margin asset (USDC/USDT),
                             // not a hard-coded "USDT" — a USDC account holds no
                             // USDT, so the accept would otherwise always fail.
-                            match tikr_binance::futs::convert_futures(
-                                &http,
-                                account.env.rest_base_url(),
-                                &account.api_key,
-                                &account.key_material,
-                                &cfg.quote_asset,
-                                "BNB",
-                                &from_amount,
-                            )
-                            .await
-                            {
+                            let client = BinanceClient::for_account(
+                                account.env,
+                                account.api_key.clone(),
+                                account.key_material.as_ref().clone(),
+                            );
+                            match client.convert(&cfg.quote_asset, "BNB", &from_amount).await {
                                 Ok(bnb_received) => info!(
                                     symbol = %symbol,
                                     profit = %final_net.round_dp(4),
@@ -770,7 +765,7 @@ async fn flatten_symbols(
                 // Propagate an actual close failure (cancel_all / market /
                 // limit close all failed silently before this) — the caller
                 // must NOT bank a bot whose position may still be open.
-                if !reset_symbol_state(&v, &symbol).await {
+                if !reset_symbol_state(&v, &symbol, v.min_notional(&symbol)).await {
                     warn!(
                         symbol = symbol_str,
                         "rampage: cancel/close failed during flatten — position may still be open"

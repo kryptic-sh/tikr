@@ -11,8 +11,11 @@
 //!
 //! Mainnet write gate: `TIKR_MEXC_ENABLE_MAINNET=1` (mirrors the
 //! Binance convention so accidental real-money trades require an
-//! explicit env flip).
+//! explicit env flip). Writes go through [`MexcClient`] only: the write
+//! functions of [`spot`] are crate-private and each takes a permit that only the
+//! gate makes.
 
+mod gate;
 pub mod sign;
 pub mod spot;
 
@@ -81,13 +84,8 @@ impl MexcClient {
     }
 
     /// Refuse write calls when mainnet writes are disabled.
-    fn check_mainnet_gate(&self) -> Result<(), VenueError> {
-        if !self.mainnet_writes_enabled {
-            return Err(VenueError::Rejected {
-                reason: "mainnet writes disabled — set TIKR_MEXC_ENABLE_MAINNET=1".into(),
-            });
-        }
-        Ok(())
+    fn check_mainnet_gate(&self) -> Result<gate::WritePermit, VenueError> {
+        gate::permit(self.mainnet_writes_enabled)
     }
 
     pub async fn place_limit_buy(
@@ -97,8 +95,9 @@ impl MexcClient {
         quantity: &str,
         client_order_id: &str,
     ) -> Result<QuoteId, VenueError> {
-        self.check_mainnet_gate()?;
+        let permit = self.check_mainnet_gate()?;
         spot::place_limit_order(
+            permit,
             &self.http,
             &self.base_url,
             &self.api_key,
@@ -117,8 +116,9 @@ impl MexcClient {
         symbol: &str,
         client_order_id: &str,
     ) -> Result<(), VenueError> {
-        self.check_mainnet_gate()?;
+        let permit = self.check_mainnet_gate()?;
         spot::cancel_order(
+            permit,
             &self.http,
             &self.base_url,
             &self.api_key,
@@ -130,8 +130,9 @@ impl MexcClient {
     }
 
     pub async fn cancel_all(&self, symbol: &str) -> Result<(), VenueError> {
-        self.check_mainnet_gate()?;
+        let permit = self.check_mainnet_gate()?;
         spot::cancel_all_orders(
+            permit,
             &self.http,
             &self.base_url,
             &self.api_key,

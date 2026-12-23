@@ -73,17 +73,16 @@ no Binance spot path. `bagboy` trades MEXC spot.
     still land.
 - **Unknown outcomes: what is not covered.** (2026-12-23.) MEXC, which `bagboy`
   trades, and Bybit still report a timeout as `Network` and a 5xx as refused.
-  The `convert` calls (BNB refill, rampage's profit) do not tell an unknown
-  outcome from a failure. Spot has no `order_status`, so an unknown spot
-  placement ends in a cancel-all (the live bot cannot reach spot). The
-  Hyperliquid adapter puts no expiry on its actions, so one may land after
-  `LANDING_WINDOW`, the window taken from Binance's `recvWindow`. Unanswered
-  orders are kept in memory only, and a stopping bot does not wait for them.
-  Giving up on a lookup cancels all and sends one exit of the mirror again, so
-  of a ladder of exits one is kept, and the rest of the position has no exit.
-  Where no order on that side has the reduce-only flag in the mirror (a strategy
-  that does not set it, or an order the reconciliation imported, as `OpenOrder`
-  carries none), the first one is kept, which can be an entry.
+  Spot has no `order_status`, so an unknown spot placement ends in a cancel-all
+  (the live bot cannot reach spot). The Hyperliquid adapter puts no expiry on
+  its actions, so one may land after `LANDING_WINDOW`, the window taken from
+  Binance's `recvWindow`. Unanswered orders are kept in memory only, and a
+  stopping bot does not wait for them. Giving up on a lookup cancels all and
+  sends one exit of the mirror again, so of a ladder of exits one is kept, and
+  the rest of the position has no exit. Where no order on that side has the
+  reduce-only flag in the mirror (a strategy that does not set it, or an order
+  the reconciliation imported, as `OpenOrder` carries none), the first one is
+  kept, which can be an entry.
 - **Held exits: what is not covered.** (2026-12-23.) One resting exit is held,
   so of a ladder of exits lost together only the one nearest the market is sent
   again, and the rest of the position has no exit. The exits of a batch behind a
@@ -354,39 +353,21 @@ no Binance spot path. `bagboy` trades MEXC spot.
   client (`client.rs`), Bybit's (public data only) and the one `subscribe_fills`
   builds in `apps/tikr/src/venue.rs` set none. MEXC's and Binance's REST clients
   do.
-- **Some Binance writes skip the mainnet gate.** (2026-12-23.)
-  `check_mainnet_gate` is a method of `BinanceClient`, and the free functions in
-  `tikr_binance::futs` do not call it. With `env = "futures-mainnet"`, keys and
-  no `TIKR_BINANCE_ENABLE_MAINNET=1`, two callers in `apps/tikr` still write.
-  - `--clear` needs nothing more. The cancel pass of
-    `flatten_all_open_positions` cancels all open futures orders, while the
-    closes that follow are refused, so positions stay open without their resting
-    orders.
-  - The BNB auto-refill (`bnb_refill::spawn_bnb_monitor`) also needs
-    `bnb_refill_enabled = true` (off by default, on in the root `config.toml`),
-    BNB-pays-fees on, and a BNB value below `bnb_min_balance_usdt`. Each convert
-    is capped at `bnb_target_balance_usdt`.
-  - Rampage's retire profit-to-BNB convert is ungated too, but cannot run with
-    the gate closed: the gated flatten before it fails and the loop hits
-    `continue`.
-- **Two gate tests cannot fail when the gate breaks.** (2026-12-23.)
-  `mainnet_gate_refuses_without_flag` in `tikr-binance` and
-  `mainnet_writes_refused_without_env_flag` in
-  `crates/tikr-hyperliquid/src/exchange.rs` rebuild the condition locally.
-  `mainnet_gate_refuses_when_disabled` in `tikr-mexc` calls the real gate.
+- **`--clear` goes on after a failure.** (2026-12-24.) Read. The session data is
+  wiped first. If the open orders cannot be listed, the account-wide cancel is
+  skipped; if the positions cannot be listed, the flatten is; a failed cancel or
+  close leaves what it was for. Each is a warning and the bots start, a fixed
+  bot trying its own symbol once more.
 - **Bots start with no position cap.** With `order_balance_pct = "0"` (the root
   `config.toml`), or on a USDC account, `default_order_notional` in
   `supervisor.rs` gives zero until the first account poll, and a position cap of
   zero means no cap. It reads `futures_balance("USDT")` whatever the account's
   margin asset.
-- **Request errors carry secrets.** `network_err` in `futs` and Binance `spot`
-  keeps the text of `reqwest::Error`, which ends with the request URL, signature
-  included. `keepalive_listen_key` does the same with the listen key, which
-  lasts 60 minutes, and its error is logged. MEXC's `network_err` does it with
-  signed URLs, and `bagboy` logs them. Read in the reqwest source.
-- **`--clear --check` deletes the session data.** `main` in `apps/tikr` removes
-  the session directory before it reaches the `--check` exit. The directory
-  holds `bagboy`'s cumulative totals, so its hard cap starts again.
+- **Request errors carry secrets.** `network_err` in Binance `spot` keeps the
+  text of `reqwest::Error`, which ends with the request URL, signature included.
+  `keepalive_listen_key` does the same with the listen key, which lasts 60
+  minutes, and its error is logged. MEXC's `network_err` does it with signed
+  URLs, and `bagboy` logs them. Read in the reqwest source.
 
 ## Small defects
 

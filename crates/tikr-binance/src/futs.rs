@@ -4,13 +4,15 @@
 //! Base URL: futures testnet `https://testnet.binancefuture.com` or
 //!           futures mainnet `https://fapi.binance.com`.
 //!
-//! Write methods require auth (api-key header + signed query).
+//! Write methods require auth (api-key header + signed query). They are
+//! crate-private and pass the mainnet gate: write through
+//! [`BinanceClient`](crate::BinanceClient).
 //! `GET /fapi/v1/exchangeInfo` is public (no auth).
 //!
 //! ## Leverage
 //!
-//! Call [`update_leverage`] once at startup with `leverage=1` to ensure
-//! 1x cross-margin leverage. One-way position mode is assumed (no `positionSide`
+//! [`BinanceClient`](crate::BinanceClient) sets the leverage once at
+//! startup, cross-margin. One-way position mode is assumed (no `positionSide`
 //! param). Hedge mode requires changes to order placement (out of scope v0).
 
 use reqwest::Client as HttpClient;
@@ -23,6 +25,7 @@ use uuid::Uuid;
 use crate::amend::still_resting;
 use crate::errors::{is_cancel_idempotent, parse_binance_error_code};
 use crate::exchange_info::ExchangeInfoResponse;
+use crate::gate::WritePermit;
 use crate::http::{read_json, read_typed};
 use crate::outcome::{send_err, unknown};
 use crate::sign::{BinanceKeyMaterial, append_auth_dispatch};
@@ -115,7 +118,8 @@ fn limit_order_params(
 ///
 /// Returns `QuoteId` derived from the venue-assigned `orderId`.
 #[allow(clippy::too_many_arguments)]
-pub async fn place_order(
+pub(crate) async fn place_order(
+    _: WritePermit,
     http: &HttpClient,
     base_url: &str,
     api_key: &str,
@@ -180,7 +184,8 @@ pub async fn place_order(
 /// from the MIN_NOTIONAL filter; GTX makes it a maker order (rejected if it
 /// would cross). Used by the take-profit to lock in part of a winning bag.
 #[allow(clippy::too_many_arguments)]
-pub async fn place_reduce_only_limit(
+pub(crate) async fn place_reduce_only_limit(
+    _: WritePermit,
     http: &HttpClient,
     base_url: &str,
     api_key: &str,
@@ -237,7 +242,12 @@ pub async fn place_reduce_only_limit(
 /// Auth: API-key header + signed query.
 ///
 /// Returns `QuoteId` derived from the venue-assigned `orderId`.
-pub async fn place_market_order(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the permit, the request's client and account, and one per order field"
+)]
+pub(crate) async fn place_market_order(
+    _: WritePermit,
     http: &HttpClient,
     base_url: &str,
     api_key: &str,
@@ -295,7 +305,7 @@ pub async fn place_market_order(
 
 /// One leg of a batch placement. Price/quantity are pre-rounded + formatted
 /// by the caller (the `Venue` impl), mirroring [`place_order`].
-pub struct BatchOrderReq<'a> {
+pub(crate) struct BatchOrderReq<'a> {
     /// Order side.
     pub side: Side,
     /// Pre-rounded, wire-formatted limit price.
@@ -386,7 +396,8 @@ fn parse_place_element(el: &Value) -> Result<QuoteId, VenueError> {
 /// succeed (HTTP 200) while individual legs are rejected (each element carries
 /// its own `{code,msg}`). A request-level failure (auth, rate-limit, malformed)
 /// returns `Err` for the whole call.
-pub async fn place_batch_orders(
+pub(crate) async fn place_batch_orders(
+    _: WritePermit,
     http: &HttpClient,
     base_url: &str,
     api_key: &str,
@@ -448,7 +459,8 @@ fn parse_cancel_element(el: &Value) -> Result<(), VenueError> {
 /// belong to `symbol`. Returns one `Result` per input id, in input order;
 /// `-2011`/`-2013` (already gone) map to `Ok(())` per element. A request-level
 /// failure returns `Err` for the whole call.
-pub async fn cancel_batch_orders(
+pub(crate) async fn cancel_batch_orders(
+    _: WritePermit,
     http: &HttpClient,
     base_url: &str,
     api_key: &str,
@@ -520,7 +532,8 @@ pub async fn cancel_batch_orders(
 /// order no longer rests: returns [`VenueError::UnknownQuote`]. On other
 /// errors: propagates `VenueError`.
 #[allow(clippy::too_many_arguments)]
-pub async fn modify_order(
+pub(crate) async fn modify_order(
+    _: WritePermit,
     http: &HttpClient,
     base_url: &str,
     api_key: &str,
@@ -641,7 +654,8 @@ fn parse_modify_element(el: &Value) -> Result<QuoteId, VenueError> {
 ///
 /// A request-level failure (auth / rate-limit / malformed) returns a
 /// single top-level `Err` for the whole call.
-pub async fn modify_batch_orders(
+pub(crate) async fn modify_batch_orders(
+    _: WritePermit,
     http: &HttpClient,
     base_url: &str,
     api_key: &str,
@@ -685,7 +699,8 @@ pub async fn modify_batch_orders(
 ///
 /// Endpoint: `DELETE /fapi/v1/order`
 /// Idempotent: `-2011` and `-2013` → `Ok(())`.
-pub async fn cancel_order(
+pub(crate) async fn cancel_order(
+    _: WritePermit,
     http: &HttpClient,
     base_url: &str,
     api_key: &str,
@@ -727,7 +742,8 @@ pub async fn cancel_order(
 /// Cancel all open orders for `symbol` on Futures.
 ///
 /// Endpoint: `DELETE /fapi/v1/allOpenOrders`
-pub async fn cancel_all_orders(
+pub(crate) async fn cancel_all_orders(
+    _: WritePermit,
     http: &HttpClient,
     base_url: &str,
     api_key: &str,
@@ -767,7 +783,8 @@ pub async fn cancel_all_orders(
 ///
 /// Endpoint: `POST /fapi/v1/leverage`
 /// Called once at construction to enforce 1x cross-margin leverage.
-pub async fn update_leverage(
+pub(crate) async fn update_leverage(
+    _: WritePermit,
     http: &HttpClient,
     base_url: &str,
     api_key: &str,
@@ -1965,18 +1982,18 @@ pub async fn get_fee_burn_status(
 /// top up BNB for fee payment directly on the futures wallet — no spot leg or
 /// transfer needed.
 #[derive(Debug, Clone)]
-pub struct ConvertQuote {
+struct ConvertQuote {
     /// Opaque quote id to pass to [`convert_accept_quote`].
-    pub quote_id: String,
+    quote_id: String,
     /// `to_asset` amount this quote yields for the requested `from_amount`.
-    pub to_amount: tikr_core::Decimal,
+    to_amount: tikr_core::Decimal,
 }
 
 /// Request a Futures Convert quote: `from_amount` of `from_asset` → `to_asset`.
 ///
 /// Endpoint: `POST /fapi/v1/convert/getQuote` (signed). The returned quote is
 /// valid briefly and must be accepted via [`convert_accept_quote`].
-pub async fn convert_get_quote(
+async fn convert_get_quote(
     http: &HttpClient,
     base_url: &str,
     api_key: &str,
@@ -2031,8 +2048,10 @@ pub async fn convert_get_quote(
 ///
 /// Endpoint: `POST /fapi/v1/convert/acceptQuote` (signed). A returned
 /// `orderStatus` of `FAIL` is surfaced as an error; `PROCESS` / `ACCEPT_SUCCESS`
-/// / `SUCCESS` are treated as accepted.
-pub async fn convert_accept_quote(
+/// / `SUCCESS` are treated as accepted. With no answer the outcome is
+/// [`VenueError::Unknown`]: the convert may have happened.
+async fn convert_accept_quote(
+    _: WritePermit,
     http: &HttpClient,
     base_url: &str,
     api_key: &str,
@@ -2047,7 +2066,7 @@ pub async fn convert_accept_quote(
         .header("X-MBX-APIKEY", api_key)
         .send()
         .await
-        .map_err(network_err)?;
+        .map_err(send_err)?;
     let body: Value = read_json(resp).await?;
     if let Some(e) = try_parse_error(&body) {
         return Err(e);
@@ -2064,7 +2083,12 @@ pub async fn convert_accept_quote(
 
 /// Convert `from_amount` of `from_asset` into `to_asset` on the futures wallet
 /// (quote + accept in one call). Returns the quoted `to_asset` amount.
-pub async fn convert_futures(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the permit, the request's client and account, and the convert's three"
+)]
+pub(crate) async fn convert_futures(
+    permit: WritePermit,
     http: &HttpClient,
     base_url: &str,
     api_key: &str,
@@ -2083,7 +2107,15 @@ pub async fn convert_futures(
         from_amount,
     )
     .await?;
-    convert_accept_quote(http, base_url, api_key, key_material, &quote.quote_id).await?;
+    convert_accept_quote(
+        permit,
+        http,
+        base_url,
+        api_key,
+        key_material,
+        &quote.quote_id,
+    )
+    .await?;
     Ok(quote.to_amount)
 }
 
@@ -2157,7 +2189,8 @@ fn try_parse_error(body: &Value) -> Option<VenueError> {
 }
 
 pub(crate) fn network_err(e: reqwest::Error) -> VenueError {
-    VenueError::Network(std::io::Error::other(e.to_string()))
+    // The URL of a signed request carries the signature.
+    VenueError::Network(std::io::Error::other(e.without_url()))
 }
 
 #[cfg(test)]
