@@ -23,7 +23,12 @@
 //! shift until adverse drift starts firing.
 
 use std::collections::VecDeque;
-use tikr_core::{Decimal, Price, Side, Timestamp};
+use tikr_core::{
+    Decimal,
+    Price,
+    Side,
+    Timestamp,
+};
 
 /// One fill awaiting its post-fill snapshot.
 #[derive(Debug, Clone, Copy)]

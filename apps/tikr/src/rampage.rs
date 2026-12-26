@@ -19,24 +19,53 @@
 //! abort+reap, `flatten_symbols`, and graceful global-shutdown that leaves
 //! positions intact.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::collections::{
+    HashMap,
+    HashSet,
+};
+use std::sync::{
+    Arc,
+    RwLock,
+};
 use std::time::Duration;
 
 use futures::StreamExt;
 use rust_decimal::Decimal;
-use tikr_binance::{BinanceClient, BinanceEnv, BinanceKeyMaterial};
+use tikr_binance::{
+    BinanceClient,
+    BinanceEnv,
+    BinanceKeyMaterial,
+};
 use tikr_paper::PositionCap;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tracing::{info, warn};
+use tracing::{
+    info,
+    warn,
+};
 
 use crate::config::{
-    AsParams, BotConfig, FlatMmParams, GlftParams, RampageConfig, RampageStrategy, ScoreMode,
-    TideParams, WaveParams,
+    AsParams,
+    BotConfig,
+    FlatMmParams,
+    GlftParams,
+    RampageConfig,
+    RampageStrategy,
+    ScoreMode,
+    TideParams,
+    WaveParams,
 };
-use crate::state::{BotStatus, BotView, SharedBotState};
-use crate::supervisor::{STOP_BUDGET, SupervisorCtx, reset_symbol_state, spawn_supervisor};
+use crate::state::{
+    BotStatus,
+    BotView,
+    SharedBotState,
+};
+use crate::supervisor::{
+    STOP_BUDGET,
+    SupervisorCtx,
+    reset_symbol_state,
+    spawn_supervisor,
+};
 use crate::venue;
 
 /// Recheck cycles a rotated-out (off) bot lingers in the dashboard before its
@@ -1136,7 +1165,10 @@ fn spawn_one_bot(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{
+        AtomicBool,
+        Ordering,
+    };
 
     use super::*;
 

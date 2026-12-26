@@ -46,19 +46,46 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use tikr_core::{
-    Asset, Decimal, Fill, MarketKind, Notional, Price, QuoteId, Side, Size, Timestamp,
+    Asset,
+    Decimal,
+    Fill,
+    MarketKind,
+    Notional,
+    Price,
+    QuoteId,
+    Side,
+    Size,
+    Timestamp,
 };
 use tikr_venue::VenueError;
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, mpsc, watch};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
-use tracing::{Instrument, debug, info, warn};
+use tokio::sync::{
+    Mutex,
+    mpsc,
+    watch,
+};
+use tokio_tungstenite::{
+    MaybeTlsStream,
+    WebSocketStream,
+    connect_async,
+    tungstenite::Message,
+};
+use tracing::{
+    Instrument,
+    debug,
+    info,
+    warn,
+};
 use uuid::Uuid;
 
 use crate::BinanceEnv;
 use crate::errors::code_and_msg;
 use crate::http::network_err;
-use crate::sign::{BinanceKeyMaterial, sign_query_ed25519, timestamp_ms};
+use crate::sign::{
+    BinanceKeyMaterial,
+    sign_query_ed25519,
+    timestamp_ms,
+};
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -1497,7 +1524,12 @@ mod tests {
         );
     }
 
-    use crate::outcome::tests::{Reply, listener, shown, ws_replying};
+    use crate::outcome::tests::{
+        Reply,
+        listener,
+        shown,
+        ws_replying,
+    };
 
     /// Made up, and what no error or log line may hold any part of.
     const LISTEN_KEY: &str = "MadeUpListenKey0123456789abcdefghij";

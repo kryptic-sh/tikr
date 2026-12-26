@@ -7,7 +7,10 @@
 //! [`rust_decimal::Decimal::from_str_exact`] in [`crate::mapping`] to avoid
 //! float drift.
 
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize,
+    Serialize,
+};
 
 // ---------------------------------------------------------------------------
 // WebSocket push: l2Book

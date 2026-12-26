@@ -6,10 +6,23 @@
 //! absent and cancels orders that have drifted outside the re-centered
 //! target lattice.
 
-use tikr_core::{Decimal, MarketEvent, Price, QuoteKind, Side, Size, Symbol, TimeInForce};
+use tikr_core::{
+    Decimal,
+    MarketEvent,
+    Price,
+    QuoteKind,
+    Side,
+    Size,
+    Symbol,
+    TimeInForce,
+};
 use tikr_venue::QuoteIntent;
 
-use crate::{Action, Strategy, StrategyContext};
+use crate::{
+    Action,
+    Strategy,
+    StrategyContext,
+};
 
 /// Configuration for [`Tide`].
 #[derive(Debug, Clone)]
@@ -344,7 +357,15 @@ impl Strategy for Tide {
 mod tests {
     use super::*;
     use tikr_core::{
-        Asset, Fill, Level, MarketKind, Notional, Position, SignedSize, Snapshot, Timestamp,
+        Asset,
+        Fill,
+        Level,
+        MarketKind,
+        Notional,
+        Position,
+        SignedSize,
+        Snapshot,
+        Timestamp,
         VenueId,
     };
     use tikr_venue::QuoteId;

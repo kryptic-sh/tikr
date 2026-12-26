@@ -13,15 +13,31 @@
 //! `m=false` → taker is the buyer (taker_side = Bid).
 
 use futures::SinkExt;
-use futures::stream::{BoxStream, StreamExt};
+use futures::stream::{
+    BoxStream,
+    StreamExt,
+};
 use serde::Deserialize;
 use std::str::FromStr;
 use std::time::Duration;
-use tikr_core::{Decimal, MarketEvent, Price, Side, Size, Symbol, Timestamp};
+use tikr_core::{
+    Decimal,
+    MarketEvent,
+    Price,
+    Side,
+    Size,
+    Symbol,
+    Timestamp,
+};
 use tikr_venue::VenueError;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    MaybeTlsStream,
+    WebSocketStream,
+    connect_async,
+    tungstenite::Message,
+};
 use tracing::warn;
 
 use crate::BinanceEnv;
@@ -180,7 +196,11 @@ pub fn parse_agg_trade_frame(txt: &str, symbol: &Symbol) -> Option<MarketEvent> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tikr_core::{Asset, MarketKind, VenueId};
+    use tikr_core::{
+        Asset,
+        MarketKind,
+        VenueId,
+    };
 
     fn sym() -> Symbol {
         Symbol {

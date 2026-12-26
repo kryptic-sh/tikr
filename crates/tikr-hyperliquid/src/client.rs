@@ -8,9 +8,21 @@ use crate::exchange::quote_id_from_oid;
 use crate::mapping::*;
 use crate::messages::*;
 use reqwest::Client as HttpClient;
-use serde_json::{Value, json};
-use tikr_core::{Fill, Position, Snapshot, Symbol};
-use tikr_venue::{OpenOrder, OrderState, VenueError};
+use serde_json::{
+    Value,
+    json,
+};
+use tikr_core::{
+    Fill,
+    Position,
+    Snapshot,
+    Symbol,
+};
+use tikr_venue::{
+    OpenOrder,
+    OrderState,
+    VenueError,
+};
 
 pub(crate) struct HyperliquidClient {
     http: HttpClient,
@@ -190,7 +202,10 @@ fn internal_err(e: reqwest::Error) -> VenueError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exchange::unknown_tests::{Reply, listener};
+    use crate::exchange::unknown_tests::{
+        Reply,
+        listener,
+    };
     use std::time::Duration;
 
     #[tokio::test]

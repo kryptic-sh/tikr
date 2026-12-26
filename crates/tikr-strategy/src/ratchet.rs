@@ -42,10 +42,24 @@
 
 use std::collections::VecDeque;
 
-use tikr_core::{Decimal, Fill, MarketEvent, Price, QuoteKind, Side, Size, Symbol, TimeInForce};
+use tikr_core::{
+    Decimal,
+    Fill,
+    MarketEvent,
+    Price,
+    QuoteKind,
+    Side,
+    Size,
+    Symbol,
+    TimeInForce,
+};
 use tikr_venue::QuoteIntent;
 
-use crate::{Action, Strategy, StrategyContext};
+use crate::{
+    Action,
+    Strategy,
+    StrategyContext,
+};
 
 /// Configuration for [`Ratchet`].
 #[derive(Debug, Clone)]
@@ -820,7 +834,15 @@ fn round_down_to_step(raw: Decimal, step: Decimal) -> Decimal {
 mod tests {
     use super::*;
     use tikr_core::{
-        Asset, Level, MarketKind, Notional, Position, SignedSize, Snapshot, Timestamp, VenueId,
+        Asset,
+        Level,
+        MarketKind,
+        Notional,
+        Position,
+        SignedSize,
+        Snapshot,
+        Timestamp,
+        VenueId,
     };
 
     fn sym() -> Symbol {

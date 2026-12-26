@@ -18,16 +18,36 @@
 //! backoff from 1 s to 30 s. No keepalive needed (public stream).
 
 use futures::SinkExt;
-use futures::stream::{BoxStream, StreamExt};
+use futures::stream::{
+    BoxStream,
+    StreamExt,
+};
 use serde::Deserialize;
 use std::str::FromStr;
 use std::time::Duration;
-use tikr_core::{Decimal, Level, MarketEvent, Price, Size, Snapshot, Symbol, Timestamp};
+use tikr_core::{
+    Decimal,
+    Level,
+    MarketEvent,
+    Price,
+    Size,
+    Snapshot,
+    Symbol,
+    Timestamp,
+};
 use tikr_venue::VenueError;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
-use tracing::{debug, warn};
+use tokio_tungstenite::{
+    MaybeTlsStream,
+    WebSocketStream,
+    connect_async,
+    tungstenite::Message,
+};
+use tracing::{
+    debug,
+    warn,
+};
 
 use crate::BinanceEnv;
 
@@ -244,7 +264,11 @@ fn now_ns() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tikr_core::{Asset, MarketKind, VenueId};
+    use tikr_core::{
+        Asset,
+        MarketKind,
+        VenueId,
+    };
 
     fn test_symbol() -> Symbol {
         Symbol {

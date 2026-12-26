@@ -14,7 +14,10 @@
 //! checks [`is_cancel_idempotent`]).
 
 use serde_json::Value;
-use tikr_venue::{VenueError, quotable};
+use tikr_venue::{
+    VenueError,
+    quotable,
+};
 
 /// The code and message of an `error` object, for an error to hold.
 pub(crate) fn code_and_msg(error: &Value) -> String {

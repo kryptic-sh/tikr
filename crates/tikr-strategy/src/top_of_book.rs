@@ -25,10 +25,22 @@
 //! - Target price moved by ≥ 1 tick on either side (book OR position change)
 //! - `min_requote_interval_ms` elapsed (forced refresh)
 
-use tikr_core::{Decimal, MarketEvent, Position, Price, Size, Snapshot, Timestamp};
+use tikr_core::{
+    Decimal,
+    MarketEvent,
+    Position,
+    Price,
+    Size,
+    Snapshot,
+    Timestamp,
+};
 
 use crate::{
-    Action, Strategy, StrategyContext, inventory_skew_price, post_only_pair,
+    Action,
+    Strategy,
+    StrategyContext,
+    inventory_skew_price,
+    post_only_pair,
     should_requote_on_tick_drift,
 };
 
@@ -235,7 +247,15 @@ impl Strategy for TopOfBook {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tikr_core::{Asset, Level, MarketKind, Position, SignedSize, Symbol, VenueId};
+    use tikr_core::{
+        Asset,
+        Level,
+        MarketKind,
+        Position,
+        SignedSize,
+        Symbol,
+        VenueId,
+    };
 
     fn sym() -> Symbol {
         Symbol {

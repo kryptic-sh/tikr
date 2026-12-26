@@ -58,39 +58,135 @@ pub mod volatility;
 pub mod volley;
 pub mod wave;
 
-pub use avellaneda_stoikov::{AvellanedaStoikov, AvellanedaStoikovConfig};
-pub use flat_mm::{FlatMm, FlatMmConfig};
-pub use glft::{Glft, GlftConfig};
-pub use hawk::{Hawk, HawkConfig};
-pub use hydra::{Hydra, HydraConfig};
-pub use joker::{Joker, JokerConfig};
-pub use keel::{Keel, KeelConfig, KeelMode};
-pub use ladder_reentry::{LadderReentry, LadderReentryConfig};
-pub use layered_grid::{LayeredGrid, LayeredGridConfig};
-pub use liq_fade::{LiqFade, LiqFadeConfig};
-pub use mantis::{Mantis, MantisConfig};
-pub use micro_mean_reversion::{MicroMeanReversion, MicroMeanReversionConfig};
-pub use micro_price::{MicroPrice, MicroPriceConfig};
-pub use ratchet::{Ratchet, RatchetConfig};
-pub use rebalance::{Rebalance, RebalanceConfig};
-pub use rsi_mr::{RsiMr, RsiMrConfig};
-pub use simple_gap::{SimpleGap, SimpleGapConfig};
-pub use spread_scalp::{SpreadScalp, SpreadScalpConfig};
-pub use spread_scalp_old::{SpreadScalpOld, SpreadScalpOldConfig};
-pub use static_grid::{StaticGrid, StaticGridConfig};
-pub use strangler::{Strangler, StranglerConfig};
-pub use tidal::{Tidal, TidalConfig};
-pub use tide::{Tide, TideConfig};
-pub use top_of_book::{TopOfBook, TopOfBookConfig};
-pub use volatility::{EwmaConfig, EwmaVolatility};
-pub use volley::{Volley, VolleyConfig};
-pub use wave::{Wave, WaveConfig};
+pub use avellaneda_stoikov::{
+    AvellanedaStoikov,
+    AvellanedaStoikovConfig,
+};
+pub use flat_mm::{
+    FlatMm,
+    FlatMmConfig,
+};
+pub use glft::{
+    Glft,
+    GlftConfig,
+};
+pub use hawk::{
+    Hawk,
+    HawkConfig,
+};
+pub use hydra::{
+    Hydra,
+    HydraConfig,
+};
+pub use joker::{
+    Joker,
+    JokerConfig,
+};
+pub use keel::{
+    Keel,
+    KeelConfig,
+    KeelMode,
+};
+pub use ladder_reentry::{
+    LadderReentry,
+    LadderReentryConfig,
+};
+pub use layered_grid::{
+    LayeredGrid,
+    LayeredGridConfig,
+};
+pub use liq_fade::{
+    LiqFade,
+    LiqFadeConfig,
+};
+pub use mantis::{
+    Mantis,
+    MantisConfig,
+};
+pub use micro_mean_reversion::{
+    MicroMeanReversion,
+    MicroMeanReversionConfig,
+};
+pub use micro_price::{
+    MicroPrice,
+    MicroPriceConfig,
+};
+pub use ratchet::{
+    Ratchet,
+    RatchetConfig,
+};
+pub use rebalance::{
+    Rebalance,
+    RebalanceConfig,
+};
+pub use rsi_mr::{
+    RsiMr,
+    RsiMrConfig,
+};
+pub use simple_gap::{
+    SimpleGap,
+    SimpleGapConfig,
+};
+pub use spread_scalp::{
+    SpreadScalp,
+    SpreadScalpConfig,
+};
+pub use spread_scalp_old::{
+    SpreadScalpOld,
+    SpreadScalpOldConfig,
+};
+pub use static_grid::{
+    StaticGrid,
+    StaticGridConfig,
+};
+pub use strangler::{
+    Strangler,
+    StranglerConfig,
+};
+pub use tidal::{
+    Tidal,
+    TidalConfig,
+};
+pub use tide::{
+    Tide,
+    TideConfig,
+};
+pub use top_of_book::{
+    TopOfBook,
+    TopOfBookConfig,
+};
+pub use volatility::{
+    EwmaConfig,
+    EwmaVolatility,
+};
+pub use volley::{
+    Volley,
+    VolleyConfig,
+};
+pub use wave::{
+    Wave,
+    WaveConfig,
+};
 
 use tikr_core::{
-    Decimal, Fill, LiqEvent, MarketEvent, Position, Price, QuoteKind, Side, Size, Snapshot, Symbol,
-    TimeInForce, Timestamp,
+    Decimal,
+    Fill,
+    LiqEvent,
+    MarketEvent,
+    Position,
+    Price,
+    QuoteKind,
+    Side,
+    Size,
+    Snapshot,
+    Symbol,
+    TimeInForce,
+    Timestamp,
 };
-use tikr_venue::{QuoteId, QuoteIntent};
+use tikr_venue::{
+    QuoteId,
+    QuoteIntent,
+};
 
 // ---------------------------------------------------------------------------
 // StrategyContext
@@ -509,8 +605,18 @@ pub(crate) fn inventory_skew_price(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tikr_core::{Asset, Decimal, MarketKind, VenueId};
-    use tikr_core::{Price, QuoteKind, Side, TimeInForce};
+    use tikr_core::{
+        Asset,
+        Decimal,
+        MarketKind,
+        VenueId,
+    };
+    use tikr_core::{
+        Price,
+        QuoteKind,
+        Side,
+        TimeInForce,
+    };
     use tikr_venue::QuoteIntent;
 
     fn make_symbol() -> Symbol {

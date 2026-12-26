@@ -18,8 +18,15 @@
 //!   when the runner provides venue truth.
 
 use std::collections::HashMap;
-use tikr_core::{Price, Side, Size};
-use tikr_venue::{QuoteId, QuoteIntent};
+use tikr_core::{
+    Price,
+    Side,
+    Size,
+};
+use tikr_venue::{
+    QuoteId,
+    QuoteIntent,
+};
 
 /// A quote the strategy believes is resting on the venue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,7 +136,15 @@ impl RestingOrders {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tikr_core::{Asset, Decimal, MarketKind, QuoteKind, Symbol, TimeInForce, VenueId};
+    use tikr_core::{
+        Asset,
+        Decimal,
+        MarketKind,
+        QuoteKind,
+        Symbol,
+        TimeInForce,
+        VenueId,
+    };
 
     fn intent(side: Side, price: i64, size: i64) -> QuoteIntent {
         QuoteIntent {

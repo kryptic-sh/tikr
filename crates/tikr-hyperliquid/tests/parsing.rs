@@ -2,7 +2,17 @@
 //! [`tikr_hyperliquid::mapping`]. No network, no async runtime.
 
 use std::fs;
-use tikr_core::{Asset, Decimal, MarketEvent, MarketKind, QuoteId, Side, Symbol, Uuid, VenueId};
+use tikr_core::{
+    Asset,
+    Decimal,
+    MarketEvent,
+    MarketKind,
+    QuoteId,
+    Side,
+    Symbol,
+    Uuid,
+    VenueId,
+};
 use tikr_hyperliquid::mapping::*;
 use tikr_hyperliquid::messages::*;
 

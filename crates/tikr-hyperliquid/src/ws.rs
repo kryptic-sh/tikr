@@ -17,19 +17,39 @@
 
 use crate::HyperliquidConfig;
 use crate::HyperliquidEnv;
-use crate::exchange::{UserEventFill, fill_from_user_event};
+use crate::exchange::{
+    UserEventFill,
+    fill_from_user_event,
+};
 use crate::mapping::*;
 use crate::messages::*;
 use futures::SinkExt;
-use futures::stream::{BoxStream, StreamExt};
+use futures::stream::{
+    BoxStream,
+    StreamExt,
+};
 use serde::Deserialize;
 use std::time::Duration;
-use tikr_core::{Fill, MarketEvent, Symbol, Timestamp};
+use tikr_core::{
+    Fill,
+    MarketEvent,
+    Symbol,
+    Timestamp,
+};
 use tikr_venue::VenueError;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
-use tracing::{debug, info, warn};
+use tokio_tungstenite::{
+    MaybeTlsStream,
+    WebSocketStream,
+    connect_async,
+    tungstenite::Message,
+};
+use tracing::{
+    debug,
+    info,
+    warn,
+};
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 

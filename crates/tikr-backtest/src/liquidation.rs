@@ -26,7 +26,16 @@
 //! trigger the model emits a forced-close [`Fill`] at the liquidation price;
 //! the caller applies it (realizing the loss) and cancels resting orders.
 
-use tikr_core::{Decimal, Fill, Notional, Position, Price, Side, Size, Timestamp};
+use tikr_core::{
+    Decimal,
+    Fill,
+    Notional,
+    Position,
+    Price,
+    Side,
+    Size,
+    Timestamp,
+};
 use tikr_venue::QuoteId;
 
 /// Cross-margin liquidation parameters for a linear (USDT/USDC-margined) perp.
@@ -155,7 +164,13 @@ impl LiquidationModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tikr_core::{Asset, MarketKind, SignedSize, Symbol, VenueId};
+    use tikr_core::{
+        Asset,
+        MarketKind,
+        SignedSize,
+        Symbol,
+        VenueId,
+    };
 
     fn sym() -> Symbol {
         Symbol {

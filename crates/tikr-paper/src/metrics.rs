@@ -22,7 +22,11 @@
 
 use dashmap::DashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{
+    AtomicI64,
+    AtomicU64,
+    Ordering,
+};
 
 /// Concurrent counter + gauge registry. Cheap to share across tasks via
 /// `Arc<MetricRegistry>`. Counter / gauge handles are themselves `Arc`-wrapped

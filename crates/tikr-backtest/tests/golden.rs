@@ -15,11 +15,29 @@ use std::path::Path;
 use polars::prelude::*;
 use tempfile::TempDir;
 
-use tikr_backtest::fill_sim::{FillSim, FillSimConfig, VenueFees};
-use tikr_backtest::replay::{ParquetReplay, ReplayConfig};
+use tikr_backtest::fill_sim::{
+    FillSim,
+    FillSimConfig,
+    VenueFees,
+};
+use tikr_backtest::replay::{
+    ParquetReplay,
+    ReplayConfig,
+};
 use tikr_backtest::runner::run;
-use tikr_core::{Asset, Decimal, MarketKind, Notional, Symbol, VenueId};
-use tikr_strategy::{LayeredGrid, LayeredGridConfig, Strategy};
+use tikr_core::{
+    Asset,
+    Decimal,
+    MarketKind,
+    Notional,
+    Symbol,
+    VenueId,
+};
+use tikr_strategy::{
+    LayeredGrid,
+    LayeredGridConfig,
+    Strategy,
+};
 
 #[tokio::test]
 async fn golden_layered_grid_btc_single_fill() {

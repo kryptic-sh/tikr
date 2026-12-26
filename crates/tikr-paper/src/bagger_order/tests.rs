@@ -1,24 +1,71 @@
 //! A live runner with a long of two that the bagger reduces, while its order
 //! rests, fills, is cancelled or gets no answer.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc,
+    Mutex,
+};
 use std::time::Duration;
 
 use tikr_core::{
-    Decimal, Level, MarketEvent, Position, Price, Side, SignedSize, Size, Snapshot, TimeInForce,
+    Decimal,
+    Level,
+    MarketEvent,
+    Position,
+    Price,
+    Side,
+    SignedSize,
+    Size,
+    Snapshot,
+    TimeInForce,
     Timestamp,
 };
-use tikr_strategy::{Action, Strategy, StrategyContext};
-use tikr_venue::{OrderState, QuoteId, QuoteIntent, VenueError};
-use tokio::sync::watch;
-use tokio::time::{Instant, sleep_until};
-
-use crate::dispatch::tests::{network, refused};
-use crate::runner::tests::{
-    Bidder, Call, MockVenue, Op, fill_sim, long_two, make_symbol, quiet_venue, test_config,
+use tikr_strategy::{
+    Action,
+    Strategy,
+    StrategyContext,
 };
-use crate::runner::{RunnerConfig, run_with_resume};
-use crate::take_profit::tests::{Canceller, Desk, Exiter, Stopper, one, run, sold, tenths};
+use tikr_venue::{
+    OrderState,
+    QuoteId,
+    QuoteIntent,
+    VenueError,
+};
+use tokio::sync::watch;
+use tokio::time::{
+    Instant,
+    sleep_until,
+};
+
+use crate::dispatch::tests::{
+    network,
+    refused,
+};
+use crate::runner::tests::{
+    Bidder,
+    Call,
+    MockVenue,
+    Op,
+    fill_sim,
+    long_two,
+    make_symbol,
+    quiet_venue,
+    test_config,
+};
+use crate::runner::{
+    RunnerConfig,
+    run_with_resume,
+};
+use crate::take_profit::tests::{
+    Canceller,
+    Desk,
+    Exiter,
+    Stopper,
+    one,
+    run,
+    sold,
+    tenths,
+};
 use crate::unknown::tests::unanswered;
 
 /// A book update `secs` of event time in, bid at `bid` and asked a point above.

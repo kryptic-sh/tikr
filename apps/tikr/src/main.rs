@@ -42,8 +42,18 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::logs::LogStore;
-use crate::state::{ApiAccountSnapshot, ApiPositionSnapshot, BotStatus, BotView, SharedBotState};
-use crate::supervisor::{STOP_BUDGET, SupervisorCtx, spawn_supervisor};
+use crate::state::{
+    ApiAccountSnapshot,
+    ApiPositionSnapshot,
+    BotStatus,
+    BotView,
+    SharedBotState,
+};
+use crate::supervisor::{
+    STOP_BUDGET,
+    SupervisorCtx,
+    spawn_supervisor,
+};
 
 /// How long shutdown waits for the bots and their cancels.
 const SHUTDOWN_WAIT: std::time::Duration =
@@ -366,7 +376,10 @@ fn spawn_price_history_watcher(
     mut shutdown: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
-        use std::collections::{HashMap, HashSet};
+        use std::collections::{
+            HashMap,
+            HashSet,
+        };
         let http = reqwest::Client::new();
         let base_url = env.rest_base_url().to_string();
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
@@ -1359,8 +1372,13 @@ mod auto_scale_tests {
 #[cfg(test)]
 mod account_cap_tests {
     use super::{
-        AccountPollerConfig, AssetBalance, PositionCap, SharedBotState, account_cap,
-        publish_balances, wallet_value,
+        AccountPollerConfig,
+        AssetBalance,
+        PositionCap,
+        SharedBotState,
+        account_cap,
+        publish_balances,
+        wallet_value,
     };
     use rust_decimal::Decimal;
     use tokio::sync::watch;

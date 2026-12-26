@@ -2,20 +2,51 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc,
+    Mutex,
+};
 use std::time::Duration;
 
 use alloy_signer_local::PrivateKeySigner;
 use reqwest::Client as HttpClient;
 use tikr_core::{
-    Asset, Decimal, MarketKind, Price, QuoteId, QuoteKind, Side, Size, Symbol, TimeInForce, VenueId,
+    Asset,
+    Decimal,
+    MarketKind,
+    Price,
+    QuoteId,
+    QuoteKind,
+    Side,
+    Size,
+    Symbol,
+    TimeInForce,
+    VenueId,
 };
-use tikr_venue::{ClientId, QuoteIntent, Venue, VenueError};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tikr_venue::{
+    ClientId,
+    QuoteIntent,
+    Venue,
+    VenueError,
+};
+use tokio::io::{
+    AsyncReadExt,
+    AsyncWriteExt,
+};
+use tokio::net::{
+    TcpListener,
+    TcpStream,
+};
 
-use super::{ExchangeClient, parse_cancel_response, quote_id_from_oid};
-use crate::{Hyperliquid, HyperliquidConfig};
+use super::{
+    ExchangeClient,
+    parse_cancel_response,
+    quote_id_from_oid,
+};
+use crate::{
+    Hyperliquid,
+    HyperliquidConfig,
+};
 
 /// How a listener treats a request.
 #[derive(Clone, Copy, Debug)]

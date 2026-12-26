@@ -25,10 +25,23 @@
 
 use std::collections::HashSet;
 
-use tikr_core::{Decimal, MarketEvent, Price, QuoteKind, Side, Size, Symbol, TimeInForce};
+use tikr_core::{
+    Decimal,
+    MarketEvent,
+    Price,
+    QuoteKind,
+    Side,
+    Size,
+    Symbol,
+    TimeInForce,
+};
 use tikr_venue::QuoteIntent;
 
-use crate::{Action, Strategy, StrategyContext};
+use crate::{
+    Action,
+    Strategy,
+    StrategyContext,
+};
 
 /// Configuration for [`Tidal`].
 #[derive(Debug, Clone)]

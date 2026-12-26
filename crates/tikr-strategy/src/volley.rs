@@ -24,10 +24,23 @@
 //! Post-only (maker). No inventory cap inside the strategy. Best on
 //! zero/low-fee venues. State is just the last-volley timestamp.
 
-use tikr_core::{Decimal, MarketEvent, Price, QuoteKind, Side, Size, Symbol, TimeInForce};
+use tikr_core::{
+    Decimal,
+    MarketEvent,
+    Price,
+    QuoteKind,
+    Side,
+    Size,
+    Symbol,
+    TimeInForce,
+};
 use tikr_venue::QuoteIntent;
 
-use crate::{Action, Strategy, StrategyContext};
+use crate::{
+    Action,
+    Strategy,
+    StrategyContext,
+};
 
 /// Configuration for [`Volley`].
 #[derive(Debug, Clone)]
@@ -178,7 +191,16 @@ impl Strategy for Volley {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tikr_core::{Asset, Level, MarketKind, Position, SignedSize, Snapshot, Timestamp, VenueId};
+    use tikr_core::{
+        Asset,
+        Level,
+        MarketKind,
+        Position,
+        SignedSize,
+        Snapshot,
+        Timestamp,
+        VenueId,
+    };
     use tikr_venue::QuoteId;
 
     fn sym() -> Symbol {

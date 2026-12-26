@@ -32,10 +32,24 @@
 use std::collections::HashMap;
 
 use rust_decimal::prelude::ToPrimitive as _;
-use tikr_core::{Decimal, MarketEvent, Price, QuoteKind, Side, Size, Symbol, TimeInForce};
+use tikr_core::{
+    Decimal,
+    MarketEvent,
+    Price,
+    QuoteKind,
+    Side,
+    Size,
+    Symbol,
+    TimeInForce,
+};
 use tikr_venue::QuoteIntent;
 
-use crate::{Action, Strategy, StrategyContext, compute_mid_strict};
+use crate::{
+    Action,
+    Strategy,
+    StrategyContext,
+    compute_mid_strict,
+};
 
 /// Configuration for [`FlatMm`].
 #[derive(Debug, Clone)]
@@ -800,7 +814,15 @@ impl Strategy for FlatMm {
 mod tests {
     use super::*;
     use tikr_core::{
-        Asset, Level, MarketKind, Notional, Position, SignedSize, Snapshot, Timestamp, VenueId,
+        Asset,
+        Level,
+        MarketKind,
+        Notional,
+        Position,
+        SignedSize,
+        Snapshot,
+        Timestamp,
+        VenueId,
     };
     use tikr_venue::QuoteId;
 

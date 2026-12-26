@@ -15,7 +15,16 @@
 //! - **stop-loss path**: bounded downside, IOC-flatten at opposing
 //!   touch, same shape as TP
 
-use tikr_core::{Decimal, Position, Price, QuoteKind, Side, Size, Symbol, TimeInForce};
+use tikr_core::{
+    Decimal,
+    Position,
+    Price,
+    QuoteKind,
+    Side,
+    Size,
+    Symbol,
+    TimeInForce,
+};
 use tikr_venue::QuoteIntent;
 
 use crate::Action;
@@ -146,7 +155,15 @@ pub fn build_close(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tikr_core::{Asset, MarketKind, Notional, Position, SignedSize, Symbol, VenueId};
+    use tikr_core::{
+        Asset,
+        MarketKind,
+        Notional,
+        Position,
+        SignedSize,
+        Symbol,
+        VenueId,
+    };
 
     fn sym() -> Symbol {
         Symbol {

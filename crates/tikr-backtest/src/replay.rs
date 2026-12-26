@@ -5,14 +5,27 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::{
+    Path,
+    PathBuf,
+};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use polars::prelude::*;
 use thiserror::Error;
 use tikr_core::{
-    Asset, Decimal, Level, MarketEvent, Price, Side, Size, Snapshot, Symbol, Timestamp, VenueId,
+    Asset,
+    Decimal,
+    Level,
+    MarketEvent,
+    Price,
+    Side,
+    Size,
+    Snapshot,
+    Symbol,
+    Timestamp,
+    VenueId,
 };
 
 /// Forward iterator over historical market events. Sim time advances per event.
@@ -1142,7 +1155,11 @@ mod tests {
     use std::fs::File;
     use std::path::Path;
     use tempfile::TempDir;
-    use tikr_core::{Asset, MarketKind, VenueId};
+    use tikr_core::{
+        Asset,
+        MarketKind,
+        VenueId,
+    };
 
     fn btc_symbol() -> Symbol {
         Symbol {

@@ -25,19 +25,63 @@
 //! → `Halt`.
 
 use async_trait::async_trait;
-use futures::stream::{self, BoxStream};
-use std::sync::{Arc, Mutex};
-use tempfile::TempDir;
-use tikr_backtest::fill_sim::{FillSim, FillSimConfig, VenueFees};
-use tikr_core::{
-    Asset, Decimal, Level, MarketEvent, MarketKind, Notional, Price, QuoteKind, Side, Size,
-    Snapshot, Symbol, TimeInForce, Timestamp, VenueId,
+use futures::stream::{
+    self,
+    BoxStream,
 };
-use tikr_paper::alerts::{Alert, AlertError, AlertSink};
-use tikr_paper::{RunnerConfig, run_with_resume};
-use tikr_risk::{BasicRiskGate, RiskGate, RiskLimits, RiskState};
-use tikr_strategy::{Action, Strategy, StrategyContext};
-use tikr_venue::{QuoteId, QuoteIntent, Venue, VenueError};
+use std::sync::{
+    Arc,
+    Mutex,
+};
+use tempfile::TempDir;
+use tikr_backtest::fill_sim::{
+    FillSim,
+    FillSimConfig,
+    VenueFees,
+};
+use tikr_core::{
+    Asset,
+    Decimal,
+    Level,
+    MarketEvent,
+    MarketKind,
+    Notional,
+    Price,
+    QuoteKind,
+    Side,
+    Size,
+    Snapshot,
+    Symbol,
+    TimeInForce,
+    Timestamp,
+    VenueId,
+};
+use tikr_paper::alerts::{
+    Alert,
+    AlertError,
+    AlertSink,
+};
+use tikr_paper::{
+    RunnerConfig,
+    run_with_resume,
+};
+use tikr_risk::{
+    BasicRiskGate,
+    RiskGate,
+    RiskLimits,
+    RiskState,
+};
+use tikr_strategy::{
+    Action,
+    Strategy,
+    StrategyContext,
+};
+use tikr_venue::{
+    QuoteId,
+    QuoteIntent,
+    Venue,
+    VenueError,
+};
 use tokio::sync::watch;
 
 // ---------------------------------------------------------------------------

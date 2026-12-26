@@ -6,9 +6,20 @@
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{
+    Duration,
+    Instant,
+};
 use thiserror::Error;
-use tikr_core::{Notional, Position, Price, QuoteId, Side, Size, Symbol};
+use tikr_core::{
+    Notional,
+    Position,
+    Price,
+    QuoteId,
+    Side,
+    Size,
+    Symbol,
+};
 
 /// Severity level for an [`Alert`]. Sinks may filter / route based on this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -292,7 +303,16 @@ impl AlertSink for MultiSink {
 mod tests {
     use super::*;
     use tikr_core::{
-        Asset, Decimal, MarketKind, Notional, Price, QuoteId, SignedSize, Size, Symbol, VenueId,
+        Asset,
+        Decimal,
+        MarketKind,
+        Notional,
+        Price,
+        QuoteId,
+        SignedSize,
+        Size,
+        Symbol,
+        VenueId,
     };
 
     fn make_symbol() -> Symbol {

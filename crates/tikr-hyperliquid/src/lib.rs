@@ -55,19 +55,45 @@ pub mod ws;
 mod client;
 pub(crate) mod exchange;
 
-pub use exchange::{ExchangeClient, cloid_from_quote_id, oid_from_quote_id, quote_id_from_oid};
+pub use exchange::{
+    ExchangeClient,
+    cloid_from_quote_id,
+    oid_from_quote_id,
+    quote_id_from_oid,
+};
 pub use ws::subscribe_user_events;
 
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{
+    Mutex,
+    MutexGuard,
+    PoisonError,
+};
 
 use alloy_signer_local::PrivateKeySigner;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use tikr_core::{
-    Decimal, Fill, MarketEvent, Position, Price, Side, Size, Snapshot, Symbol, TimeInForce,
+    Decimal,
+    Fill,
+    MarketEvent,
+    Position,
+    Price,
+    Side,
+    Size,
+    Snapshot,
+    Symbol,
+    TimeInForce,
 };
-use tikr_venue::{ClientId, OpenOrder, OrderState, QuoteId, QuoteIntent, Venue, VenueError};
+use tikr_venue::{
+    ClientId,
+    OpenOrder,
+    OrderState,
+    QuoteId,
+    QuoteIntent,
+    Venue,
+    VenueError,
+};
 use tracing::warn;
 
 // ---------------------------------------------------------------------------

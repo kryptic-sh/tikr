@@ -9,16 +9,42 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{
+    Arc,
+    Mutex,
+    MutexGuard,
+    PoisonError,
+};
 use std::time::Duration;
 
 use tikr_backtest::fill_sim::FillSim;
-use tikr_core::{Decimal, Side, Symbol};
-use tikr_venue::{ClientId, OrderState, QuoteId, QuoteIntent, Venue, VenueError};
-use tokio::time::{Instant, sleep_until, timeout_at};
-use tracing::{info, warn};
+use tikr_core::{
+    Decimal,
+    Side,
+    Symbol,
+};
+use tikr_venue::{
+    ClientId,
+    OrderState,
+    QuoteId,
+    QuoteIntent,
+    Venue,
+    VenueError,
+};
+use tokio::time::{
+    Instant,
+    sleep_until,
+    timeout_at,
+};
+use tracing::{
+    info,
+    warn,
+};
 
-use crate::dispatch::{LiveDispatch, RETRY_FIRST};
+use crate::dispatch::{
+    LiveDispatch,
+    RETRY_FIRST,
+};
 use crate::held_exit::reducing_side;
 use crate::unknown::LANDING_WINDOW;
 

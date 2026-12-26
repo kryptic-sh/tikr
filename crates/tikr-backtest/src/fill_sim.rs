@@ -8,11 +8,24 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 
 use tikr_core::{
-    Decimal, Fill, MarketEvent, Notional, Price, Side, Size, Snapshot, Symbol, TimeInForce,
+    Decimal,
+    Fill,
+    MarketEvent,
+    Notional,
+    Price,
+    Side,
+    Size,
+    Snapshot,
+    Symbol,
+    TimeInForce,
     Timestamp,
 };
 use tikr_strategy::Action;
-use tikr_venue::{OpenOrder, QuoteId, QuoteIntent};
+use tikr_venue::{
+    OpenOrder,
+    QuoteId,
+    QuoteIntent,
+};
 use tokio::time::Instant;
 
 mod mirror;
@@ -1897,7 +1910,16 @@ fn quote_takes_trade(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tikr_core::{Asset, Decimal, Level, MarketKind, QuoteKind, Snapshot, TimeInForce, VenueId};
+    use tikr_core::{
+        Asset,
+        Decimal,
+        Level,
+        MarketKind,
+        QuoteKind,
+        Snapshot,
+        TimeInForce,
+        VenueId,
+    };
     use tikr_venue::QuoteIntent;
 
     fn make_symbol() -> Symbol {

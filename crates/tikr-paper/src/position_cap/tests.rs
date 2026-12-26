@@ -1,13 +1,29 @@
 use std::time::Duration;
 
-use tikr_core::{Decimal, MarketEvent, Price, Side, Size};
-use tikr_strategy::{Action, Strategy, StrategyContext};
+use tikr_core::{
+    Decimal,
+    MarketEvent,
+    Price,
+    Side,
+    Size,
+};
+use tikr_strategy::{
+    Action,
+    Strategy,
+    StrategyContext,
+};
 use tikr_venue::QuoteIntent;
 use tokio::sync::watch;
 
 use super::PositionCap;
 use crate::runner::tests::{
-    Bidder, Call, MockVenue, book_event, long_two, quiet_venue, run_live_for,
+    Bidder,
+    Call,
+    MockVenue,
+    book_event,
+    long_two,
+    quiet_venue,
+    run_live_for,
 };
 
 /// A venue with a book update in each of the first four seconds.

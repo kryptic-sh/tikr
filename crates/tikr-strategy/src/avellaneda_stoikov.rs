@@ -41,12 +41,27 @@
 //! Avellaneda, M. & Stoikov, S. (2008). *High-frequency trading in a limit
 //! order book.* Quantitative Finance. <https://www.math.nyu.edu/~avellane/HighFrequencyTrading.pdf>
 
-use crate::volatility::{EwmaConfig, EwmaVolatility, WARMUP_COUNT};
+use crate::volatility::{
+    EwmaConfig,
+    EwmaVolatility,
+    WARMUP_COUNT,
+};
 use crate::{
-    Action, Strategy, StrategyContext, compute_mid_strict, make_post_only_intent,
+    Action,
+    Strategy,
+    StrategyContext,
+    compute_mid_strict,
+    make_post_only_intent,
     should_requote_drift,
 };
-use tikr_core::{Decimal, MarketEvent, Price, Side, Size, Timestamp};
+use tikr_core::{
+    Decimal,
+    MarketEvent,
+    Price,
+    Side,
+    Size,
+    Timestamp,
+};
 
 /// Configuration for [`AvellanedaStoikov`].
 #[derive(Clone, Debug)]
@@ -209,8 +224,17 @@ impl Strategy for AvellanedaStoikov {
 mod tests {
     use super::*;
     use tikr_core::{
-        Asset, Decimal, Level, MarketKind, Notional, Position, SignedSize, Snapshot, Symbol,
-        Timestamp, VenueId,
+        Asset,
+        Decimal,
+        Level,
+        MarketKind,
+        Notional,
+        Position,
+        SignedSize,
+        Snapshot,
+        Symbol,
+        Timestamp,
+        VenueId,
     };
 
     fn make_symbol() -> Symbol {

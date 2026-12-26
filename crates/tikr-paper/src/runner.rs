@@ -11,10 +11,16 @@
 //! results are tracked) but the fills it would synthesize are discarded — real
 //! exchange fills drive the tracker instead.
 
-use crate::alerts::{Alert, AlertSink};
+use crate::alerts::{
+    Alert,
+    AlertSink,
+};
 use crate::live::LiveSnapshot;
 use crate::position_cap::PositionCap;
-use crate::report::{PaperReport, SCHEMA_VERSION};
+use crate::report::{
+    PaperReport,
+    SCHEMA_VERSION,
+};
 use crate::state;
 use futures::StreamExt;
 use rust_decimal::MathematicalOps;
@@ -23,24 +29,61 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::Duration;
 use tikr_backtest::fill_sim::FillSim;
-use tikr_backtest::liquidation::{LiquidationConfig, LiquidationModel};
+use tikr_backtest::liquidation::{
+    LiquidationConfig,
+    LiquidationModel,
+};
 use tikr_backtest::pnl::PositionTracker;
 use tikr_core::{
-    Decimal, Fill, LiqEvent, MarketEvent, Notional, Position, Price, Side, SignedSize, Snapshot,
-    Symbol, Timestamp,
+    Decimal,
+    Fill,
+    LiqEvent,
+    MarketEvent,
+    Notional,
+    Position,
+    Price,
+    Side,
+    SignedSize,
+    Snapshot,
+    Symbol,
+    Timestamp,
 };
-use tikr_risk::{RiskContext, RiskDecision, RiskGate};
-use tikr_strategy::{Strategy, StrategyContext};
-use tikr_venue::{QuoteId, QuoteIntent, Venue};
-use tokio::sync::{mpsc, watch};
+use tikr_risk::{
+    RiskContext,
+    RiskDecision,
+    RiskGate,
+};
+use tikr_strategy::{
+    Strategy,
+    StrategyContext,
+};
+use tikr_venue::{
+    QuoteId,
+    QuoteIntent,
+    Venue,
+};
+use tokio::sync::{
+    mpsc,
+    watch,
+};
 // Tokio's clock, not the standard one: a test with paused time can move it past
 // the cooldowns.
 use tokio::time::Instant;
-use tracing::{debug, info, warn};
+use tracing::{
+    debug,
+    info,
+    warn,
+};
 use uuid::Uuid;
 
-use crate::bagger_order::{BAGGER_FLATTEN_COOLDOWN_NS, BaggerOrder};
-use crate::dispatch::{LiveDispatch, Market};
+use crate::bagger_order::{
+    BAGGER_FLATTEN_COOLDOWN_NS,
+    BaggerOrder,
+};
+use crate::dispatch::{
+    LiveDispatch,
+    Market,
+};
 use crate::take_profit::TakeProfit;
 use crate::unknown::Origin;
 
@@ -3524,7 +3567,11 @@ fn make_run_id(symbol: &Symbol) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::dispatch::{MAX_FAILS_PER_SIDE, SIDE_FAILS_RESET_AFTER, record_side_failure};
+    use crate::dispatch::{
+        MAX_FAILS_PER_SIDE,
+        SIDE_FAILS_RESET_AFTER,
+        record_side_failure,
+    };
     use std::collections::HashMap;
 
     #[test]
@@ -3555,18 +3602,50 @@ pub(crate) mod tests {
         assert!(d.insert(1, 4_000));
     }
 
-    use crate::multi::{MultiSymbolRun, run_multi};
+    use crate::multi::{
+        MultiSymbolRun,
+        run_multi,
+    };
     use crate::unknown::tests::unanswered;
     use async_trait::async_trait;
-    use futures::stream::{self, BoxStream};
+    use futures::stream::{
+        self,
+        BoxStream,
+    };
     use std::future::Future;
     use std::pin::Pin;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{
+        Arc,
+        Mutex,
+    };
     use tempfile::TempDir;
-    use tikr_backtest::fill_sim::{FillSim, FillSimConfig, VenueFees};
-    use tikr_core::{Asset, Level, MarketKind, Notional, Size, VenueId};
-    use tikr_strategy::{LayeredGrid, LayeredGridConfig, Strategy};
-    use tikr_venue::{ClientId, OpenOrder, OrderState, QuoteId, QuoteIntent, Venue, VenueError};
+    use tikr_backtest::fill_sim::{
+        FillSim,
+        FillSimConfig,
+        VenueFees,
+    };
+    use tikr_core::{
+        Asset,
+        Level,
+        MarketKind,
+        Notional,
+        Size,
+        VenueId,
+    };
+    use tikr_strategy::{
+        LayeredGrid,
+        LayeredGridConfig,
+        Strategy,
+    };
+    use tikr_venue::{
+        ClientId,
+        OpenOrder,
+        OrderState,
+        QuoteId,
+        QuoteIntent,
+        Venue,
+        VenueError,
+    };
     use tokio::sync::watch;
 
     fn cap_test_symbol() -> Symbol {

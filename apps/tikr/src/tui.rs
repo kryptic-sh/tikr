@@ -3,29 +3,77 @@
 #![allow(clippy::collapsible_match)]
 
 use std::io;
-use std::time::{Duration, Instant};
+use std::time::{
+    Duration,
+    Instant,
+};
 
 use anyhow::Result;
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, MouseButton, MouseEvent,
+    DisableMouseCapture,
+    EnableMouseCapture,
+    Event,
+    KeyCode,
+    KeyEventKind,
+    MouseButton,
+    MouseEvent,
     MouseEventKind,
 };
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
-use crossterm::{ExecutableCommand, event};
+use crossterm::terminal::{
+    disable_raw_mode,
+    enable_raw_mode,
+};
+use crossterm::{
+    ExecutableCommand,
+    event,
+};
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, Padding, Paragraph, Wrap};
-use ratatui::{Frame, Terminal};
+use ratatui::layout::{
+    Constraint,
+    Direction,
+    Layout,
+    Rect,
+};
+use ratatui::style::{
+    Color,
+    Modifier,
+    Style,
+};
+use ratatui::text::{
+    Line,
+    Span,
+};
+use ratatui::widgets::{
+    Block,
+    Borders,
+    List,
+    ListItem,
+    Padding,
+    Paragraph,
+    Wrap,
+};
+use ratatui::{
+    Frame,
+    Terminal,
+};
 use rust_decimal::Decimal;
 use tokio::sync::watch;
 use tracing::Level;
 
-use crate::logs::{LogLine, LogStore};
-use crate::selection::{self, MouseSelection};
+use crate::logs::{
+    LogLine,
+    LogStore,
+};
+use crate::selection::{
+    self,
+    MouseSelection,
+};
 use crate::state::{
-    AccountAggregate, ApiAccountSnapshot, BotStatus, BotViewSnapshot, SharedBotState,
+    AccountAggregate,
+    ApiAccountSnapshot,
+    BotStatus,
+    BotViewSnapshot,
+    SharedBotState,
     mark_unrealized,
 };
 use crate::theme::th;
@@ -366,7 +414,10 @@ fn build_keymap() -> hjkl_keymap::Keymap<NormalAction, AppMode> {
 /// Translate a crossterm key event into `hjkl_keymap::KeyEvent`.
 fn to_hjkl_key(k: &crossterm::event::KeyEvent) -> Option<hjkl_keymap::KeyEvent> {
     use crossterm::event::KeyModifiers as Cm;
-    use hjkl_keymap::{KeyCode as Hc, KeyModifiers as Hm};
+    use hjkl_keymap::{
+        KeyCode as Hc,
+        KeyModifiers as Hm,
+    };
     let code = match k.code {
         KeyCode::Char(c) => Hc::Char(c),
         KeyCode::Enter => Hc::Enter,

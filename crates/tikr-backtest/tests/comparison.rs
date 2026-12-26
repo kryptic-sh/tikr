@@ -18,14 +18,35 @@ use std::path::Path;
 use polars::prelude::*;
 use tempfile::TempDir;
 
-use tikr_backtest::fill_sim::{FillSim, FillSimConfig, VenueFees};
+use tikr_backtest::fill_sim::{
+    FillSim,
+    FillSimConfig,
+    VenueFees,
+};
 use tikr_backtest::pnl::PnLReport;
-use tikr_backtest::replay::{ParquetReplay, ReplayConfig};
+use tikr_backtest::replay::{
+    ParquetReplay,
+    ReplayConfig,
+};
 use tikr_backtest::runner::run;
-use tikr_core::{Asset, Decimal, MarketKind, Notional, Size, Symbol, VenueId};
+use tikr_core::{
+    Asset,
+    Decimal,
+    MarketKind,
+    Notional,
+    Size,
+    Symbol,
+    VenueId,
+};
 use tikr_strategy::{
-    AvellanedaStoikov, AvellanedaStoikovConfig, EwmaConfig, Glft, GlftConfig, LayeredGrid,
-    LayeredGridConfig, Strategy,
+    AvellanedaStoikov,
+    AvellanedaStoikovConfig,
+    EwmaConfig,
+    Glft,
+    GlftConfig,
+    LayeredGrid,
+    LayeredGridConfig,
+    Strategy,
 };
 
 // ---------------------------------------------------------------------------

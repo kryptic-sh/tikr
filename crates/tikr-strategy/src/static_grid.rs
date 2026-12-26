@@ -35,11 +35,31 @@
 
 use std::collections::VecDeque;
 
-use tikr_core::{Decimal, MarketEvent, Price, QuoteKind, Side, Size, Symbol, TimeInForce};
-use tikr_venue::{QuoteId, QuoteIntent};
+use tikr_core::{
+    Decimal,
+    MarketEvent,
+    Price,
+    QuoteKind,
+    Side,
+    Size,
+    Symbol,
+    TimeInForce,
+};
+use tikr_venue::{
+    QuoteId,
+    QuoteIntent,
+};
 
-use crate::risk::{self, RiskConfig, RiskDecision};
-use crate::{Action, Strategy, StrategyContext};
+use crate::risk::{
+    self,
+    RiskConfig,
+    RiskDecision,
+};
+use crate::{
+    Action,
+    Strategy,
+    StrategyContext,
+};
 
 /// True iff posting on `side` would deepen inventory past `cap`.
 /// `cap == 0` disables the gate (always returns false). Shared

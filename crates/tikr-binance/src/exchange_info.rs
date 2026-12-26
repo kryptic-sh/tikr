@@ -22,8 +22,15 @@ use std::str::FromStr;
 
 use rust_decimal::Decimal;
 use serde::Deserialize;
-use tikr_core::{Price, Side, Size};
-use tikr_venue::{QuoteIntent, VenueError};
+use tikr_core::{
+    Price,
+    Side,
+    Size,
+};
+use tikr_venue::{
+    QuoteIntent,
+    VenueError,
+};
 
 // ---------------------------------------------------------------------------
 // Wire types

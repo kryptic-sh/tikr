@@ -1,12 +1,27 @@
 //! Dashboard-side aggregate state shared between the supervisors and
 //! the TUI render loop.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex, RwLock};
+use std::collections::{
+    BTreeMap,
+    HashMap,
+};
+use std::sync::{
+    Arc,
+    Mutex,
+    RwLock,
+};
 
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
-use tikr_paper::{BotHandle, LiveSnapshot, OwnOrders, PaperReport};
+use serde::{
+    Deserialize,
+    Serialize,
+};
+use tikr_paper::{
+    BotHandle,
+    LiveSnapshot,
+    OwnOrders,
+    PaperReport,
+};
 use tokio::sync::watch;
 
 /// Account balance read directly from Binance REST.

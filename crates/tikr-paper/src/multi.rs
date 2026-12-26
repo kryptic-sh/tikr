@@ -7,11 +7,18 @@
 //! and folds the results into a per-symbol map plus a header-style aggregate
 //! [`PaperReport`].
 
-use crate::report::{PaperReport, SCHEMA_VERSION};
+use crate::report::{
+    PaperReport,
+    SCHEMA_VERSION,
+};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use tikr_core::{Decimal, Notional, Symbol};
+use tikr_core::{
+    Decimal,
+    Notional,
+    Symbol,
+};
 use tokio::sync::watch;
 
 /// One symbol's worth of runner future plus bookkeeping for [`run_multi`].

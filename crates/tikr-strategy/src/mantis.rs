@@ -20,9 +20,21 @@
 //! There is no stop-loss: if price runs against a held position, the fixed
 //! close leg is the only exit (it sits until price reverts).
 
-use tikr_core::{Decimal, MarketEvent, Price, Side, Size};
+use tikr_core::{
+    Decimal,
+    MarketEvent,
+    Price,
+    Side,
+    Size,
+};
 
-use crate::{Action, Strategy, StrategyContext, compute_mid_strict, make_post_only_intent};
+use crate::{
+    Action,
+    Strategy,
+    StrategyContext,
+    compute_mid_strict,
+    make_post_only_intent,
+};
 
 /// Configuration for [`Mantis`].
 #[derive(Debug, Clone)]
@@ -292,10 +304,24 @@ mod tests {
     use super::*;
     use std::str::FromStr;
     use tikr_core::{
-        Asset, Fill, Level, MarketKind, Notional, Position, QuoteKind, SignedSize, Snapshot,
-        Symbol, TimeInForce, Timestamp, VenueId,
+        Asset,
+        Fill,
+        Level,
+        MarketKind,
+        Notional,
+        Position,
+        QuoteKind,
+        SignedSize,
+        Snapshot,
+        Symbol,
+        TimeInForce,
+        Timestamp,
+        VenueId,
     };
-    use tikr_venue::{QuoteId, QuoteIntent};
+    use tikr_venue::{
+        QuoteId,
+        QuoteIntent,
+    };
 
     fn sym() -> Symbol {
         Symbol {

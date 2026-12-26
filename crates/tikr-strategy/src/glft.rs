@@ -54,12 +54,27 @@
 //!
 //! [issue #18]: https://github.com/kryptic-sh/tikr/issues/18
 
-use crate::volatility::{EwmaConfig, EwmaVolatility, WARMUP_COUNT};
+use crate::volatility::{
+    EwmaConfig,
+    EwmaVolatility,
+    WARMUP_COUNT,
+};
 use crate::{
-    Action, Strategy, StrategyContext, compute_mid_strict, make_post_only_intent,
+    Action,
+    Strategy,
+    StrategyContext,
+    compute_mid_strict,
+    make_post_only_intent,
     should_requote_drift,
 };
-use tikr_core::{Decimal, MarketEvent, Price, Side, Size, Timestamp};
+use tikr_core::{
+    Decimal,
+    MarketEvent,
+    Price,
+    Side,
+    Size,
+    Timestamp,
+};
 
 /// Configuration for [`Glft`]. NOTE: no `horizon_sec` (load-bearing structural
 /// difference from [`crate::avellaneda_stoikov::AvellanedaStoikovConfig`]).
@@ -223,10 +238,22 @@ impl Strategy for Glft {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::avellaneda_stoikov::{AvellanedaStoikov, AvellanedaStoikovConfig};
+    use crate::avellaneda_stoikov::{
+        AvellanedaStoikov,
+        AvellanedaStoikovConfig,
+    };
     use tikr_core::{
-        Asset, Decimal, Level, MarketKind, Notional, Position, SignedSize, Snapshot, Symbol,
-        Timestamp, VenueId,
+        Asset,
+        Decimal,
+        Level,
+        MarketKind,
+        Notional,
+        Position,
+        SignedSize,
+        Snapshot,
+        Symbol,
+        Timestamp,
+        VenueId,
     };
 
     fn make_symbol() -> Symbol {

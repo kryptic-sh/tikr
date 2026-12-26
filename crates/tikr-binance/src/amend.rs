@@ -13,11 +13,20 @@
 use std::collections::HashMap;
 
 use serde_json::Value;
-use tikr_core::{Decimal, Size};
-use tikr_venue::{OrderState, VenueError};
+use tikr_core::{
+    Decimal,
+    Size,
+};
+use tikr_venue::{
+    OrderState,
+    VenueError,
+};
 
 use crate::BinanceClient;
-use crate::http::{network_err, read_json};
+use crate::http::{
+    network_err,
+    read_json,
+};
 use crate::outcome::parse_order_state;
 use crate::sign::append_auth_dispatch;
 

@@ -194,7 +194,10 @@ mod tests {
         assert!(client.check_mainnet_gate().is_ok());
     }
 
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{
+        AsyncReadExt,
+        AsyncWriteExt,
+    };
     use tokio::net::TcpListener;
 
     /// Made up, and what no error may hold.

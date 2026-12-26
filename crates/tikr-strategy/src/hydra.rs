@@ -33,10 +33,23 @@
 //! - Single combined position; flipping direction requires Idle → first-
 //!   fill cycle.
 
-use tikr_core::{Decimal, MarketEvent, Price, QuoteKind, Side, Size, Symbol, TimeInForce};
+use tikr_core::{
+    Decimal,
+    MarketEvent,
+    Price,
+    QuoteKind,
+    Side,
+    Size,
+    Symbol,
+    TimeInForce,
+};
 use tikr_venue::QuoteIntent;
 
-use crate::{Action, Strategy, StrategyContext};
+use crate::{
+    Action,
+    Strategy,
+    StrategyContext,
+};
 
 /// Configuration for [`Hydra`].
 #[derive(Debug, Clone)]
@@ -786,7 +799,15 @@ impl DecimalSatU32 for Decimal {
 mod tests {
     use super::*;
     use tikr_core::{
-        Asset, Level, MarketKind, Notional, Position, SignedSize, Snapshot, Timestamp, VenueId,
+        Asset,
+        Level,
+        MarketKind,
+        Notional,
+        Position,
+        SignedSize,
+        Snapshot,
+        Timestamp,
+        VenueId,
     };
 
     fn sym() -> Symbol {

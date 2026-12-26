@@ -1,7 +1,10 @@
 //! What a live bot's position may be worth.
 
 use tikr_core::Decimal;
-use tracing::{info, warn};
+use tracing::{
+    info,
+    warn,
+};
 
 /// The account's cap on a bot's position, in quote currency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

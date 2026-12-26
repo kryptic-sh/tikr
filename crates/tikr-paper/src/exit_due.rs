@@ -8,13 +8,22 @@
 //! ([`crate::held_exit`]). Paper and backtest runs never make it due.
 
 use tikr_backtest::fill_sim::FillSim;
-use tikr_core::{Decimal, Symbol};
-use tikr_strategy::{Strategy, StrategyContext};
+use tikr_core::{
+    Decimal,
+    Symbol,
+};
+use tikr_strategy::{
+    Strategy,
+    StrategyContext,
+};
 use tikr_venue::QuoteIntent;
 use tracing::info;
 
 use crate::dispatch::LiveDispatch;
-use crate::held_exit::{Cancelled, rests_against};
+use crate::held_exit::{
+    Cancelled,
+    rests_against,
+};
 
 /// Whether the strategy still has to be asked for a resting exit.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

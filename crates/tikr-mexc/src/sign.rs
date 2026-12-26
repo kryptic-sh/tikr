@@ -3,9 +3,15 @@
 //! MEXC signs requests by appending `signature=<hex>` to the query
 //! string. Pattern is identical to Binance Spot.
 
-use hmac::{Hmac, Mac};
+use hmac::{
+    Hmac,
+    Mac,
+};
 use sha2::Sha256;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{
+    SystemTime,
+    UNIX_EPOCH,
+};
 
 type HmacSha256 = Hmac<Sha256>;
 

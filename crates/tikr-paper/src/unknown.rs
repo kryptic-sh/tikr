@@ -33,11 +33,29 @@ use std::time::Duration;
 
 use tikr_backtest::fill_sim::FillSim;
 use tikr_core::Side;
-use tikr_venue::{ClientId, OrderState, QuoteId, QuoteIntent, Venue, VenueError};
-use tokio::time::{Instant, timeout};
-use tracing::{error, info, warn};
+use tikr_venue::{
+    ClientId,
+    OrderState,
+    QuoteId,
+    QuoteIntent,
+    Venue,
+    VenueError,
+};
+use tokio::time::{
+    Instant,
+    timeout,
+};
+use tracing::{
+    error,
+    info,
+    warn,
+};
 
-use crate::dispatch::{Backoff, LiveDispatch, Market};
+use crate::dispatch::{
+    Backoff,
+    LiveDispatch,
+    Market,
+};
 use crate::held_exit::reducing_side;
 
 /// How long a request may still reach the venue. Binance refuses one that

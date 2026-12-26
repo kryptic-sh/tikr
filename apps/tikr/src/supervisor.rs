@@ -11,22 +11,38 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result};
+use anyhow::{
+    Context as _,
+    Result,
+};
 use rust_decimal::Decimal;
 use tikr_binance::BinanceClient;
 use tikr_core::Position;
 use tikr_paper::{
-    BotHandle, CANCEL_BUDGET, InventoryBoostConfig, OwnOrders, PaperReport, PositionCap,
+    BotHandle,
+    CANCEL_BUDGET,
+    InventoryBoostConfig,
+    OwnOrders,
+    PaperReport,
+    PositionCap,
     close_at_market,
 };
 use tikr_venue::Venue;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tracing::{Instrument, error, info, warn};
+use tracing::{
+    Instrument,
+    error,
+    info,
+    warn,
+};
 
 use crate::build::to_spec;
 use crate::config::BotConfig;
-use crate::state::{BotStatus, SharedBotState};
+use crate::state::{
+    BotStatus,
+    SharedBotState,
+};
 use crate::venue;
 
 /// How long a bot gets to stop before it is aborted.
@@ -612,7 +628,10 @@ pub(crate) async fn reset_symbol_state<V: Venue>(
     min_notional: Option<Decimal>,
 ) -> bool {
     use rust_decimal::Decimal;
-    use tikr_core::{Side, Size};
+    use tikr_core::{
+        Side,
+        Size,
+    };
     use tracing::info;
 
     let mut ok = true;
@@ -709,8 +728,16 @@ async fn flatten_with_limit_fallback<V: Venue>(
     qty: tikr_core::Size,
 ) -> bool {
     use std::time::Duration;
-    use tikr_core::{Price, QuoteKind, Size, TimeInForce};
-    use tikr_venue::{QuoteIntent, VenueError};
+    use tikr_core::{
+        Price,
+        QuoteKind,
+        Size,
+        TimeInForce,
+    };
+    use tikr_venue::{
+        QuoteIntent,
+        VenueError,
+    };
     use tracing::info;
 
     let limit_price = match venue.snapshot(symbol).await {

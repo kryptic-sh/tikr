@@ -18,12 +18,18 @@
 //! `X-MBX-USED-WEIGHT-1M` header so the orchestrator can watch how close it is
 //! to the IP weight cap (USD-M futures: 2400/min).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{
+    AtomicU64,
+    Ordering,
+};
 
 use reqwest::Response;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tikr_venue::{VenueError, quotable};
+use tikr_venue::{
+    VenueError,
+    quotable,
+};
 
 use crate::errors::parse_binance_error_code;
 use crate::outcome::unknown;

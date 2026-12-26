@@ -21,11 +21,19 @@
 
 use std::{
     fmt,
-    ops::{Add, Mul, Neg, Sub},
+    ops::{
+        Add,
+        Mul,
+        Neg,
+        Sub,
+    },
     sync::Arc,
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize,
+    Serialize,
+};
 
 pub use uuid::Uuid;
 

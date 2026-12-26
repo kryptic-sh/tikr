@@ -5,19 +5,47 @@ use std::path::PathBuf;
 use anyhow::Result;
 use rust_decimal::Decimal;
 use std::str::FromStr;
-use tikr_backtest::fill_sim::{FillSim, FillSimConfig, VenueFees};
+use tikr_backtest::fill_sim::{
+    FillSim,
+    FillSimConfig,
+    VenueFees,
+};
 use tikr_binance::BinanceClient;
 use tikr_core::Symbol;
-use tikr_paper::{BotSpec, InventoryBoostConfig, PositionCap, RunnerConfig, StrategyChoice};
+use tikr_paper::{
+    BotSpec,
+    InventoryBoostConfig,
+    PositionCap,
+    RunnerConfig,
+    StrategyChoice,
+};
 use tikr_strategy::{
-    AvellanedaStoikovConfig, EwmaConfig, FlatMmConfig, GlftConfig, HydraConfig, JokerConfig,
-    LadderReentryConfig, LayeredGridConfig, LiqFadeConfig, MantisConfig, MicroMeanReversionConfig,
-    RsiMrConfig, SimpleGapConfig, SpreadScalpConfig, StaticGridConfig, StranglerConfig, TideConfig,
-    VolleyConfig, WaveConfig,
+    AvellanedaStoikovConfig,
+    EwmaConfig,
+    FlatMmConfig,
+    GlftConfig,
+    HydraConfig,
+    JokerConfig,
+    LadderReentryConfig,
+    LayeredGridConfig,
+    LiqFadeConfig,
+    MantisConfig,
+    MicroMeanReversionConfig,
+    RsiMrConfig,
+    SimpleGapConfig,
+    SpreadScalpConfig,
+    StaticGridConfig,
+    StranglerConfig,
+    TideConfig,
+    VolleyConfig,
+    WaveConfig,
 };
 use tokio::sync::watch;
 
-use crate::config::{BotConfig, LgParams};
+use crate::config::{
+    BotConfig,
+    LgParams,
+};
 
 /// Convert a parsed `BotConfig` into a runnable `BotSpec`.
 ///

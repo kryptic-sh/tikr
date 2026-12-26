@@ -12,17 +12,33 @@
 use reqwest::Client as HttpClient;
 use serde::Deserialize;
 use serde_json::Value;
-use tikr_core::{QuoteId, Side};
+use tikr_core::{
+    QuoteId,
+    Side,
+};
 use tikr_venue::VenueError;
 use tracing::info;
 use uuid::Uuid;
 
-use crate::errors::{is_cancel_idempotent, parse_binance_error_code};
+use crate::errors::{
+    is_cancel_idempotent,
+    parse_binance_error_code,
+};
 use crate::exchange_info::ExchangeInfoResponse;
 use crate::gate::WritePermit;
-use crate::http::{network_err, read_json, read_typed};
-use crate::outcome::{send_err, unknown};
-use crate::sign::{BinanceKeyMaterial, append_auth_dispatch};
+use crate::http::{
+    network_err,
+    read_json,
+    read_typed,
+};
+use crate::outcome::{
+    send_err,
+    unknown,
+};
+use crate::sign::{
+    BinanceKeyMaterial,
+    append_auth_dispatch,
+};
 
 // ---------------------------------------------------------------------------
 // Order response

@@ -6,20 +6,48 @@
 //! single SIGINT cleanly stops all tasks (each flushes its remaining buffer
 //! before exiting).
 
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::path::{
+    Path,
+    PathBuf,
+};
+use std::time::{
+    Duration,
+    Instant,
+};
 
-use clap::{Parser, ValueEnum};
+use clap::{
+    Parser,
+    ValueEnum,
+};
 use futures::StreamExt;
 use polars::prelude::*;
-use tikr_binance::mark_price_stream::{self, MarkUpdate};
-use tikr_binance::{BinanceEnv, depth_stream, trade_stream};
+use tikr_binance::mark_price_stream::{
+    self,
+    MarkUpdate,
+};
+use tikr_binance::{
+    BinanceEnv,
+    depth_stream,
+    trade_stream,
+};
 use tikr_core::{
-    Asset, MarketEvent, MarketKind, Price, Side, Size, Snapshot, Symbol, Timestamp, VenueId,
+    Asset,
+    MarketEvent,
+    MarketKind,
+    Price,
+    Side,
+    Size,
+    Snapshot,
+    Symbol,
+    Timestamp,
+    VenueId,
 };
 use tokio::signal;
 use tokio::sync::broadcast;
-use tracing::{info, warn};
+use tracing::{
+    info,
+    warn,
+};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum EnvArg {

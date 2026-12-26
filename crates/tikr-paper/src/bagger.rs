@@ -35,7 +35,10 @@
 //! execution (synthetic close fill in backtest, `market_close` live) and feeds
 //! state across ticks.
 
-use tikr_core::{Decimal, Side};
+use tikr_core::{
+    Decimal,
+    Side,
+};
 
 /// Tunable parameters. Each mechanism is enabled by its own positive parameter;
 /// all default to `0` (the whole bagger off). Percent fields are percent of the

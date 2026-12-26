@@ -22,12 +22,24 @@
 //! Write actions on mainnet envs require `TIKR_BINANCE_ENABLE_MAINNET=1`.
 //! The client enforces this; sign functions are unconditional.
 
-use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use ed25519_dalek::{Signer, SigningKey};
-use hmac::{Hmac, Mac};
+use base64::{
+    Engine,
+    engine::general_purpose::STANDARD as BASE64_STANDARD,
+};
+use ed25519_dalek::{
+    Signer,
+    SigningKey,
+};
+use hmac::{
+    Hmac,
+    Mac,
+};
 use sha2::Sha256;
 use std::fmt;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{
+    SystemTime,
+    UNIX_EPOCH,
+};
 use tikr_venue::VenueError;
 
 type HmacSha256 = Hmac<Sha256>;

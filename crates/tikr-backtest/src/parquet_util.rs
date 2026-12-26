@@ -20,7 +20,11 @@ const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
 /// missing files, or unreadable files. Never panics — IO errors return
 /// `false`.
 pub fn is_complete_parquet(path: &Path) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
+    use std::io::{
+        Read,
+        Seek,
+        SeekFrom,
+    };
     let Ok(mut f) = std::fs::File::open(path) else {
         return false;
     };

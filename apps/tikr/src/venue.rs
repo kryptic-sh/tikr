@@ -10,11 +10,25 @@ use anyhow::Result;
 use reqwest::Client as HttpClient;
 use tikr_binance::user_stream::subscribe_user_data_stream_cancellable;
 use tikr_binance::{
-    BinanceClient, BinanceEnv, BinanceKeyMaterial, env_with_product_fallback,
-    load_credentials_from_file, load_key_material_from_env, product_var,
+    BinanceClient,
+    BinanceEnv,
+    BinanceKeyMaterial,
+    env_with_product_fallback,
+    load_credentials_from_file,
+    load_key_material_from_env,
+    product_var,
 };
-use tikr_core::{Asset, Fill, MarketKind, Symbol, VenueId};
-use tokio::sync::{mpsc, watch};
+use tikr_core::{
+    Asset,
+    Fill,
+    MarketKind,
+    Symbol,
+    VenueId,
+};
+use tokio::sync::{
+    mpsc,
+    watch,
+};
 
 /// Parse an env string like `"futures-testnet"` / `"futures-mainnet"`.
 pub fn parse_env(s: &str) -> Result<BinanceEnv> {

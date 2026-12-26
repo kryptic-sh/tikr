@@ -7,8 +7,14 @@
 
 use reqwest::Client as HttpClient;
 use serde_json::Value;
-use tikr_core::{QuoteId, Side};
-use tikr_venue::{VenueError, quotable};
+use tikr_core::{
+    QuoteId,
+    Side,
+};
+use tikr_venue::{
+    VenueError,
+    quotable,
+};
 use tracing::info;
 use uuid::Uuid;
 

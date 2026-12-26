@@ -8,9 +8,22 @@
 
 use futures::stream::StreamExt;
 use std::time::Duration;
-use tikr_core::{Asset, MarketEvent, MarketKind, Symbol, VenueId};
-use tikr_hyperliquid::{Hyperliquid, HyperliquidConfig, HyperliquidEnv};
-use tikr_venue::{Venue, VenueError};
+use tikr_core::{
+    Asset,
+    MarketEvent,
+    MarketKind,
+    Symbol,
+    VenueId,
+};
+use tikr_hyperliquid::{
+    Hyperliquid,
+    HyperliquidConfig,
+    HyperliquidEnv,
+};
+use tikr_venue::{
+    Venue,
+    VenueError,
+};
 
 fn testnet_symbol() -> Symbol {
     Symbol {

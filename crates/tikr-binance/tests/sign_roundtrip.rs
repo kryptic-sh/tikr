@@ -17,9 +17,20 @@
 //! | Query | `symbol=LTCBTC&side=BUY&type=LIMIT&timeInForce=GTC&quantity=1&price=0.1&recvWindow=5000&timestamp=1499827319559` |
 //! | Expected signature | `c8db56825ae71d6d79447849e617115f4a920fa2acdcab2b053c4b2838bd6b71` |
 
-use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use ed25519_dalek::{SigningKey, VerifyingKey};
-use tikr_binance::sign::{BinanceKeyMaterial, sign_query, sign_query_dispatch, sign_query_ed25519};
+use base64::{
+    Engine,
+    engine::general_purpose::STANDARD as BASE64_STANDARD,
+};
+use ed25519_dalek::{
+    SigningKey,
+    VerifyingKey,
+};
+use tikr_binance::sign::{
+    BinanceKeyMaterial,
+    sign_query,
+    sign_query_dispatch,
+    sign_query_ed25519,
+};
 
 // ---------------------------------------------------------------------------
 // HMAC tests

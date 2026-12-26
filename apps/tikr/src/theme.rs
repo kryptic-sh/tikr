@@ -12,9 +12,16 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
-use hjkl_theme::{Theme, loader};
+use hjkl_theme::{
+    Theme,
+    loader,
+};
 use hjkl_theme_tui::ToRatatui;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{
+    Color,
+    Modifier,
+    Style,
+};
 
 /// Bundled default theme, embedded at compile time.
 const DEFAULT_THEME_TOML: &str = include_str!("../themes/default.toml");

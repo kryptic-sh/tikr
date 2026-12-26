@@ -1,22 +1,56 @@
 use super::*;
-use crate::dispatch::tests::{Bench, network};
+use crate::dispatch::tests::{
+    Bench,
+    network,
+};
 use crate::runner::run_with_resume;
 use crate::runner::tests::{
-    Bidder, Call, Op, book_event, fill_sim, long_two, make_symbol, quiet_venue, run_live_for,
+    Bidder,
+    Call,
+    Op,
+    book_event,
+    fill_sim,
+    long_two,
+    make_symbol,
+    quiet_venue,
+    run_live_for,
     test_config,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{
+    AtomicBool,
+    Ordering,
+};
+use std::sync::{
+    Arc,
+    RwLock,
+};
 use std::time::Duration;
 use tempfile::TempDir;
 use tikr_core::{
-    Level, MarketEvent, Notional, Position, Price, QuoteKind, Side, SignedSize, Size, Snapshot,
-    TimeInForce, Timestamp,
+    Level,
+    MarketEvent,
+    Notional,
+    Position,
+    Price,
+    QuoteKind,
+    Side,
+    SignedSize,
+    Size,
+    Snapshot,
+    TimeInForce,
+    Timestamp,
 };
 use tikr_strategy::{
-    Action, LadderReentry, LadderReentryConfig, MicroMeanReversion, MicroMeanReversionConfig,
+    Action,
+    LadderReentry,
+    LadderReentryConfig,
+    MicroMeanReversion,
+    MicroMeanReversionConfig,
 };
-use tikr_venue::{OpenOrder, QuoteId};
+use tikr_venue::{
+    OpenOrder,
+    QuoteId,
+};
 use tokio::sync::watch;
 
 fn micro_mean_reversion() -> MicroMeanReversion {

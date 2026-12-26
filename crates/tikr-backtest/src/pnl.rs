@@ -3,7 +3,17 @@
 //!
 //! [issue #12]: https://github.com/kryptic-sh/tikr/issues/12
 
-use tikr_core::{Decimal, Fill, Notional, Position, Price, Side, SignedSize, Size, Symbol};
+use tikr_core::{
+    Decimal,
+    Fill,
+    Notional,
+    Position,
+    Price,
+    Side,
+    SignedSize,
+    Size,
+    Symbol,
+};
 
 /// Sign of a non-zero `Decimal` as `+1` or `-1`. Zero returns `0`.
 fn sign(d: Decimal) -> Decimal {
@@ -222,7 +232,15 @@ pub struct PnLReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tikr_core::{Asset, Decimal, MarketKind, Side, Symbol, Timestamp, VenueId};
+    use tikr_core::{
+        Asset,
+        Decimal,
+        MarketKind,
+        Side,
+        Symbol,
+        Timestamp,
+        VenueId,
+    };
     use tikr_venue::QuoteId;
 
     fn make_symbol() -> Symbol {

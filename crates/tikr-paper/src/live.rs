@@ -10,7 +10,10 @@
 //! `Arc<RwLock<Option<LiveSnapshot>>>` on every fill *and* every regular
 //! snapshot tick. Nothing in here is persisted — restarts start fresh.
 
-use tikr_core::{Decimal, Side};
+use tikr_core::{
+    Decimal,
+    Side,
+};
 
 /// Live, point-in-time snapshot of bot state. Updated on every fill +
 /// every `snapshot_every_n_events`.

@@ -17,18 +17,38 @@
 
 use reqwest::Client as HttpClient;
 use serde_json::Value;
-use tikr_core::{QuoteId, Side, TimeInForce};
+use tikr_core::{
+    QuoteId,
+    Side,
+    TimeInForce,
+};
 use tikr_venue::VenueError;
-use tracing::{info, warn};
+use tracing::{
+    info,
+    warn,
+};
 use uuid::Uuid;
 
 use crate::amend::still_resting;
-use crate::errors::{is_cancel_idempotent, parse_binance_error_code};
+use crate::errors::{
+    is_cancel_idempotent,
+    parse_binance_error_code,
+};
 use crate::exchange_info::ExchangeInfoResponse;
 use crate::gate::WritePermit;
-use crate::http::{network_err, read_json, read_typed};
-use crate::outcome::{send_err, unknown};
-use crate::sign::{BinanceKeyMaterial, append_auth_dispatch};
+use crate::http::{
+    network_err,
+    read_json,
+    read_typed,
+};
+use crate::outcome::{
+    send_err,
+    unknown,
+};
+use crate::sign::{
+    BinanceKeyMaterial,
+    append_auth_dispatch,
+};
 
 /// USD-M futures account balance values for one margin asset.
 #[derive(Debug, Clone, Copy, Default)]
@@ -1765,7 +1785,15 @@ pub async fn get_user_trades(
 /// fill-reconciliation correctness) is unit-testable without a live HTTP call.
 pub(crate) fn parse_user_trades(body: &Value) -> Result<Vec<tikr_core::Fill>, VenueError> {
     use std::str::FromStr;
-    use tikr_core::{Asset, Decimal, Fill, Notional, Price, Size, Timestamp};
+    use tikr_core::{
+        Asset,
+        Decimal,
+        Fill,
+        Notional,
+        Price,
+        Size,
+        Timestamp,
+    };
 
     let arr = body.as_array().ok_or_else(|| {
         VenueError::Internal(Box::new(std::io::Error::other(
@@ -2227,7 +2255,10 @@ fn try_parse_error(body: &Value) -> Option<VenueError> {
 #[cfg(test)]
 mod user_trades_tests {
     use super::parse_user_trades;
-    use tikr_core::{Decimal, Side};
+    use tikr_core::{
+        Decimal,
+        Side,
+    };
 
     #[test]
     fn parses_user_trades_with_trade_ids() {
@@ -2456,7 +2487,10 @@ mod batch_tests {
 #[cfg(test)]
 mod balance_tests {
     use super::parse_balances;
-    use serde_json::{Value, json};
+    use serde_json::{
+        Value,
+        json,
+    };
 
     fn row(asset: &str, balance: &str, available: &str) -> Value {
         json!({

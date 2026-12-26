@@ -41,10 +41,23 @@
 
 use std::collections::HashSet;
 
-use tikr_core::{Decimal, MarketEvent, Price, QuoteKind, Side, Size, Symbol, TimeInForce};
+use tikr_core::{
+    Decimal,
+    MarketEvent,
+    Price,
+    QuoteKind,
+    Side,
+    Size,
+    Symbol,
+    TimeInForce,
+};
 use tikr_venue::QuoteIntent;
 
-use crate::{Action, Strategy, StrategyContext};
+use crate::{
+    Action,
+    Strategy,
+    StrategyContext,
+};
 
 /// Hard ceiling on the rolling candle window (capacity guard); the live window
 /// length is `WaveConfig.auto_candle_window`, clamped to this.
@@ -1173,7 +1186,15 @@ impl Strategy for Wave {
 mod tests {
     use super::*;
     use tikr_core::{
-        Asset, Fill, Level, MarketKind, Notional, Position, SignedSize, Snapshot, Timestamp,
+        Asset,
+        Fill,
+        Level,
+        MarketKind,
+        Notional,
+        Position,
+        SignedSize,
+        Snapshot,
+        Timestamp,
         VenueId,
     };
     use tikr_venue::QuoteId;

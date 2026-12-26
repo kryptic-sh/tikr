@@ -2,27 +2,84 @@
 //! the order is cancelled, filled or lost. Also what the strategy is told of a
 //! fill of that order, or of a bagger's.
 
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{
+    Arc,
+    Mutex,
+};
+use std::time::{
+    Duration,
+    SystemTime,
+    UNIX_EPOCH,
+};
 
 use tikr_core::{
-    Asset, Decimal, Fill, MarketEvent, Notional, Price, Side, Size, TimeInForce, Timestamp,
+    Asset,
+    Decimal,
+    Fill,
+    MarketEvent,
+    Notional,
+    Price,
+    Side,
+    Size,
+    TimeInForce,
+    Timestamp,
 };
 use tikr_strategy::{
-    Action, LadderReentry, LadderReentryConfig, LayeredGrid, LayeredGridConfig, RsiMr, RsiMrConfig,
-    SimpleGap, SimpleGapConfig, StaticGrid, StaticGridConfig, Strategy, StrategyContext,
+    Action,
+    LadderReentry,
+    LadderReentryConfig,
+    LayeredGrid,
+    LayeredGridConfig,
+    RsiMr,
+    RsiMrConfig,
+    SimpleGap,
+    SimpleGapConfig,
+    StaticGrid,
+    StaticGridConfig,
+    Strategy,
+    StrategyContext,
 };
-use tikr_venue::{OpenOrder, OrderState, QuoteId, QuoteIntent, VenueError};
-use tokio::sync::{mpsc, watch};
-use tokio::time::{Instant, sleep_until};
+use tikr_venue::{
+    OpenOrder,
+    OrderState,
+    QuoteId,
+    QuoteIntent,
+    VenueError,
+};
+use tokio::sync::{
+    mpsc,
+    watch,
+};
+use tokio::time::{
+    Instant,
+    sleep_until,
+};
 
-use crate::dispatch::tests::{Bench, network, refused};
-use crate::runner::tests::{
-    Call, MockVenue, Op, book_event, fill_sim, long_two, make_symbol, quiet_venue, test_config,
+use crate::dispatch::tests::{
+    Bench,
+    network,
+    refused,
 };
-use crate::runner::{RunnerConfig, run_with_resume};
+use crate::runner::tests::{
+    Call,
+    MockVenue,
+    Op,
+    book_event,
+    fill_sim,
+    long_two,
+    make_symbol,
+    quiet_venue,
+    test_config,
+};
+use crate::runner::{
+    RunnerConfig,
+    run_with_resume,
+};
 use crate::unknown::tests::unanswered;
-use crate::unknown::{LOOKUP_TRIES, Origin};
+use crate::unknown::{
+    LOOKUP_TRIES,
+    Origin,
+};
 
 /// Cancels everything on the book updates with these numbers.
 pub(crate) struct Canceller(pub(crate) Vec<u64>);

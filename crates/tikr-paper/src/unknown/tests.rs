@@ -1,8 +1,21 @@
 use super::*;
-use crate::dispatch::tests::{Bench, network};
-use crate::dispatch::{RETRY_FIRST, RETRY_MAX};
-use crate::runner::tests::{Call, Op};
-use tikr_core::{Decimal, Size, TimeInForce};
+use crate::dispatch::tests::{
+    Bench,
+    network,
+};
+use crate::dispatch::{
+    RETRY_FIRST,
+    RETRY_MAX,
+};
+use crate::runner::tests::{
+    Call,
+    Op,
+};
+use tikr_core::{
+    Decimal,
+    Size,
+    TimeInForce,
+};
 use tikr_strategy::Action;
 use tikr_venue::QuoteId;
 

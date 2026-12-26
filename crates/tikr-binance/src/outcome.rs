@@ -6,11 +6,20 @@ use std::fmt::Display;
 use reqwest::Client as HttpClient;
 use serde_json::Value;
 use tikr_core::QuoteId;
-use tikr_venue::{OrderState, VenueError};
+use tikr_venue::{
+    OrderState,
+    VenueError,
+};
 use uuid::Uuid;
 
-use crate::http::{network_err, read_json};
-use crate::sign::{BinanceKeyMaterial, append_auth_dispatch};
+use crate::http::{
+    network_err,
+    read_json,
+};
+use crate::sign::{
+    BinanceKeyMaterial,
+    append_auth_dispatch,
+};
 
 /// A request that may or may not have been carried out.
 pub(crate) fn unknown(reason: impl Display) -> VenueError {

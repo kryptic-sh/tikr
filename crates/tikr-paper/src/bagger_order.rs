@@ -26,13 +26,45 @@
 //! All of this lives in memory: a restart cancels all orders and forgets it.
 
 use tikr_backtest::fill_sim::FillSim;
-use tikr_core::{Decimal, Price, QuoteKind, Side, Size, TimeInForce};
-use tikr_venue::{OrderState, QuoteId, QuoteIntent, Venue, VenueError};
-use tracing::{error, info, warn};
+use tikr_core::{
+    Decimal,
+    Price,
+    QuoteKind,
+    Side,
+    Size,
+    TimeInForce,
+};
+use tikr_venue::{
+    OrderState,
+    QuoteId,
+    QuoteIntent,
+    Venue,
+    VenueError,
+};
+use tracing::{
+    error,
+    info,
+    warn,
+};
 
-use crate::bagger::{BaggerConfig, BaggerState, FlattenCommit, FlattenDecision, GuardInput};
-use crate::dispatch::{Backoff, LiveDispatch, Market, RETRY_FIRST};
-use crate::held_exit::{close_at_market, is_post_only_race, reducing_side};
+use crate::bagger::{
+    BaggerConfig,
+    BaggerState,
+    FlattenCommit,
+    FlattenDecision,
+    GuardInput,
+};
+use crate::dispatch::{
+    Backoff,
+    LiveDispatch,
+    Market,
+    RETRY_FIRST,
+};
+use crate::held_exit::{
+    close_at_market,
+    is_post_only_race,
+    reducing_side,
+};
 use crate::runner::POSITION_NOISE;
 use crate::runner_order::RunnerOrder;
 use crate::take_profit::TakeProfit;

@@ -7,7 +7,11 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{
+    Arc,
+    Mutex,
+    OnceLock,
+};
 
 // Concurrent preset sweeps are allocation-heavy (Decimal ops, per-event Vec
 // churn, Symbol clones across many tasks). The default system allocator
@@ -18,31 +22,102 @@ use std::sync::{Arc, Mutex, OnceLock};
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use async_trait::async_trait;
-use clap::{Parser, ValueEnum};
-use futures::stream::{self, BoxStream};
-use tikr_backtest::fill_sim::{FillSim, FillSimConfig, VenueFees};
+use clap::{
+    Parser,
+    ValueEnum,
+};
+use futures::stream::{
+    self,
+    BoxStream,
+};
+use tikr_backtest::fill_sim::{
+    FillSim,
+    FillSimConfig,
+    VenueFees,
+};
 use tikr_backtest::liquidation::LiquidationConfig;
-use tikr_backtest::replay::{LoadedReplayData, ParquetReplay, ReplayConfig, deep_clone_symbol};
+use tikr_backtest::replay::{
+    LoadedReplayData,
+    ParquetReplay,
+    ReplayConfig,
+    deep_clone_symbol,
+};
 use tikr_core::{
-    Asset, Decimal, Fill, MarketEvent, MarketKind, Position, SignedSize, Size, Snapshot, Symbol,
+    Asset,
+    Decimal,
+    Fill,
+    MarketEvent,
+    MarketKind,
+    Position,
+    SignedSize,
+    Size,
+    Snapshot,
+    Symbol,
     VenueId,
 };
 use tikr_paper::{
-    FundingConfig, InventoryBoostConfig, PaperReport, RunnerConfig, SkimConfig, run_with_resume,
+    FundingConfig,
+    InventoryBoostConfig,
+    PaperReport,
+    RunnerConfig,
+    SkimConfig,
+    run_with_resume,
 };
 use tikr_strategy::{
-    AvellanedaStoikov, AvellanedaStoikovConfig, EwmaConfig, FlatMm, FlatMmConfig, Glft, GlftConfig,
-    Hawk, HawkConfig, Hydra, HydraConfig, Keel, KeelConfig, KeelMode, LadderReentry,
-    LadderReentryConfig, LayeredGrid, LayeredGridConfig, LiqFade, LiqFadeConfig,
-    MicroMeanReversion, MicroMeanReversionConfig, MicroPrice, MicroPriceConfig, Rebalance,
-    RebalanceConfig, SimpleGap, SimpleGapConfig, SpreadScalp, SpreadScalpConfig, StaticGrid,
-    StaticGridConfig, Strategy, Tidal, TidalConfig, Tide, TideConfig, TopOfBook, TopOfBookConfig,
-    Wave, WaveConfig,
+    AvellanedaStoikov,
+    AvellanedaStoikovConfig,
+    EwmaConfig,
+    FlatMm,
+    FlatMmConfig,
+    Glft,
+    GlftConfig,
+    Hawk,
+    HawkConfig,
+    Hydra,
+    HydraConfig,
+    Keel,
+    KeelConfig,
+    KeelMode,
+    LadderReentry,
+    LadderReentryConfig,
+    LayeredGrid,
+    LayeredGridConfig,
+    LiqFade,
+    LiqFadeConfig,
+    MicroMeanReversion,
+    MicroMeanReversionConfig,
+    MicroPrice,
+    MicroPriceConfig,
+    Rebalance,
+    RebalanceConfig,
+    SimpleGap,
+    SimpleGapConfig,
+    SpreadScalp,
+    SpreadScalpConfig,
+    StaticGrid,
+    StaticGridConfig,
+    Strategy,
+    Tidal,
+    TidalConfig,
+    Tide,
+    TideConfig,
+    TopOfBook,
+    TopOfBookConfig,
+    Wave,
+    WaveConfig,
 };
-use tikr_venue::{QuoteId, QuoteIntent, Venue, VenueError};
+use tikr_venue::{
+    QuoteId,
+    QuoteIntent,
+    Venue,
+    VenueError,
+};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
-use tracing::{info, warn};
+use tracing::{
+    info,
+    warn,
+};
 
 /// Venue environment for `--autodetect-filters` exchangeInfo lookups. Local
 /// (not `tikr_binance::BinanceEnv`) because tikr-binance depends on tikr-paper,

@@ -13,7 +13,10 @@
 //! Used by `compare --tick-size auto --step-size auto` so the operator
 //! doesn't have to remember per-symbol filters.
 
-use std::path::{Path, PathBuf};
+use std::path::{
+    Path,
+    PathBuf,
+};
 
 use polars::prelude::*;
 use tikr_core::Decimal;

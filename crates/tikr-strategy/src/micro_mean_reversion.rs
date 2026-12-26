@@ -16,11 +16,26 @@
 //!     never crossing, never below break-even) to bank a small win on a partial
 //!     bounce instead of holding to the inventory cap.
 
-use tikr_core::{Decimal, MarketEvent, Price, QuoteKind, Side, Size, Symbol, TimeInForce};
+use tikr_core::{
+    Decimal,
+    MarketEvent,
+    Price,
+    QuoteKind,
+    Side,
+    Size,
+    Symbol,
+    TimeInForce,
+};
 use tikr_venue::QuoteIntent;
 
 use crate::{
-    Action, Strategy, StrategyContext, cancel_exits, compute_mid_strict, exit_anchor, exit_past,
+    Action,
+    Strategy,
+    StrategyContext,
+    cancel_exits,
+    compute_mid_strict,
+    exit_anchor,
+    exit_past,
     exit_past_entry,
 };
 
@@ -494,7 +509,15 @@ impl Strategy for MicroMeanReversion {
 mod tests {
     use super::*;
     use tikr_core::{
-        Asset, Level, MarketKind, Notional, Position, SignedSize, Snapshot, Timestamp, VenueId,
+        Asset,
+        Level,
+        MarketKind,
+        Notional,
+        Position,
+        SignedSize,
+        Snapshot,
+        Timestamp,
+        VenueId,
     };
     use tikr_venue::QuoteId;
 

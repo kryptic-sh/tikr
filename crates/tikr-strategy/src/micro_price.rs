@@ -26,10 +26,22 @@
 //! Optional inventory skew mirrors [`crate::TopOfBook`] — long → both shift
 //! DOWN, short → both shift UP — to mean-revert position.
 
-use tikr_core::{Decimal, MarketEvent, Position, Price, Size, Snapshot, Timestamp};
+use tikr_core::{
+    Decimal,
+    MarketEvent,
+    Position,
+    Price,
+    Size,
+    Snapshot,
+    Timestamp,
+};
 
 use crate::{
-    Action, Strategy, StrategyContext, inventory_skew_price, post_only_pair,
+    Action,
+    Strategy,
+    StrategyContext,
+    inventory_skew_price,
+    post_only_pair,
     should_requote_on_tick_drift,
 };
 
@@ -191,7 +203,16 @@ impl Strategy for MicroPrice {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tikr_core::{Asset, Level, MarketKind, Notional, Position, SignedSize, Symbol, VenueId};
+    use tikr_core::{
+        Asset,
+        Level,
+        MarketKind,
+        Notional,
+        Position,
+        SignedSize,
+        Symbol,
+        VenueId,
+    };
 
     fn sym() -> Symbol {
         Symbol {

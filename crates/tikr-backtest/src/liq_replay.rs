@@ -21,11 +21,21 @@
 //! }
 //! ```
 
-use std::path::{Path, PathBuf};
+use std::path::{
+    Path,
+    PathBuf,
+};
 
 use polars::prelude::*;
 use tikr_core::Decimal;
-use tikr_core::{LiqEvent, Notional, Price, Side, Size, Timestamp};
+use tikr_core::{
+    LiqEvent,
+    Notional,
+    Price,
+    Side,
+    Size,
+    Timestamp,
+};
 
 /// Errors returned by liquidation-replay construction or iteration.
 #[derive(Debug, thiserror::Error)]
@@ -250,7 +260,13 @@ fn load_one(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tikr_core::{Notional, Price, Side, Size, Timestamp};
+    use tikr_core::{
+        Notional,
+        Price,
+        Side,
+        Size,
+        Timestamp,
+    };
 
     fn ev(ts: u64, side: Side, n: u64) -> LiqEvent {
         LiqEvent {

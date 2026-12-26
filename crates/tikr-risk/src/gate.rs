@@ -1,8 +1,16 @@
 //! Core risk-gate trait, decision types, limits, and the [`BasicRiskGate`] impl.
 
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize,
+    Serialize,
+};
 use tikr_backtest::pnl::PnLReport;
-use tikr_core::{Notional, Side, SignedSize, Timestamp};
+use tikr_core::{
+    Notional,
+    Side,
+    SignedSize,
+    Timestamp,
+};
 use tikr_strategy::Action;
 use tikr_venue::QuoteIntent;
 
@@ -236,8 +244,20 @@ fn action_intent(action: &Action) -> Option<&QuoteIntent> {
 mod tests {
     use super::*;
     use tikr_core::{
-        Asset, Decimal, MarketKind, Notional, Position, Price, QuoteKind, Side, SignedSize, Size,
-        Symbol, TimeInForce, Timestamp, VenueId,
+        Asset,
+        Decimal,
+        MarketKind,
+        Notional,
+        Position,
+        Price,
+        QuoteKind,
+        Side,
+        SignedSize,
+        Size,
+        Symbol,
+        TimeInForce,
+        Timestamp,
+        VenueId,
     };
     use tikr_strategy::Action;
     use tikr_venue::QuoteIntent;

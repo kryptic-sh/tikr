@@ -12,7 +12,10 @@
 //! (wrong type hash, wrong field order, wrong chainId, etc.) this test will
 //! produce a different signature and fail.
 
-use alloy_primitives::{B256, keccak256};
+use alloy_primitives::{
+    B256,
+    keccak256,
+};
 use alloy_signer::Signer;
 use alloy_signer_local::PrivateKeySigner;
 

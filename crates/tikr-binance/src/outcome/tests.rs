@@ -1,18 +1,46 @@
 //! What each answer means, against a local listener.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc,
+    Mutex,
+};
 use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
-use futures::{SinkExt, StreamExt};
-use reqwest::Client as HttpClient;
-use serde_json::{Value, json};
-use tikr_core::{
-    Asset, Decimal, MarketKind, Price, QuoteKind, Side, Size, Symbol, TimeInForce, VenueId,
+use futures::{
+    SinkExt,
+    StreamExt,
 };
-use tikr_venue::{ClientId, OrderState, QuoteId, QuoteIntent, Venue, VenueError};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use reqwest::Client as HttpClient;
+use serde_json::{
+    Value,
+    json,
+};
+use tikr_core::{
+    Asset,
+    Decimal,
+    MarketKind,
+    Price,
+    QuoteKind,
+    Side,
+    Size,
+    Symbol,
+    TimeInForce,
+    VenueId,
+};
+use tikr_venue::{
+    ClientId,
+    OrderState,
+    QuoteId,
+    QuoteIntent,
+    Venue,
+    VenueError,
+};
+use tokio::io::{
+    AsyncReadExt,
+    AsyncWriteExt,
+};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
@@ -20,7 +48,10 @@ use uuid::Uuid;
 use crate::exchange_info::parse_exchange_info;
 use crate::sign::BinanceKeyMaterial;
 use crate::ws_order::WsOrderClient;
-use crate::{BinanceClient, BinanceEnv};
+use crate::{
+    BinanceClient,
+    BinanceEnv,
+};
 
 /// How a listener treats one request.
 #[derive(Clone)]

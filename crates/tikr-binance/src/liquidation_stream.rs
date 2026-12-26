@@ -16,16 +16,33 @@
 //! futures env returns [`VenueError::Rejected`] immediately.
 
 use futures::SinkExt;
-use futures::stream::{BoxStream, StreamExt};
+use futures::stream::{
+    BoxStream,
+    StreamExt,
+};
 use serde::Deserialize;
 use std::str::FromStr;
 use std::time::Duration;
-use tikr_core::{Decimal, LiquidationEvent, Price, Side, Timestamp};
+use tikr_core::{
+    Decimal,
+    LiquidationEvent,
+    Price,
+    Side,
+    Timestamp,
+};
 use tikr_venue::VenueError;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
-use tracing::{debug, warn};
+use tokio_tungstenite::{
+    MaybeTlsStream,
+    WebSocketStream,
+    connect_async,
+    tungstenite::Message,
+};
+use tracing::{
+    debug,
+    warn,
+};
 
 use crate::BinanceEnv;
 

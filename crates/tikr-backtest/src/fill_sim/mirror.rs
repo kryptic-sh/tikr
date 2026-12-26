@@ -3,11 +3,25 @@
 
 use std::time::Duration;
 
-use tikr_core::{Decimal, Price, Size, Symbol, TimeInForce, Timestamp};
-use tikr_venue::{OpenOrder, QuoteId, QuoteIntent};
+use tikr_core::{
+    Decimal,
+    Price,
+    Size,
+    Symbol,
+    TimeInForce,
+    Timestamp,
+};
+use tikr_venue::{
+    OpenOrder,
+    QuoteId,
+    QuoteIntent,
+};
 use tokio::time::Instant;
 
-use super::{FillSim, LiveQuote};
+use super::{
+    FillSim,
+    LiveQuote,
+};
 
 /// How long after the venue accepts an order its listing may still lack it.
 const LISTING_LAG: Duration = Duration::from_secs(5);
@@ -184,10 +198,23 @@ impl FillSim {
 mod tests {
     use std::collections::HashSet;
 
-    use tikr_core::{Asset, Level, MarketEvent, MarketKind, QuoteKind, Side, Snapshot, VenueId};
+    use tikr_core::{
+        Asset,
+        Level,
+        MarketEvent,
+        MarketKind,
+        QuoteKind,
+        Side,
+        Snapshot,
+        VenueId,
+    };
 
     use super::*;
-    use crate::fill_sim::{FillSimConfig, MANAGER_KEPT, VenueFees};
+    use crate::fill_sim::{
+        FillSimConfig,
+        MANAGER_KEPT,
+        VenueFees,
+    };
 
     fn dec(text: &str) -> Decimal {
         Decimal::from_str_exact(text).unwrap()

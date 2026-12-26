@@ -38,12 +38,30 @@
 use std::collections::VecDeque;
 
 use tikr_core::{
-    Decimal, LiqEvent, MarketEvent, Price, QuoteKind, Side, Size, Symbol, TimeInForce,
+    Decimal,
+    LiqEvent,
+    MarketEvent,
+    Price,
+    QuoteKind,
+    Side,
+    Size,
+    Symbol,
+    TimeInForce,
 };
 use tikr_venue::QuoteIntent;
 
-use crate::risk::{self, RiskConfig, RiskDecision};
-use crate::{Action, Strategy, StrategyContext, cancel_exits, exit_anchor};
+use crate::risk::{
+    self,
+    RiskConfig,
+    RiskDecision,
+};
+use crate::{
+    Action,
+    Strategy,
+    StrategyContext,
+    cancel_exits,
+    exit_anchor,
+};
 
 /// Configuration for [`LiqFade`].
 #[derive(Debug, Clone)]
@@ -786,7 +804,15 @@ impl LiqFade {
 mod tests {
     use super::*;
     use tikr_core::{
-        Asset, Fill, Level, MarketKind, Notional, Position, SignedSize, Snapshot, Timestamp,
+        Asset,
+        Fill,
+        Level,
+        MarketKind,
+        Notional,
+        Position,
+        SignedSize,
+        Snapshot,
+        Timestamp,
         VenueId,
     };
     use tikr_venue::QuoteId;

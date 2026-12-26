@@ -19,17 +19,47 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use tikr_backtest::fill_sim::FillSim;
-use tikr_core::{Decimal, Side, Size, Snapshot, Symbol, Timestamp};
+use tikr_core::{
+    Decimal,
+    Side,
+    Size,
+    Snapshot,
+    Symbol,
+    Timestamp,
+};
 use tikr_strategy::Action;
-use tikr_venue::{QuoteId, QuoteIntent, Venue, VenueError};
+use tikr_venue::{
+    QuoteId,
+    QuoteIntent,
+    Venue,
+    VenueError,
+};
 use tokio::time::Instant;
-use tracing::{debug, info, warn};
+use tracing::{
+    debug,
+    info,
+    warn,
+};
 
 use crate::exit_due::ExitDue;
-use crate::held_exit::{HeldExits, Standing, is_close, keep_nearest, reducing_side, rests_against};
-use crate::own_orders::{Dropped, Order, OwnOrders};
+use crate::held_exit::{
+    HeldExits,
+    Standing,
+    is_close,
+    keep_nearest,
+    reducing_side,
+    rests_against,
+};
+use crate::own_orders::{
+    Dropped,
+    Order,
+    OwnOrders,
+};
 use crate::position_cap::PositionCap;
-use crate::unknown::{Origin, UnknownOrders};
+use crate::unknown::{
+    Origin,
+    UnknownOrders,
+};
 
 /// Max consecutive venue rejections per side before switching to single-sided quoting.
 /// When one side hits this threshold, that side is skipped in subsequent quote rounds
@@ -800,15 +830,38 @@ pub(crate) fn record_side_failure(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::held_exit::{Cancelled, close_at_market};
-    use crate::runner::tests::{Call, MockVenue, Op, fill_sim, make_symbol};
+    use crate::held_exit::{
+        Cancelled,
+        close_at_market,
+    };
+    use crate::runner::tests::{
+        Call,
+        MockVenue,
+        Op,
+        fill_sim,
+        make_symbol,
+    };
     use crate::unknown::tests::unanswered;
     use tikr_core::{
-        Asset, Fill, Level, MarketEvent, Notional, Position, Price, QuoteKind, SignedSize,
+        Asset,
+        Fill,
+        Level,
+        MarketEvent,
+        Notional,
+        Position,
+        Price,
+        QuoteKind,
+        SignedSize,
         TimeInForce,
     };
-    use tikr_strategy::{Strategy, StrategyContext};
-    use tikr_venue::{OpenOrder, OrderState};
+    use tikr_strategy::{
+        Strategy,
+        StrategyContext,
+    };
+    use tikr_venue::{
+        OpenOrder,
+        OrderState,
+    };
 
     /// A runner's live side: one unit long, unless a test says otherwise.
     pub(crate) struct Bench {

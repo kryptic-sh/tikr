@@ -17,7 +17,10 @@ use std::collections::VecDeque;
 
 use tikr_backtest::fill_sim::FillSim;
 use tikr_core::Decimal;
-use tikr_venue::{OrderState, QuoteId};
+use tikr_venue::{
+    OrderState,
+    QuoteId,
+};
 use tracing::warn;
 
 use crate::dispatch::Backoff;

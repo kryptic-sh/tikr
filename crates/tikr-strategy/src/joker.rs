@@ -23,11 +23,23 @@
 use std::collections::HashMap;
 
 use tikr_core::{
-    Decimal, MarketEvent, Price, QuoteKind, Side, Size, Symbol, TimeInForce, Timestamp,
+    Decimal,
+    MarketEvent,
+    Price,
+    QuoteKind,
+    Side,
+    Size,
+    Symbol,
+    TimeInForce,
+    Timestamp,
 };
 use tikr_venue::QuoteIntent;
 
-use crate::{Action, Strategy, StrategyContext};
+use crate::{
+    Action,
+    Strategy,
+    StrategyContext,
+};
 
 /// Grace window during which a just-emitted (side, price) placement counts
 /// as coverage even though it hasn't shown up in `ctx.open_quotes` yet
@@ -273,7 +285,16 @@ impl Strategy for Joker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tikr_core::{Asset, Level, MarketKind, Position, SignedSize, Snapshot, Timestamp, VenueId};
+    use tikr_core::{
+        Asset,
+        Level,
+        MarketKind,
+        Position,
+        SignedSize,
+        Snapshot,
+        Timestamp,
+        VenueId,
+    };
     use tikr_venue::QuoteId;
 
     fn sym() -> Symbol {

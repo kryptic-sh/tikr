@@ -6,12 +6,24 @@
 //! increases the reducing-side order size.
 
 use tikr_core::{
-    Decimal, MarketEvent, Price, QuoteKind, Side, Size, Snapshot, TimeInForce, Timestamp,
+    Decimal,
+    MarketEvent,
+    Price,
+    QuoteKind,
+    Side,
+    Size,
+    Snapshot,
+    TimeInForce,
+    Timestamp,
 };
 use tikr_venue::QuoteIntent;
 
 use crate::risk;
-use crate::{Action, Strategy, StrategyContext};
+use crate::{
+    Action,
+    Strategy,
+    StrategyContext,
+};
 
 /// Configuration for [`SpreadScalp`].
 #[derive(Debug, Clone)]
@@ -478,7 +490,16 @@ impl Strategy for SpreadScalpOld {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tikr_core::{Asset, Level, MarketKind, Notional, Position, SignedSize, Symbol, VenueId};
+    use tikr_core::{
+        Asset,
+        Level,
+        MarketKind,
+        Notional,
+        Position,
+        SignedSize,
+        Symbol,
+        VenueId,
+    };
 
     fn sym() -> Symbol {
         Symbol {

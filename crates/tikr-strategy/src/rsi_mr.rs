@@ -32,11 +32,24 @@
 use std::collections::VecDeque;
 
 use tikr_core::{
-    Decimal, MarketEvent, Price, QuoteKind, Side, Size, Symbol, TimeInForce, Timestamp,
+    Decimal,
+    MarketEvent,
+    Price,
+    QuoteKind,
+    Side,
+    Size,
+    Symbol,
+    TimeInForce,
+    Timestamp,
 };
 use tikr_venue::QuoteIntent;
 
-use crate::{Action, Strategy, StrategyContext, cancel_exits};
+use crate::{
+    Action,
+    Strategy,
+    StrategyContext,
+    cancel_exits,
+};
 
 /// Configuration for [`RsiMr`].
 #[derive(Debug, Clone)]
@@ -691,7 +704,14 @@ impl Strategy for RsiMr {
 mod tests {
     use super::*;
     use tikr_core::{
-        Asset, Fill, Level, MarketKind, Notional, Position as CorePos, SignedSize, Snapshot,
+        Asset,
+        Fill,
+        Level,
+        MarketKind,
+        Notional,
+        Position as CorePos,
+        SignedSize,
+        Snapshot,
         VenueId,
     };
     use tikr_venue::QuoteId;

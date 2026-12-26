@@ -4,7 +4,12 @@
 //! `Strategy` impl in `mod.rs` free of arithmetic noise and makes each
 //! transform unit-testable in isolation.
 
-use tikr_core::{Decimal, Price, Size, Snapshot};
+use tikr_core::{
+    Decimal,
+    Price,
+    Size,
+    Snapshot,
+};
 
 /// Top-of-book view: best bid + ask prices and sizes. Returns `None`
 /// when either side is empty.
@@ -114,7 +119,14 @@ pub fn quote_size(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tikr_core::{Asset, Level, MarketKind, Symbol, Timestamp, VenueId};
+    use tikr_core::{
+        Asset,
+        Level,
+        MarketKind,
+        Symbol,
+        Timestamp,
+        VenueId,
+    };
 
     fn snap(bid: i64, bsz: i64, ask: i64, asz: i64) -> Snapshot {
         let symbol = Symbol {

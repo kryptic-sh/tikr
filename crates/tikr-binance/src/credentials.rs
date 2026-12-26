@@ -57,9 +57,16 @@ pub enum CredentialError {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::{Mutex, PoisonError};
+    use std::sync::{
+        Mutex,
+        PoisonError,
+    };
 
-    use crate::{BinanceEnv, load_credentials_from_file, load_key_material_from_env};
+    use crate::{
+        BinanceEnv,
+        load_credentials_from_file,
+        load_key_material_from_env,
+    };
 
     /// Made up, and what no error may hold.
     const SECRET: &str = "madeup-secret-4f1c";

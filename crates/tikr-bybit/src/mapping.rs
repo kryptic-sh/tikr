@@ -1,6 +1,9 @@
 //! Symbol + side mapping between tikr core types and Bybit V5 wire types.
 
-use tikr_core::{Side, Symbol};
+use tikr_core::{
+    Side,
+    Symbol,
+};
 
 /// Build a Bybit V5 symbol string (uppercase base+quote, no separator).
 ///

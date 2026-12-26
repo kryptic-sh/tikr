@@ -20,10 +20,23 @@
 //! - `inner_ticks` — ticks from mid to the first order on each side (`0` = at
 //!   the mid tick).
 
-use tikr_core::{Decimal, MarketEvent, Price, QuoteKind, Side, Size, Symbol, TimeInForce};
+use tikr_core::{
+    Decimal,
+    MarketEvent,
+    Price,
+    QuoteKind,
+    Side,
+    Size,
+    Symbol,
+    TimeInForce,
+};
 use tikr_venue::QuoteIntent;
 
-use crate::{Action, Strategy, StrategyContext};
+use crate::{
+    Action,
+    Strategy,
+    StrategyContext,
+};
 
 /// Reconcile cadence: rebuild the order batch at most once per second.
 const RECONCILE_INTERVAL_NS: u64 = 1_000_000_000;
@@ -192,7 +205,15 @@ impl Strategy for Strangler {
 mod tests {
     use super::*;
     use tikr_core::{
-        Asset, Level, MarketKind, Notional, Position, SignedSize, Snapshot, Timestamp, VenueId,
+        Asset,
+        Level,
+        MarketKind,
+        Notional,
+        Position,
+        SignedSize,
+        Snapshot,
+        Timestamp,
+        VenueId,
     };
     use tikr_venue::QuoteId;
 

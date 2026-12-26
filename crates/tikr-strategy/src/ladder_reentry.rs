@@ -4,10 +4,26 @@
 //! fill: one same-side continuation farther from the fill, and one opposite-
 //! side reentry closer to the fill.
 
-use tikr_core::{Decimal, Fill, MarketEvent, Price, QuoteKind, Side, Size, Symbol, TimeInForce};
+use tikr_core::{
+    Decimal,
+    Fill,
+    MarketEvent,
+    Price,
+    QuoteKind,
+    Side,
+    Size,
+    Symbol,
+    TimeInForce,
+};
 use tikr_venue::QuoteIntent;
 
-use crate::{Action, Strategy, StrategyContext, compute_mid_strict, exit_past_entry};
+use crate::{
+    Action,
+    Strategy,
+    StrategyContext,
+    compute_mid_strict,
+    exit_past_entry,
+};
 
 /// Configuration for [`LadderReentry`].
 #[derive(Debug, Clone)]
@@ -225,7 +241,15 @@ impl Strategy for LadderReentry {
 mod tests {
     use super::*;
     use tikr_core::{
-        Asset, Level, MarketKind, Notional, Position, SignedSize, Snapshot, Timestamp, VenueId,
+        Asset,
+        Level,
+        MarketKind,
+        Notional,
+        Position,
+        SignedSize,
+        Snapshot,
+        Timestamp,
+        VenueId,
     };
     use tikr_venue::QuoteId;
 

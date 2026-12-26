@@ -1,8 +1,16 @@
 //! [`PaperReport`] — extends [`tikr_backtest::pnl::PnLReport`] with runtime stats.
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{
+    Deserialize,
+    Deserializer,
+    Serialize,
+    Serializer,
+};
 use std::str::FromStr;
-use tikr_core::{Decimal, Notional};
+use tikr_core::{
+    Decimal,
+    Notional,
+};
 use tikr_risk::RiskState;
 
 /// Current schema version of [`PaperReport`]'s serialized form.

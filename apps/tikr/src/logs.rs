@@ -5,11 +5,20 @@
 //! buffer. Events without a symbol span are dropped (TUI doesn't need
 //! account-wide noise).
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::collections::{
+    HashMap,
+    VecDeque,
+};
+use std::sync::{
+    Arc,
+    Mutex,
+};
 
 use tracing::field::Visit;
-use tracing::{Event, Subscriber};
+use tracing::{
+    Event,
+    Subscriber,
+};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::registry::LookupSpan;

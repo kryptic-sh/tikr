@@ -42,7 +42,10 @@ pub fn load_latest_snapshot(dir: &Path) -> Option<PaperReport> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
-    use tikr_core::{Decimal, Notional};
+    use tikr_core::{
+        Decimal,
+        Notional,
+    };
 
     fn fixture_report() -> PaperReport {
         PaperReport {

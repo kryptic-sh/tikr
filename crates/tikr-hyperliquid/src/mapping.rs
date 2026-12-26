@@ -22,8 +22,21 @@ use crate::exchange::quote_id_from_oid;
 use crate::messages::*;
 use std::str::FromStr;
 use tikr_core::{
-    Asset, Decimal, Fill, Level, MarketEvent, Notional, Position, Price, QuoteId, SignedSize, Size,
-    Snapshot, Symbol, Timestamp, Uuid,
+    Asset,
+    Decimal,
+    Fill,
+    Level,
+    MarketEvent,
+    Notional,
+    Position,
+    Price,
+    QuoteId,
+    SignedSize,
+    Size,
+    Snapshot,
+    Symbol,
+    Timestamp,
+    Uuid,
 };
 use tikr_venue::OpenOrder;
 use tracing::warn;

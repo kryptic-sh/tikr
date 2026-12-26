@@ -37,22 +37,50 @@
 //! Binance API keys can be restricted to a list of IPs. For testnet testing,
 //! disable the IP whitelist OR add your runner's public IP.
 
-use clap::{Parser, ValueEnum};
+use clap::{
+    Parser,
+    ValueEnum,
+};
 use reqwest::Client as HttpClient;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tikr_backtest::fill_sim::{FillSim, FillSimConfig, VenueFees};
+use tikr_backtest::fill_sim::{
+    FillSim,
+    FillSimConfig,
+    VenueFees,
+};
 use tikr_binance::{
-    BinanceClient, BinanceEnv, BinanceKeyMaterial, env_with_product_fallback,
-    load_credentials_from_file, load_key_material_from_env, product_var,
+    BinanceClient,
+    BinanceEnv,
+    BinanceKeyMaterial,
+    env_with_product_fallback,
+    load_credentials_from_file,
+    load_key_material_from_env,
+    product_var,
     user_stream::subscribe_user_data_stream,
 };
-use tikr_core::{Asset, Decimal, MarketKind, Symbol, VenueId};
-use tikr_paper::{RunnerConfig, run_with_resume};
-use tikr_strategy::{LayeredGrid, LayeredGridConfig, Strategy};
+use tikr_core::{
+    Asset,
+    Decimal,
+    MarketKind,
+    Symbol,
+    VenueId,
+};
+use tikr_paper::{
+    RunnerConfig,
+    run_with_resume,
+};
+use tikr_strategy::{
+    LayeredGrid,
+    LayeredGridConfig,
+    Strategy,
+};
 use tokio::signal;
 use tokio::sync::watch;
-use tracing::{info, warn};
+use tracing::{
+    info,
+    warn,
+};
 
 // ---------------------------------------------------------------------------
 // CLI

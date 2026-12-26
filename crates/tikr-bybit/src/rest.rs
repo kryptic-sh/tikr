@@ -31,7 +31,15 @@
 
 use serde::Deserialize;
 use std::str::FromStr;
-use tikr_core::{Decimal, Level, Price, Size, Snapshot, Symbol, Timestamp};
+use tikr_core::{
+    Decimal,
+    Level,
+    Price,
+    Size,
+    Snapshot,
+    Symbol,
+    Timestamp,
+};
 use tikr_venue::VenueError;
 
 use crate::BybitEnv;

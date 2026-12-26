@@ -6,10 +6,19 @@
 //! `handle_mouse` and [`apply_highlight`] / [`finalize_copy`] from the
 //! draw / run loops.
 
-use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    MouseButton,
+    MouseEvent,
+    MouseEventKind,
+};
 use hjkl_clipboard::backend::ssh_aware::SshAwareBackend;
 use hjkl_clipboard::{
-    Backend, BackendKind, Capabilities, Clipboard, ClipboardError, MimeType,
+    Backend,
+    BackendKind,
+    Capabilities,
+    Clipboard,
+    ClipboardError,
+    MimeType,
     Selection as ClipSelection,
 };
 use ratatui::buffer::Buffer;

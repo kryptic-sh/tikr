@@ -19,8 +19,15 @@
 //! emit `Action::Requote { id, intent }` instead of `Cancel + Quote`
 //! for in-place updates.
 
-use tikr_core::{Decimal, Price, Size};
-use tikr_venue::{QuoteId, QuoteIntent};
+use tikr_core::{
+    Decimal,
+    Price,
+    Size,
+};
+use tikr_venue::{
+    QuoteId,
+    QuoteIntent,
+};
 
 use super::resting_orders::Resting;
 use crate::Action;
@@ -96,7 +103,15 @@ pub fn drop_side(resting: Option<&Resting>) -> Vec<Action> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tikr_core::{Asset, MarketKind, QuoteKind, Side, Symbol, TimeInForce, VenueId};
+    use tikr_core::{
+        Asset,
+        MarketKind,
+        QuoteKind,
+        Side,
+        Symbol,
+        TimeInForce,
+        VenueId,
+    };
 
     fn resting(price: i64, size: i64, id: Option<QuoteId>) -> Resting {
         Resting {

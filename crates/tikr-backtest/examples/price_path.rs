@@ -1,8 +1,17 @@
 //! Dump first/min/max/last + decile path of a symbol's per-minute mid.
 //! Usage: cargo run --release --example price_path -- <data_dir>
 use std::path::PathBuf;
-use tikr_backtest::replay::{LoadedReplayData, ReplayConfig};
-use tikr_core::{Asset, Decimal, MarketKind, Symbol, VenueId};
+use tikr_backtest::replay::{
+    LoadedReplayData,
+    ReplayConfig,
+};
+use tikr_core::{
+    Asset,
+    Decimal,
+    MarketKind,
+    Symbol,
+    VenueId,
+};
 
 fn main() {
     let dir = std::env::args().nth(1).expect("data_dir arg");

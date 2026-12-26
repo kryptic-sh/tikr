@@ -42,16 +42,44 @@
 //! single-symbol example covers v0 testnet trading. See issue #38.
 
 use alloy_signer_local::PrivateKeySigner;
-use clap::{Parser, ValueEnum};
+use clap::{
+    Parser,
+    ValueEnum,
+};
 use std::path::PathBuf;
-use tikr_backtest::fill_sim::{FillSim, FillSimConfig, VenueFees};
-use tikr_core::{Asset, Decimal, MarketKind, Symbol, VenueId};
-use tikr_hyperliquid::{Hyperliquid, HyperliquidConfig, HyperliquidEnv, subscribe_user_events};
-use tikr_paper::{RunnerConfig, run_with_resume};
-use tikr_strategy::{LayeredGrid, LayeredGridConfig, Strategy};
+use tikr_backtest::fill_sim::{
+    FillSim,
+    FillSimConfig,
+    VenueFees,
+};
+use tikr_core::{
+    Asset,
+    Decimal,
+    MarketKind,
+    Symbol,
+    VenueId,
+};
+use tikr_hyperliquid::{
+    Hyperliquid,
+    HyperliquidConfig,
+    HyperliquidEnv,
+    subscribe_user_events,
+};
+use tikr_paper::{
+    RunnerConfig,
+    run_with_resume,
+};
+use tikr_strategy::{
+    LayeredGrid,
+    LayeredGridConfig,
+    Strategy,
+};
 use tokio::signal;
 use tokio::sync::watch;
-use tracing::{info, warn};
+use tracing::{
+    info,
+    warn,
+};
 
 // ---------------------------------------------------------------------------
 // CLI

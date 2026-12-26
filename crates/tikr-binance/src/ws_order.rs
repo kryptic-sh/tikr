@@ -32,27 +32,55 @@
 //! non-futures environments (`SpotMainnet`, `SpotTestnet`).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicU64,
+    Ordering::Relaxed,
+};
 use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 use futures::SinkExt;
 use futures::stream::StreamExt;
-use tikr_core::{QuoteId, Side, TimeInForce};
-use tikr_venue::{VenueError, quotable};
+use tikr_core::{
+    QuoteId,
+    Side,
+    TimeInForce,
+};
+use tikr_venue::{
+    VenueError,
+    quotable,
+};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
-use tracing::{info, warn};
+use tokio::sync::{
+    mpsc,
+    oneshot,
+};
+use tokio_tungstenite::{
+    MaybeTlsStream,
+    WebSocketStream,
+    connect_async,
+    tungstenite::Message,
+};
+use tracing::{
+    info,
+    warn,
+};
 use uuid::Uuid;
 
 use crate::BinanceEnv;
 use crate::amend::still_resting;
-use crate::errors::{code_and_msg, parse_binance_error_code};
+use crate::errors::{
+    code_and_msg,
+    parse_binance_error_code,
+};
 use crate::gate::WritePermit;
 use crate::http::DEFAULT_IP_BAN_MS;
 use crate::outcome::unknown;
-use crate::sign::{BinanceKeyMaterial, sign_query_ed25519, timestamp_ms};
+use crate::sign::{
+    BinanceKeyMaterial,
+    sign_query_ed25519,
+    timestamp_ms,
+};
 use crate::user_stream::session_logon_signed_string;
 
 // ---------------------------------------------------------------------------
@@ -664,7 +692,10 @@ fn tif_to_str(tif: TimeInForce) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tikr_core::{Side, TimeInForce};
+    use tikr_core::{
+        Side,
+        TimeInForce,
+    };
 
     // -----------------------------------------------------------------------
     // build_place_params
@@ -911,7 +942,10 @@ mod tests {
     /// A refusal, or a reply that is no JSON, can hold what the logon sent.
     #[tokio::test]
     async fn a_refused_logon_does_not_quote_the_reply() {
-        use crate::outcome::tests::{shown, ws_replying};
+        use crate::outcome::tests::{
+            shown,
+            ws_replying,
+        };
         for reply in [
             r#"{"id":"tikr-wsorder-logon","status":401,"result":{"apiKey":"madeup-api-key"}}"#,
             "apiKey=madeup-api-key",
@@ -929,7 +963,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_logon_leaves_out_a_message_that_quotes_it() {
-        use crate::outcome::tests::{shown, ws_replying};
+        use crate::outcome::tests::{
+            shown,
+            ws_replying,
+        };
         let reply = r#"{"id":"tikr-wsorder-logon","status":401,"error":{"code":-1022,"msg":"signature=0badc0de"}}"#;
         let url = ws_replying(Some(reply)).await;
         let key = SigningKey::from_bytes(&[7; 32]);

@@ -49,18 +49,47 @@
 //! write-side method returns `VenueError::Rejected` before any network call.
 
 use crate::HyperliquidEnv;
-use alloy_primitives::{Address, B256, keccak256};
+use alloy_primitives::{
+    Address,
+    B256,
+    keccak256,
+};
 use alloy_signer::Signer;
 use alloy_signer_local::PrivateKeySigner;
 use reqwest::Client as HttpClient;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{
+    Value,
+    json,
+};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tikr_core::{Asset, Decimal, Fill, Notional, Price, QuoteId, Size, Timestamp};
-use tikr_venue::{ClientId, VenueError};
-use tracing::{info, warn};
+use std::sync::atomic::{
+    AtomicU64,
+    Ordering,
+};
+use std::time::{
+    Duration,
+    SystemTime,
+    UNIX_EPOCH,
+};
+use tikr_core::{
+    Asset,
+    Decimal,
+    Fill,
+    Notional,
+    Price,
+    QuoteId,
+    Size,
+    Timestamp,
+};
+use tikr_venue::{
+    ClientId,
+    VenueError,
+};
+use tracing::{
+    info,
+    warn,
+};
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------------

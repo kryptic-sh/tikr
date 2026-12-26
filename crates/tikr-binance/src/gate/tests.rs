@@ -2,11 +2,28 @@
 
 use std::time::Duration;
 
-use tikr_core::{Price, Side, Size};
-use tikr_venue::{Venue, VenueError};
+use tikr_core::{
+    Price,
+    Side,
+    Size,
+};
+use tikr_venue::{
+    Venue,
+    VenueError,
+};
 
-use crate::outcome::tests::{Reply, client, intent, listener, order, symbol};
-use crate::{BinanceClient, BinanceEnv};
+use crate::outcome::tests::{
+    Reply,
+    client,
+    intent,
+    listener,
+    order,
+    symbol,
+};
+use crate::{
+    BinanceClient,
+    BinanceEnv,
+};
 
 /// A mainnet client of a listener, with the gate as given.
 fn mainnet(url: String, writes_enabled: bool) -> BinanceClient {

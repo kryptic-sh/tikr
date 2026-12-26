@@ -21,7 +21,10 @@
 //! - the raw POST JSON string, or
 //! - the GET query-string (sorted, `?` stripped) when there is no body.
 
-use hmac::{Hmac, Mac};
+use hmac::{
+    Hmac,
+    Mac,
+};
 use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;

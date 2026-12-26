@@ -3,11 +3,24 @@
 
 use crate::{
     fill_sim::FillSim,
-    pnl::{PnLReport, PositionTracker},
+    pnl::{
+        PnLReport,
+        PositionTracker,
+    },
     replay::Replay,
 };
-use tikr_core::{Decimal, MarketEvent, Price, Snapshot, Symbol, Timestamp};
-use tikr_strategy::{Strategy, StrategyContext};
+use tikr_core::{
+    Decimal,
+    MarketEvent,
+    Price,
+    Snapshot,
+    Symbol,
+    Timestamp,
+};
+use tikr_strategy::{
+    Strategy,
+    StrategyContext,
+};
 
 /// Drive `replay` end-to-end against `strategy` and `fill_sim`, accumulating
 /// fills into a [`PositionTracker`] for `symbol`. Returns the final report

@@ -16,16 +16,42 @@ pub mod resting_orders;
 pub use crate::risk;
 
 use tikr_core::{
-    Decimal, MarketEvent, Price, QuoteKind, Side, Size, Snapshot, TimeInForce, Timestamp,
+    Decimal,
+    MarketEvent,
+    Price,
+    QuoteKind,
+    Side,
+    Size,
+    Snapshot,
+    TimeInForce,
+    Timestamp,
 };
 use tikr_venue::QuoteIntent;
 
-use crate::{Action, Strategy, StrategyContext};
-use adverse_tracker::{AdverseConfig, AdverseTracker};
-use book_state::{Top, quote_size, size_at_least_min_notional};
-use policy::{DiffDecision, apply as policy_apply, diff as policy_diff};
+use crate::{
+    Action,
+    Strategy,
+    StrategyContext,
+};
+use adverse_tracker::{
+    AdverseConfig,
+    AdverseTracker,
+};
+use book_state::{
+    Top,
+    quote_size,
+    size_at_least_min_notional,
+};
+use policy::{
+    DiffDecision,
+    apply as policy_apply,
+    diff as policy_diff,
+};
 use resting_orders::RestingOrders;
-use risk::{RiskConfig, RiskDecision};
+use risk::{
+    RiskConfig,
+    RiskDecision,
+};
 
 /// Configuration for [`SpreadScalp`].
 #[derive(Debug, Clone)]
@@ -1115,7 +1141,16 @@ impl Strategy for SpreadScalp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tikr_core::{Asset, Level, MarketKind, Notional, Position, SignedSize, Symbol, VenueId};
+    use tikr_core::{
+        Asset,
+        Level,
+        MarketKind,
+        Notional,
+        Position,
+        SignedSize,
+        Symbol,
+        VenueId,
+    };
 
     fn sym() -> Symbol {
         Symbol {

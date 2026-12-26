@@ -1,24 +1,70 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{
+    AtomicUsize,
+    Ordering,
+};
+use std::sync::{
+    Arc,
+    Mutex,
+};
 use std::time::Duration;
 
 use anyhow::Context as _;
 use async_trait::async_trait;
 use futures::StreamExt;
-use futures::stream::{self, BoxStream};
-use rust_decimal::Decimal;
-use tikr_backtest::fill_sim::{FillSim, FillSimConfig, VenueFees};
-use tikr_core::{
-    Asset, Level, MarketEvent, MarketKind, Notional, Position, Price, Side, SignedSize, Size,
-    Snapshot, Symbol, Timestamp, VenueId,
+use futures::stream::{
+    self,
+    BoxStream,
 };
-use tikr_paper::{BotHandle, OwnOrders, PositionCap};
-use tikr_strategy::{Action, Strategy, StrategyContext};
-use tikr_venue::{QuoteId, QuoteIntent, Venue, VenueError};
-use tokio::sync::{mpsc, watch};
+use rust_decimal::Decimal;
+use tikr_backtest::fill_sim::{
+    FillSim,
+    FillSimConfig,
+    VenueFees,
+};
+use tikr_core::{
+    Asset,
+    Level,
+    MarketEvent,
+    MarketKind,
+    Notional,
+    Position,
+    Price,
+    Side,
+    SignedSize,
+    Size,
+    Snapshot,
+    Symbol,
+    Timestamp,
+    VenueId,
+};
+use tikr_paper::{
+    BotHandle,
+    OwnOrders,
+    PositionCap,
+};
+use tikr_strategy::{
+    Action,
+    Strategy,
+    StrategyContext,
+};
+use tikr_venue::{
+    QuoteId,
+    QuoteIntent,
+    Venue,
+    VenueError,
+};
+use tokio::sync::{
+    mpsc,
+    watch,
+};
 
 use super::{
-    SpawnedBot, flatten_with_limit_fallback, ready_bot, ready_symbol, stop_and_cancel, supervise,
+    SpawnedBot,
+    flatten_with_limit_fallback,
+    ready_bot,
+    ready_symbol,
+    stop_and_cancel,
+    supervise,
 };
 use crate::state::SharedBotState;
 

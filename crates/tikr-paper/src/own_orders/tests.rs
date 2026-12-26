@@ -1,16 +1,47 @@
 use std::sync::atomic::Ordering;
 
 use rust_decimal::Decimal;
-use tikr_core::{MarketEvent, Price, QuoteKind, Side, Size, TimeInForce};
-use tikr_strategy::{Action, Strategy, StrategyContext};
-use tikr_venue::{OpenOrder, OrderState, QuoteId, QuoteIntent, VenueError};
-use tokio::sync::{mpsc, watch};
+use tikr_core::{
+    MarketEvent,
+    Price,
+    QuoteKind,
+    Side,
+    Size,
+    TimeInForce,
+};
+use tikr_strategy::{
+    Action,
+    Strategy,
+    StrategyContext,
+};
+use tikr_venue::{
+    OpenOrder,
+    OrderState,
+    QuoteId,
+    QuoteIntent,
+    VenueError,
+};
+use tokio::sync::{
+    mpsc,
+    watch,
+};
 
 use super::*;
-use crate::dispatch::tests::{Bench, network};
+use crate::dispatch::tests::{
+    Bench,
+    network,
+};
 use crate::runner::run_with_resume;
 use crate::runner::tests::{
-    Call, MockVenue, Op, book_event, fill_sim, long_two, make_symbol, quiet_venue, run_live_for,
+    Call,
+    MockVenue,
+    Op,
+    book_event,
+    fill_sim,
+    long_two,
+    make_symbol,
+    quiet_venue,
+    run_live_for,
     test_config,
 };
 use crate::unknown::tests::unanswered;

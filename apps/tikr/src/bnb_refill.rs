@@ -15,12 +15,22 @@
 //!   - BNB value hasn't dropped below `min_balance_usdt`
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{
+    Duration,
+    Instant,
+};
 
 use rust_decimal::Decimal;
-use tikr_binance::{BinanceClient, BinanceEnv, BinanceKeyMaterial};
+use tikr_binance::{
+    BinanceClient,
+    BinanceEnv,
+    BinanceKeyMaterial,
+};
 use tokio::sync::watch;
-use tracing::{info, warn};
+use tracing::{
+    info,
+    warn,
+};
 
 use crate::state::SharedBotState;
 

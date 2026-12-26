@@ -18,7 +18,10 @@
 use std::path::Path;
 
 use polars::prelude::*;
-use tikr_core::{Decimal, Price};
+use tikr_core::{
+    Decimal,
+    Price,
+};
 
 /// Errors returned by mark-series construction.
 #[derive(Debug, thiserror::Error)]

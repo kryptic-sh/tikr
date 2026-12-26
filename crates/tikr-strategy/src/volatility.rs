@@ -22,7 +22,11 @@
 //! counts computed returns (NOT raw `on_book_update` calls — the first call
 //! only seeds the previous mid).
 
-use tikr_core::{Decimal, Price, Timestamp};
+use tikr_core::{
+    Decimal,
+    Price,
+    Timestamp,
+};
 
 /// Number of computed-return samples required before downstream strategies
 /// should trust [`EwmaVolatility::current_var`]. First [`EwmaVolatility::on_book_update`]

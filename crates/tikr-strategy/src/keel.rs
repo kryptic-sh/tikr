@@ -27,13 +27,33 @@
 //! liquidation — is the judge of whether the bag stays bounded by bounces or
 //! grows to a wipe.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{
+    HashMap,
+    HashSet,
+};
 
 use rust_decimal::prelude::ToPrimitive as _;
-use tikr_core::{Decimal, MarketEvent, Price, QuoteKind, Side, Size, Symbol, TimeInForce};
-use tikr_venue::{QuoteId, QuoteIntent};
+use tikr_core::{
+    Decimal,
+    MarketEvent,
+    Price,
+    QuoteKind,
+    Side,
+    Size,
+    Symbol,
+    TimeInForce,
+};
+use tikr_venue::{
+    QuoteId,
+    QuoteIntent,
+};
 
-use crate::{Action, Strategy, StrategyContext, compute_mid_strict};
+use crate::{
+    Action,
+    Strategy,
+    StrategyContext,
+    compute_mid_strict,
+};
 
 /// Which averaging mechanic the strategy uses (see module docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -648,7 +668,11 @@ impl Strategy for Keel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tikr_core::{Asset, MarketKind, VenueId};
+    use tikr_core::{
+        Asset,
+        MarketKind,
+        VenueId,
+    };
 
     fn sym() -> Symbol {
         Symbol {

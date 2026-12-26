@@ -22,7 +22,10 @@ pub struct StopSignals {
 impl StopSignals {
     #[cfg(unix)]
     pub fn listen() -> std::io::Result<Self> {
-        use tokio::signal::unix::{SignalKind, signal};
+        use tokio::signal::unix::{
+            SignalKind,
+            signal,
+        };
         Ok(Self {
             interrupt: signal(SignalKind::interrupt())?,
             terminate: signal(SignalKind::terminate())?,

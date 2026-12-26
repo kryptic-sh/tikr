@@ -22,7 +22,10 @@
 //!
 //! Credentials loaded from env: `MEXC_API_KEY`, `MEXC_API_SECRET`.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{
+    BTreeSet,
+    VecDeque,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::RwLock as StdRwLock;
@@ -30,7 +33,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize,
+    Serialize,
+};
 use tikr_core::Side;
 use tikr_mexc::MexcClient;
 use tikr_mexc::spot::OpenOrder;
@@ -39,12 +45,24 @@ use tikr_paper::live::LiveSnapshot;
 use tikr_venue::VenueError;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, sleep_until, timeout_at};
-use tracing::{error, info, warn};
+use tokio::time::{
+    Instant,
+    sleep_until,
+    timeout_at,
+};
+use tracing::{
+    error,
+    info,
+    warn,
+};
 use uuid::Uuid;
 
 use crate::config::BagboyConfig;
-use crate::state::{BotStatus, BotView, SharedBotState};
+use crate::state::{
+    BotStatus,
+    BotView,
+    SharedBotState,
+};
 
 /// The client id of every buy bagboy places starts with this: a stop cancels
 /// those, and leaves the orders made by hand.

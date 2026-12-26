@@ -19,11 +19,29 @@ pub mod sign;
 pub mod trade_stream;
 
 use async_trait::async_trait;
-use futures::stream::{BoxStream, StreamExt};
+use futures::stream::{
+    BoxStream,
+    StreamExt,
+};
 use std::str::FromStr;
 
-use tikr_core::{Decimal, MarketEvent, Notional, Position, Price, SignedSize, Size, Symbol};
-use tikr_venue::{OpenOrder, QuoteId, QuoteIntent, Venue, VenueError};
+use tikr_core::{
+    Decimal,
+    MarketEvent,
+    Notional,
+    Position,
+    Price,
+    SignedSize,
+    Size,
+    Symbol,
+};
+use tikr_venue::{
+    OpenOrder,
+    QuoteId,
+    QuoteIntent,
+    Venue,
+    VenueError,
+};
 
 /// Bybit V5 environment (mainnet vs testnet, linear product).
 ///

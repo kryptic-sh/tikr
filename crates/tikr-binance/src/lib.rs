@@ -77,19 +77,49 @@ pub use sign::BinanceKeyMaterial;
 use async_trait::async_trait;
 use depth_stream::binance_symbol;
 use exchange_info::{
-    ExchangeInfoCache, order_amounts, parse_exchange_info, round_price_for_side, round_size,
+    ExchangeInfoCache,
+    order_amounts,
+    parse_exchange_info,
+    round_price_for_side,
+    round_size,
 };
 use futures::stream::BoxStream;
 use gate::WritePermit;
 use reqwest::Client as HttpClient;
-use std::collections::{HashMap, VecDeque};
-use std::fmt;
-use std::sync::{Arc, Mutex};
-use tikr_core::{
-    Fill, MarketEvent, Position, Price, Side, SignedSize, Size, Snapshot, Symbol, Timestamp,
+use std::collections::{
+    HashMap,
+    VecDeque,
 };
-use tikr_venue::{BatchLimit, ClientId, OrderState, QuoteId, QuoteIntent, Venue, VenueError};
-use tracing::{info, warn};
+use std::fmt;
+use std::sync::{
+    Arc,
+    Mutex,
+};
+use tikr_core::{
+    Fill,
+    MarketEvent,
+    Position,
+    Price,
+    Side,
+    SignedSize,
+    Size,
+    Snapshot,
+    Symbol,
+    Timestamp,
+};
+use tikr_venue::{
+    BatchLimit,
+    ClientId,
+    OrderState,
+    QuoteId,
+    QuoteIntent,
+    Venue,
+    VenueError,
+};
+use tracing::{
+    info,
+    warn,
+};
 use uuid::Uuid;
 
 /// Wrap a depth stream so a lagging consumer can never back up the upstream

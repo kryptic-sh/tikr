@@ -98,12 +98,36 @@
 //! memory: a restart forgets them.
 
 use tikr_backtest::fill_sim::FillSim;
-use tikr_core::{Decimal, Price, Side, Size, Snapshot, Symbol, TimeInForce};
+use tikr_core::{
+    Decimal,
+    Price,
+    Side,
+    Size,
+    Snapshot,
+    Symbol,
+    TimeInForce,
+};
 use tikr_strategy::Action;
-use tikr_venue::{QuoteId, QuoteIntent, Venue, VenueError};
-use tracing::{debug, error, info, warn};
+use tikr_venue::{
+    QuoteId,
+    QuoteIntent,
+    Venue,
+    VenueError,
+};
+use tracing::{
+    debug,
+    error,
+    info,
+    warn,
+};
 
-use crate::dispatch::{Backoff, LiveDispatch, Market, RETRY_MAX, clamp_to_position};
+use crate::dispatch::{
+    Backoff,
+    LiveDispatch,
+    Market,
+    RETRY_MAX,
+    clamp_to_position,
+};
 use crate::unknown::Origin;
 
 /// Where a held exit stands with the venue.
@@ -844,14 +868,29 @@ impl LiveDispatch {
 mod tests {
     use super::*;
     use crate::dispatch::MAX_FAILS_PER_SIDE;
-    use crate::dispatch::tests::{Bench, network, refused};
-    use crate::runner::tests::{Call, Op};
+    use crate::dispatch::tests::{
+        Bench,
+        network,
+        refused,
+    };
+    use crate::runner::tests::{
+        Call,
+        Op,
+    };
     use crate::unknown::tests::unanswered;
-    use crate::unknown::{LANDING_WINDOW, LOOKUP_TRIES};
+    use crate::unknown::{
+        LANDING_WINDOW,
+        LOOKUP_TRIES,
+    };
     use std::time::Duration;
     use tikr_strategy::{
-        LadderReentry, LadderReentryConfig, MicroMeanReversion, MicroMeanReversionConfig,
-        SimpleGap, SimpleGapConfig, Strategy,
+        LadderReentry,
+        LadderReentryConfig,
+        MicroMeanReversion,
+        MicroMeanReversionConfig,
+        SimpleGap,
+        SimpleGapConfig,
+        Strategy,
     };
     use tikr_venue::OrderState;
 

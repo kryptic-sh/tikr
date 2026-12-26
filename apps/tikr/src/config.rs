@@ -2,7 +2,10 @@
 //!
 //! See `examples/config.toml` for a full annotated example.
 
-use std::path::{Path, PathBuf};
+use std::path::{
+    Path,
+    PathBuf,
+};
 
 use rust_decimal::Decimal;
 use serde::Deserialize;

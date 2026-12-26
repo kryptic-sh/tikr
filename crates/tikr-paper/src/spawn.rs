@@ -7,27 +7,72 @@
 //! through trait-object gymnastics.
 
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{
+    Arc,
+    RwLock,
+};
 
 use tikr_backtest::fill_sim::FillSim;
-use tikr_core::{Fill, Symbol};
+use tikr_core::{
+    Fill,
+    Symbol,
+};
 use tikr_strategy::{
-    AvellanedaStoikov, AvellanedaStoikovConfig, FlatMm, FlatMmConfig, Glft, GlftConfig, Hydra,
-    HydraConfig, Joker, JokerConfig, LadderReentry, LadderReentryConfig, LayeredGrid,
-    LayeredGridConfig, LiqFade, LiqFadeConfig, Mantis, MantisConfig, MicroMeanReversion,
-    MicroMeanReversionConfig, RsiMr, RsiMrConfig, SimpleGap, SimpleGapConfig, SpreadScalp,
-    SpreadScalpConfig, StaticGrid, StaticGridConfig, Strangler, StranglerConfig, Strategy, Tide,
-    TideConfig, TopOfBook, TopOfBookConfig, Volley, VolleyConfig, Wave, WaveConfig,
+    AvellanedaStoikov,
+    AvellanedaStoikovConfig,
+    FlatMm,
+    FlatMmConfig,
+    Glft,
+    GlftConfig,
+    Hydra,
+    HydraConfig,
+    Joker,
+    JokerConfig,
+    LadderReentry,
+    LadderReentryConfig,
+    LayeredGrid,
+    LayeredGridConfig,
+    LiqFade,
+    LiqFadeConfig,
+    Mantis,
+    MantisConfig,
+    MicroMeanReversion,
+    MicroMeanReversionConfig,
+    RsiMr,
+    RsiMrConfig,
+    SimpleGap,
+    SimpleGapConfig,
+    SpreadScalp,
+    SpreadScalpConfig,
+    StaticGrid,
+    StaticGridConfig,
+    Strangler,
+    StranglerConfig,
+    Strategy,
+    Tide,
+    TideConfig,
+    TopOfBook,
+    TopOfBookConfig,
+    Volley,
+    VolleyConfig,
+    Wave,
+    WaveConfig,
 };
 use tikr_venue::Venue;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{
+    mpsc,
+    watch,
+};
 use tokio::task::JoinHandle;
 
 use tracing::Instrument;
 
 use crate::live::LiveSnapshot;
 use crate::report::PaperReport;
-use crate::runner::{RunnerConfig, run_with_resume};
+use crate::runner::{
+    RunnerConfig,
+    run_with_resume,
+};
 
 /// Strategy variants the bot orchestrator can construct from configuration.
 ///

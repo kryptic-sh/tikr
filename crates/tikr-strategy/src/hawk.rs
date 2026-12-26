@@ -51,12 +51,29 @@
 //! v0 baseline is profitable enough to warrant more complexity.
 
 use tikr_core::{
-    Decimal, MarketEvent, Price, QuoteKind, Side, Size, Symbol, TimeInForce, Timestamp,
+    Decimal,
+    MarketEvent,
+    Price,
+    QuoteKind,
+    Side,
+    Size,
+    Symbol,
+    TimeInForce,
+    Timestamp,
 };
 use tikr_venue::QuoteIntent;
 
-use crate::risk::{self, RiskConfig, RiskDecision};
-use crate::{Action, Strategy, StrategyContext, should_requote_on_tick_drift};
+use crate::risk::{
+    self,
+    RiskConfig,
+    RiskDecision,
+};
+use crate::{
+    Action,
+    Strategy,
+    StrategyContext,
+    should_requote_on_tick_drift,
+};
 
 /// Min elapsed time between risk-gate flatten IOC emissions. Mirrors
 /// `ratchet.rs::SL_CLOSE_RETRY_NS` — while the IOC is in flight the
@@ -536,7 +553,15 @@ impl Strategy for Hawk {
 mod tests {
     use super::*;
     use tikr_core::{
-        Asset, Level, MarketKind, Notional, Position, SignedSize, Snapshot, Timestamp, VenueId,
+        Asset,
+        Level,
+        MarketKind,
+        Notional,
+        Position,
+        SignedSize,
+        Snapshot,
+        Timestamp,
+        VenueId,
     };
 
     fn sym() -> Symbol {

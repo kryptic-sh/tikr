@@ -32,7 +32,16 @@ use std::sync::OnceLock;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use tikr_core::{
-    Fill, MarketEvent, Position, Price, QuoteKind, Side, Size, Snapshot, Symbol, TimeInForce,
+    Fill,
+    MarketEvent,
+    Position,
+    Price,
+    QuoteKind,
+    Side,
+    Size,
+    Snapshot,
+    Symbol,
+    TimeInForce,
 };
 
 pub use tikr_core::QuoteId;
@@ -449,7 +458,12 @@ pub trait Venue: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tikr_core::{Asset, Decimal, MarketKind, VenueId};
+    use tikr_core::{
+        Asset,
+        Decimal,
+        MarketKind,
+        VenueId,
+    };
 
     // -----------------------------------------------------------------------
     // No-op test implementation
