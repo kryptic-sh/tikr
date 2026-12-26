@@ -384,7 +384,8 @@ is rejected.
 - **CI text.** It greps the warning phrases in README.md and LICENSE: README
   edits keep them.
 - **rustfmt.** `rustfmt.toml` says edition 2021; standalone runs need
-  `--edition 2024`. It does not format inside `tokio::select!`.
+  `--edition 2024 --config imports_layout=Vertical`. It does not format inside
+  `tokio::select!`.
 
 ## Checks
 
