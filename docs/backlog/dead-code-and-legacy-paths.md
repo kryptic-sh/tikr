@@ -14,7 +14,7 @@
   builds compile in.
 
 Options: delete all of them, or name the ones to keep. This is the dead-code
-slice of the [refactor](../plan/02-refactor.md).
+slice of the [refactor](../plan/refactor.md).
 
 Recommendation: delete all, and convert that config. Each is read and compiled
 or linted for nothing, and `git log` keeps it.

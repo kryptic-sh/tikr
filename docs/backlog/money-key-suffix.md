@@ -3,7 +3,7 @@
 2026-12-23
 
 Many `_usdt` keys are used on USDC accounts, and one key is
-`min_bot_capital_usdc`. The [refactor](../plan/02-refactor.md)'s money-key slice
+`min_bot_capital_usdc`. The [refactor](../plan/refactor.md)'s money-key slice
 needs the answer, as do the names `max_min_order_usdt` and `min_volume_usdt` in
 its table.
 

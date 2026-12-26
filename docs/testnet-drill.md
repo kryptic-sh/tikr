@@ -1,7 +1,7 @@
 # The testnet drill
 
 The procedure run on Binance futures testnet before live use, and again after
-the refactor slices that [the plan](plan/02-refactor.md) names. It checks what a
+the refactor slices that [the plan](plan/refactor.md) names. It checks what a
 person sees when `tikr` starts, stops and clears
 ([order rules](order-rules.md)). Written for Linux and macOS.
 

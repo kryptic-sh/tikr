@@ -6,7 +6,7 @@
 `config/tide.top5-usdt.mainnet.toml` hold only a `[tide_auto]` table, which no
 code reads and which is ignored without a word. `--clear` still acts with them;
 the BNB refill does not, as it is off by default. Slice 1 of the
-[refactor](../plan/02-refactor.md) makes them fail to load, so it needs this
+[refactor](../plan/refactor.md) makes them fail to load, so it needs this
 answered first.
 
 - (a) Delete them.

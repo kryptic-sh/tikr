@@ -1,4 +1,4 @@
-# 02 — Refactor: file sizes, seams, names and Rust rules
+# Refactor: file sizes, seams, names and Rust rules
 
 Status: **in progress**: the order fixes that had to come first are done, the
 slices below are not started. The rules are in [AGENTS.md](../../AGENTS.md):
